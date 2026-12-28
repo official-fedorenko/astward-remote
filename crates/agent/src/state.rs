@@ -1,0 +1,263 @@
+//! Файлы агента: ключ, конфиг, состояние для `-status`.
+
+use crate::{
+    endpoint::{self, Endpoint},
+    invalid,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use homectl_manifest::sha256_hex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+const KEY: &str = "agent.key";
+const CONFIG: &str = "config.json";
+const STATUS: &str = "status.json";
+const LOCK: &str = "agent.lock";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub endpoints: Vec<Endpoint>,
+    #[serde(default)]
+    pub disabled_modules: Vec<String>,
+    #[serde(default)]
+    pub allow_unsigned_modules: bool,
+    /// Живёт только до первого `welcome`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enroll_token: Option<String>,
+    /// SHA-256 последнего токена: повторный запуск с той же строкой не меняет ключ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled_with: Option<String>,
+    /// Поля следующих этапов (`mdns`, `service_name`...) не должны теряться при записи.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    /// `connecting`, `online`, `offline`, `rejected`.
+    pub state: String,
+    pub endpoint: String,
+    pub detail: String,
+    /// Секунды Unix.
+    pub since: u64,
+}
+
+/// Каталог данных агента.
+#[derive(Clone)]
+pub struct Data(PathBuf);
+
+impl Data {
+    pub fn open(dir: PathBuf) -> io::Result<Self> {
+        create_private_dir(&dir)?;
+        Ok(Self(dir))
+    }
+
+    /// Каталог для запуска от пользователя.
+    pub fn default_dir() -> io::Result<PathBuf> {
+        #[cfg(windows)]
+        let dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let dir = std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share"));
+        dir.filter(|d| d.is_absolute())
+            .map(|d| d.join("homectl"))
+            .ok_or_else(|| invalid("каталог данных неизвестен, задайте --data"))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn modules(&self) -> PathBuf {
+        self.0.join("modules")
+    }
+
+    /// Второй агент с тем же ключом отбирал бы соединение у первого. `None`: уже запущен.
+    pub fn lock(&self) -> io::Result<Option<File>> {
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.0.join(LOCK))?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(f)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    /// Ключ машины; создаётся при первом запуске. Испорченный не заменяется молча.
+    pub fn key(&self) -> io::Result<[u8; 32]> {
+        match read_small(&self.0.join(KEY)) {
+            Ok(text) => {
+                endpoint::decode_key(&text).ok_or_else(|| invalid("файл agent.key испорчен"))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.new_key(),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn new_key(&self) -> io::Result<[u8; 32]> {
+        let pair = homectl_noise::generate_keypair().map_err(io::Error::other)?;
+        self.write(KEY, STANDARD.encode(pair.private).as_bytes())?;
+        Ok(pair.private)
+    }
+
+    pub fn config(&self) -> io::Result<Config> {
+        match read_small(&self.0.join(CONFIG)) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| invalid(format!("config.json: строка {}", e.line()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save_config(&self, c: &Config) -> io::Result<()> {
+        self.write(CONFIG, &serde_json::to_vec_pretty(c)?)
+    }
+
+    pub fn config_sha256(&self) -> String {
+        fs::read(self.0.join(CONFIG)).map_or(String::new(), |b| sha256_hex(&b))
+    }
+
+    /// Новая регистрация: новый ключ, адреса и токен. Локальные запреты сохраняются.
+    /// `false`: эта строка уже использована, ничего не изменилось.
+    pub fn register(&self, connect: &str) -> io::Result<bool> {
+        let (endpoints, token) = endpoint::parse_connect(connect)?;
+        let mut config = self.config()?;
+        let mark = Some(sha256_hex(token.as_bytes()));
+        if config.enrolled_with == mark {
+            return Ok(false);
+        }
+        self.new_key()?;
+        config.endpoints = endpoints;
+        config.enroll_token = Some(token);
+        config.enrolled_with = mark;
+        self.save_config(&config)?;
+        Ok(true)
+    }
+
+    pub fn status(&self) -> Option<Status> {
+        serde_json::from_str(&read_small(&self.0.join(STATUS)).ok()?).ok()
+    }
+
+    pub fn save_status(&self, s: &Status) -> io::Result<()> {
+        self.write(STATUS, &serde_json::to_vec(s)?)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let tmp = self.0.join(format!("{name}.tmp"));
+        let _ = fs::remove_file(&tmp);
+        let mut open = OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut f = open.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, self.0.join(name))?;
+        #[cfg(unix)]
+        File::open(&self.0)?.sync_all()?;
+        Ok(())
+    }
+}
+
+/// На Windows доступ даёт родитель: `%LOCALAPPDATA%` закрыт от других пользователей.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.recursive(true).create(dir)
+}
+
+pub fn read_small(path: &Path) -> io::Result<String> {
+    const MAX: u64 = 64 * 1024;
+    let mut text = String::new();
+    File::open(path)?.take(MAX + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX {
+        return Err(invalid("файл слишком большой"));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    /// Убирает каталог и при падении теста.
+    struct Temp(Data);
+    impl std::ops::Deref for Temp {
+        type Target = Data;
+        fn deref(&self) -> &Data {
+            &self.0
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.path());
+        }
+    }
+
+    fn temp(name: &str) -> Temp {
+        let dir = std::env::temp_dir().join(format!("homectl-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        Temp(Data::open(dir).unwrap())
+    }
+
+    #[test]
+    fn key_is_stable_and_private() {
+        let d = temp("key");
+        let key = d.key().unwrap();
+        assert_eq!(d.key().unwrap(), key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&d.path().join(KEY)), 0o600);
+            assert_eq!(mode(d.path()), 0o700);
+        }
+        fs::write(d.path().join(KEY), "junk").unwrap();
+        assert!(d.key().is_err());
+    }
+
+    #[test]
+    fn registration_keeps_local_policy() {
+        let d = temp("reg");
+        let old = d.key().unwrap();
+        let local = r#"{"disabled_modules":["exec"],"mdns":true}"#;
+        fs::write(d.path().join(CONFIG), local).unwrap();
+        let key = STANDARD.encode([1; 32]);
+        let json =
+            format!(r#"{{"e":[{{"u":"ws://127.0.0.1/agent","k":"{key}","p":1}}],"t":"tok"}}"#);
+        let s = format!("hc1.{}", URL_SAFE_NO_PAD.encode(json));
+        assert!(d.register(&s).unwrap());
+        let new = d.key().unwrap();
+        assert_ne!(new, old);
+        let c = d.config().unwrap();
+        assert_eq!(c.disabled_modules, ["exec"]);
+        assert_eq!(c.other["mdns"], true);
+        assert_eq!(c.enroll_token.as_deref(), Some("tok"));
+        assert!(!d.register(&s).unwrap());
+        assert_eq!(d.key().unwrap(), new);
+    }
+
+    #[test]
+    fn lock_is_exclusive() {
+        let d = temp("lock");
+        let first = d.lock().unwrap();
+        assert!(first.is_some() && d.lock().unwrap().is_none());
+        drop(first);
+        assert!(d.lock().unwrap().is_some());
+    }
+}
