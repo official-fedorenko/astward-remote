@@ -180,6 +180,50 @@ def test_module_reinstall_and_remove(ids):
         code, t = api("DELETE", f"/machines/{m}/modules/processes"); assert code < 300 and wait(t["id"])["state"] == "ok", (n, t)
         t = wait(create(m, "processes", "list", {})); assert t["state"] == "error", (n, t)
     install(ids)
+def cli(*args, stdin=b"", cfg="client.json", check=None):
+    """Настоящий homectl.exe с токеном LLM: так машинами управляет Claude."""
+    r = subprocess.run([os.path.join(DIST, "windows", "homectl.exe"), "--config", os.path.join(TMP, cfg), *args], input=stdin, capture_output=True, timeout=60)
+    out = r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
+    assert check is None or r.returncode == check, (args, r.returncode, out); return out[0]
+def test_llm_modes(ids):
+    code, tok = api("POST", "/tokens", {"name": "e2e", "machines": [ids["win"]], "actions": ["*"]}); assert code < 300, tok
+    cli("login", ORIGIN, stdin=tok["token"].encode(), check=0); win = ids["win"]
+    def mode(m, **kw): code, r = api("PUT", f"/tokens/{tok['id']}/modes/{win}", {"mode": m, **kw}); assert code < 300, (m, r)
+    def decide(decision, *args):
+        p = subprocess.Popen([os.path.join(DIST, "windows", "homectl.exe"), "--config", os.path.join(TMP, "client.json"), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        a = until("запрос подтверждения", lambda: api("GET", "/approvals")[1]["approvals"])[0]; assert a["action"] == "run" and a["machine"] == win, a
+        assert p.poll() is None; code, r = api("POST", f"/approvals/{a['id']}", {"decision": decision}); assert code < 300, r
+        out, err = p.communicate(timeout=30); return p.returncode, out.decode()
+    seen = cli("machines", check=0); assert "win" in seen and "lin" not in seen, seen
+    cli("run", "lin", "whoami", check=255)
+    code, out = decide("once", "run", "win", "echo привет& exit 7"); assert code == 7 and "привет" in out, (code, out)
+    assert decide("deny", "run", "win", "echo нет")[0] == 254
+    assert decide("15m", "run", "win", "exit 0")[0] == 0; cli("run", "win", "exit 3", check=3)
+    code, r = api("DELETE", f"/approvals/grants/{tok['id']}/{win}"); assert code < 300, r
+    mode("readonly"); cli("ls", "win", TMP, check=0); cli("run", "win", "exit 0", check=254)
+    mode("off"); cli("ls", "win", TMP, check=254)
+    mode("full", ttl_s=60); cli("run", "win", "exit 5", check=5); assert "homectl-agent" in cli("ps", "win", check=0)
+    a, b, c = (os.path.join(TMP, "win", n) for n in ("отсюда.bin", "на машине.bin", "обратно.bin")); data = os.urandom(1_500_000); open(a, "wb").write(data)
+    cli("put", "win", a, b, check=0); cli("get", "win", b, c, check=0); assert open(c, "rb").read() == data
+    cli("call", "win", "exec.shell", "{}", check=254); cli("call", "win", "core.uninstall", "{}", check=254)
+    h = {"Authorization": "Bearer " + tok["token"]}; other = Api()
+    for path in ("/tokens", "/approvals", "/audit", "/agent-updates"):
+        code, _, _ = other.raw("GET", path, headers=h); assert code in (401, 403), (path, code)
+    i = int(re.search(r"\d+", cli("--no-wait", "run", "win", "ping -n 60 127.0.0.1 >nul", check=0))[0])
+    until("задача идёт", lambda: api("GET", f"/tasks/{i}")[1]["state"] == "running")
+    code, r = api("POST", "/llm/stop"); assert code < 300, r; assert wait(i)["state"] == "cancelled"
+    assert decide("deny", "run", "win", "exit 0")[0] == 254, "после «Стоп» нужен вопрос"
+    code, r = api("DELETE", f"/tokens/{tok['id']}"); assert code < 300, r; cli("machines", check=255)
+def test_offline_queue(ids):
+    in_wsl(f"pkill -TERM -f '^{W}/bin/homectl-agent'"); until("lin ушёл", lambda: not online("lin"), 60)
+    t = wait(create(ids["lin"], "exec", "run", {"cmd": "echo"})); assert t["state"] == "expired", t
+    i = create(ids["lin"], "exec", "run", {"cmd": "echo из очереди"}, ttl_s=120); assert api("GET", f"/tasks/{i}")[1]["state"] == "queued"
+    start_agent("lin"); t = wait(i, 60); assert t["state"] == "ok" and "из очереди" in t["stdout"], t
+def test_request_id(ids):
+    rid = base64.b16encode(os.urandom(16)).decode().lower(); a = create(ids["lin"], "exec", "run", {"cmd": "echo 1"}, request_id=rid)
+    body = {"machine": ids["lin"], "module": "exec", "action": "run", "args": {"cmd": "echo 1"}, "request_id": rid}
+    code, t = api("POST", "/tasks", body); assert code == 200 and t["id"] == a, (code, t)
+    code, t = api("POST", "/tasks", {**body, "args": {"cmd": "echo 2"}}); assert code == 409, (code, t)
 def test_origin(ids):
     code, _ = api("POST", "/tasks", {"machine": ids["lin"], "module": "exec", "action": "run", "args": {"cmd": "id"}}, origin="https://evil.example"); assert code == 403, code
 def test_tampered_module(ids):
