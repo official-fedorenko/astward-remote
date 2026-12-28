@@ -121,7 +121,9 @@ async fn handshake(app: &App, mut socket: WebSocket, ip: &str) -> Option<Ready> 
             move |c| {
                 let admission = machines::admit(c, &peer, hello, &ip, now())?;
                 let update = match admission {
-                    Admission::Outdated { machine } => updates::for_machine(c, key, machine)?,
+                    Admission::Outdated { machine } => {
+                        updates::for_machine(c, key, machine, now())?
+                    }
                     _ => None,
                 };
                 Ok((admission, update))
@@ -573,6 +575,16 @@ impl Link<'_> {
                     "машина {}: агент сообщил {code:?} о {about:?}",
                     self.machine
                 );
+                if code.starts_with("update_") {
+                    let machine = self.machine;
+                    let changed = app
+                        .db
+                        .call(move |c| updates::reported(c, machine, &code, &about, now()))
+                        .await;
+                    if changed.unwrap_or(false) {
+                        app.events.machine(machine);
+                    }
+                }
             }
             // Остальные `eof` и `event` ничего не меняют, прочее агент слать не должен.
             _ => {}

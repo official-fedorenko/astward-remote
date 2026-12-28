@@ -294,7 +294,7 @@ async fn incompatible_agent_can_only_update() {
 
     add_update(&s, "0.2.0", LINUX, b"new agent").await;
     let mut agent = s.connect(&key).await;
-    assert!(matches!(agent.hello_with(old).await, Control::Reject(r) if r.update));
+    assert!(matches!(agent.hello_with(old.clone()).await, Control::Reject(r) if r.update));
     let Some(Control::UpdateOffer(_)) = agent.recv().await else {
         panic!("нет предложения");
     };
@@ -303,6 +303,16 @@ async fn incompatible_agent_can_only_update() {
         (&list[0]["online"], &list[0]["needs_update"]),
         (&json!(false), &json!(true))
     );
+    assert_eq!(last_update(&s).await["state"], "offered");
+    // Такому агенту предложение приходит при каждом подключении: прошлый итог оно не стирает.
+    agent
+        .json(json!({"t": "error", "code": "update_refused", "ref": "download"}))
+        .await;
+    agent.assert_alive().await;
+    let mut agent = s.connect(&key).await;
+    agent.hello_with(old).await;
+    assert!(matches!(agent.recv().await, Some(Control::UpdateOffer(_))));
+    assert_eq!(last_update(&s).await["reason"], "download");
     // Задач такому агенту нет, и его сообщения о них ничего не меняют.
     let r = s
         .api(
@@ -419,4 +429,107 @@ async fn tokens_leave_room_for_owner() {
     agent.expect_task(id(&r)).await;
     agent.done(ids[0], Status::Ok).await;
     agent.expect_task(ids[32]).await;
+}
+
+async fn last_update(s: &Server) -> Value {
+    let mut update = s.machines().await[0]["update"].clone();
+    if let Some(fields) = update.as_object_mut() {
+        assert!(fields.remove("at").unwrap().as_i64().unwrap() > 1_700_000_000);
+    }
+    update
+}
+
+/// Ждёт события `machine`: оно приходит при каждой смене `update`.
+async fn machine_event(events: &mut Ws) {
+    use futures_util::StreamExt;
+    let wait = async {
+        loop {
+            let message = events.next().await.unwrap().unwrap();
+            if message.to_text().is_ok_and(|t| t.contains("\"machine\"")) {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("нет события machine");
+}
+
+#[tokio::test]
+async fn result_of_update_is_shown() {
+    let s = Server::new().await;
+    add_update(&s, "0.2.0", LINUX, b"new agent").await;
+    let (mut agent, key, m) = s.machine("pc").await;
+    assert_eq!(last_update(&s).await, Value::Null);
+    let error = |code: &str, about: &str| json!({"t": "error", "code": code, "ref": about});
+    let state =
+        |state: &str, reason: Value| json!({"version": "0.2.0", "state": state, "reason": reason});
+    // Без предложения сообщения агента ничего не значат.
+    agent.json(error("update_refused", "busy")).await;
+    agent.json(error("update_failed", "0.2.0")).await;
+    agent.assert_alive().await;
+    assert_eq!(last_update(&s).await, Value::Null);
+
+    let path = format!("/machines/{m}/update");
+    let mut events = s.ws("/events").await.unwrap();
+    let long = "x".repeat(5000);
+    for (about, reason) in [("too_soon", "too_soon"), ("<b>", "other"), (&long, "other")] {
+        s.api("POST", &path, Value::Null).await;
+        machine_event(&mut events).await;
+        assert_eq!(last_update(&s).await, state("offered", Value::Null));
+        assert!(matches!(agent.recv().await, Some(Control::UpdateOffer(_))));
+        agent.json(error("update_refused", about)).await;
+        machine_event(&mut events).await;
+        assert_eq!(last_update(&s).await, state("refused", reason.into()));
+    }
+
+    agent.json(error("update_refused", "busy")).await;
+    agent.assert_alive().await;
+    assert_eq!(last_update(&s).await["reason"], "other", "ответ уже был");
+
+    // Новая программа подключилась, но испытание не прошла, и вернулась прежняя.
+    s.api("POST", &path, Value::Null).await;
+    drop(agent);
+    let new = json!({"agent_version": "0.2.0"});
+    let mut agent = s.connect(&key).await;
+    agent.hello_with(new.clone()).await;
+    assert_eq!(last_update(&s).await, state("done", Value::Null));
+    let mut agent = s.connect(&key).await;
+    agent.hello(None).await;
+    agent.json(error("update_failed", "0.1.9")).await;
+    agent.assert_alive().await;
+    assert_eq!(last_update(&s).await["state"], "done", "чужая версия");
+    agent.json(error("update_failed", "0.2.0")).await;
+    agent.assert_alive().await;
+    assert_eq!(last_update(&s).await, state("failed", Value::Null));
+
+    // Чередуя итоги, машина не раздует вечный журнал.
+    for _ in 0..10 {
+        let mut agent = s.connect(&key).await;
+        agent.hello_with(new.clone()).await;
+        agent.json(error("update_failed", "0.2.0")).await;
+        agent.assert_alive().await;
+    }
+    let audit = s.api("GET", "/audit?limit=100", Value::Null).await.body;
+    let results: Vec<&Value> = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "machine.update_result")
+        .collect();
+    // Три отказа и восемь итогов последнего предложения.
+    assert_eq!(results.len(), 3 + 8);
+    assert_eq!(results[10]["detail"], state("refused", "too_soon".into()));
+    assert_eq!(results[10]["machine"], m);
+
+    // Новое предложение начинает счёт заново.
+    let mut agent = s.connect(&key).await;
+    agent.hello(None).await;
+    s.wait_online("pc").await;
+    s.api("POST", &path, Value::Null).await;
+    assert_eq!(last_update(&s).await, state("offered", Value::Null));
+    drop(agent);
+    let mut agent = s.connect(&key).await;
+    agent.hello_with(new).await;
+    assert_eq!(last_update(&s).await["state"], "done");
 }

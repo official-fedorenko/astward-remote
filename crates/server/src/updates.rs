@@ -19,6 +19,7 @@ use axum::{
 use homectl_manifest::{target_matches, Component, Error, Manifest, Version};
 use homectl_proto::{msg::SignedManifest, Control};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub async fn upload(
@@ -177,19 +178,154 @@ pub fn offer(c: &Connection, key: Option<[u8; 32]>, hello: &Value) -> rusqlite::
     })
 }
 
-/// Обновление для агента, протокол которого не подходит.
+/// Причины отказа, которые понимает панель; прочее от машины превращается в `other`.
+const REASONS: [&str; 8] = [
+    "busy",
+    "bad_signature",
+    "bad_manifest",
+    "not_newer",
+    "too_soon",
+    "failed_3_times",
+    "download",
+    "not_available",
+];
+/// Итогов одного предложения. Машина могла бы чередовать их без конца, а журнал вечный.
+const MAX_RESULTS: u32 = 8;
+
+/// Последнее обновление машины.
+#[derive(Serialize, Deserialize)]
+struct Last {
+    version: String,
+    state: String,
+    reason: Option<String>,
+    at: i64,
+    #[serde(default)]
+    results: u32,
+}
+
+/// Поле `update` в списке машин.
+pub fn shown(stored: Option<String>) -> Value {
+    let last: Option<Last> = stored.and_then(|s| serde_json::from_str(&s).ok());
+    last.map_or(
+        Value::Null,
+        |u| json!({"version": u.version, "state": u.state, "reason": u.reason, "at": u.at}),
+    )
+}
+
+fn last(c: &Connection, machine: i64) -> rusqlite::Result<Option<Last>> {
+    let text: Option<String> = c.query_row(
+        "SELECT last_update FROM machines WHERE id = ?",
+        [machine],
+        |r| r.get(0),
+    )?;
+    Ok(text.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+fn save(c: &Connection, machine: i64, last: &Last) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE machines SET last_update = ? WHERE id = ?",
+        params![json!(last).to_string(), machine],
+    )?;
+    Ok(())
+}
+
+fn offered(
+    c: &Connection,
+    machine: i64,
+    version: String,
+    results: u32,
+    at: i64,
+) -> rusqlite::Result<()> {
+    let new = Last {
+        version,
+        state: "offered".into(),
+        reason: None,
+        at,
+        results,
+    };
+    save(c, machine, &new)
+}
+
+/// `false`: сообщение ничего не меняет.
+fn finish(
+    c: &Connection,
+    machine: i64,
+    mut last: Last,
+    state: &str,
+    reason: Option<&str>,
+    at: i64,
+) -> rusqlite::Result<bool> {
+    if last.results >= MAX_RESULTS {
+        return Ok(false);
+    }
+    last.results += 1;
+    last.state = state.into();
+    last.reason = reason.map(str::to_owned);
+    last.at = at;
+    save(c, machine, &last)?;
+    let audit = Audit {
+        actor: "agent",
+        action: "machine.update_result",
+        machine: Some(machine),
+        detail: json!({"version": last.version, "state": state, "reason": reason}),
+        ..Default::default()
+    };
+    db::audit(c, at, audit)?;
+    Ok(true)
+}
+
+/// Машина подключилась с этой версией агента.
+pub fn connected(c: &Connection, machine: i64, version: &str, at: i64) -> rusqlite::Result<()> {
+    if let Some(last) = last(c, machine)?.filter(|u| u.version == version && u.state != "done") {
+        finish(c, machine, last, "done", None, at)?;
+    }
+    Ok(())
+}
+
+/// Сообщение агента `error`. `true`: состояние обновления изменилось.
+pub fn reported(
+    c: &Connection,
+    machine: i64,
+    code: &str,
+    about: &str,
+    at: i64,
+) -> rusqlite::Result<bool> {
+    let Some(last) = last(c, machine)? else {
+        return Ok(false);
+    };
+    match code {
+        "update_refused" if last.state == "offered" => {
+            let known = REASONS.into_iter().find(|r| *r == about);
+            finish(c, machine, last, "refused", known.or(Some("other")), at)
+        }
+        // И после `done`: новая программа могла подключиться и тут же упасть на испытании.
+        "update_failed" if last.state != "failed" && last.version == about => {
+            finish(c, machine, last, "failed", None, at)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Обновление для агента, протокол которого не подходит. Предлагается при каждом подключении,
+/// поэтому уже известный итог той же версии остаётся.
 pub fn for_machine(
     c: &Connection,
     key: Option<[u8; 32]>,
     machine: i64,
+    at: i64,
 ) -> rusqlite::Result<Option<SignedManifest>> {
     let Some(hello) = hello_of(c, machine)? else {
         return Ok(None);
     };
-    Ok(match offer(c, key, &hello)? {
-        Offer::New(_, signed) => Some(signed),
-        _ => None,
-    })
+    let Offer::New(version, signed) = offer(c, key, &hello)? else {
+        return Ok(None);
+    };
+    let version = version.to_string();
+    let same = last(c, machine)?.filter(|u| u.version == version);
+    if same.as_ref().is_none_or(|u| u.state == "done") {
+        offered(c, machine, version, same.map_or(0, |u| u.results), at)?;
+    }
+    Ok(Some(signed))
 }
 
 fn hello_of(c: &Connection, machine: i64) -> rusqlite::Result<Option<Value>> {
@@ -238,6 +374,8 @@ pub async fn update(
                 ..actor.audit("machine.update_offer")
             };
             db::audit(c, now(), audit)?;
+            offered(c, id, version.clone(), 0, now())?;
+            a.events.machine(id);
             Ok(Ok(Json(StatusCode::ACCEPTED, json!({"version": version}))))
         })
         .await?

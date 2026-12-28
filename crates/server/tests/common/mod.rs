@@ -49,18 +49,34 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        // Windows не удалит базу, пока её поток не закрыл файл.
-        for _ in 0..50 {
-            if !self.0.exists() || std::fs::remove_dir_all(&self.0).is_ok() {
-                return;
+        let path = std::mem::take(&mut self.0);
+        LITTER.with_borrow_mut(|l| l.0.push(path));
+    }
+}
+
+/// Каталоги закончившихся тестов. Удаляются в конце потока теста, в том числе после паники:
+/// раньше нельзя, базу держат задачи сервера, а они живут до остановки runtime.
+struct Litter(Vec<PathBuf>);
+
+thread_local! {
+    static LITTER: std::cell::RefCell<Litter> = const { std::cell::RefCell::new(Litter(Vec::new())) };
+}
+
+impl Drop for Litter {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            // Поток базы закрывает файл чуть позже, а Windows открытый файл не удалит.
+            for _ in 0..500 {
+                if !path.exists() || std::fs::remove_dir_all(path).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
 
 pub struct Server {
-    // Порядок важен: сервер закрывает базу раньше, чем удаляется каталог.
     pub run: Running,
     pub secret: Vec<u8>,
     pub cookie: String,

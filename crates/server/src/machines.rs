@@ -4,7 +4,7 @@ use crate::{
     api::{detached, parse_id, stored_json, ApiError, IdPath, Json, Parsed},
     auth::Actor,
     db::{self, Audit},
-    enroll, llm, queue,
+    enroll, llm, queue, updates,
     util::{clip, now, valid_label},
     Shared,
 };
@@ -60,6 +60,7 @@ pub fn admit(
                 "UPDATE machines SET last_seen = ?, last_ip = ?, needs_update = ?, hello = ? WHERE id = ?",
                 params![at, ip, proto.is_none(), text, id],
             )?;
+            updates::connected(c, id, &hello.agent_version, at)?;
             id
         }
         (None, None) => return Ok(Admission::Rejected("unknown_device")),
@@ -182,7 +183,8 @@ pub async fn list(
         .call(move |c| {
             let own = actor.token.map(|t| llm::machines_of(c, t)).transpose()?;
             c.prepare(
-                "SELECT id, name, groups, created_at, last_seen, last_ip, needs_update, hello
+                "SELECT id, name, groups, created_at, last_seen, last_ip, needs_update, hello,
+                        last_update
                  FROM machines WHERE revoked_at IS NULL
                    AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id",
             )?
@@ -199,6 +201,7 @@ pub async fn list(
                     "last_seen": last_seen,
                     "last_ip": r.get::<_, String>(5)?,
                     "needs_update": r.get::<_, bool>(6)?,
+                    "update": updates::shown(r.get(8)?),
                 });
                 let hello = stored_json(&r.get::<_, String>(7)?);
                 for key in [

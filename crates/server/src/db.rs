@@ -195,6 +195,8 @@ CREATE TABLE usage (
   PRIMARY KEY (token_id, day)
 ) WITHOUT ROWID;
 ",
+    // Последнее обновление агента: JSON `updates::Last`.
+    "ALTER TABLE machines ADD COLUMN last_update TEXT",
 ];
 
 #[derive(Debug)]

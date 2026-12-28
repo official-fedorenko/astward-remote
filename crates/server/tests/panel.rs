@@ -486,3 +486,24 @@ async fn login_begun_before_reset_fails() {
         .unwrap();
     assert_eq!(sessions, 0);
 }
+
+#[test]
+fn test_directory_is_removed_even_after_panic() {
+    for fail in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let test = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let s = Server::new().await;
+                let _machine = s.machine("pc").await;
+                tx.send(s.dir.0.clone()).unwrap();
+                assert!(!fail, "так и задумано");
+            });
+        });
+        assert_eq!(test.join().is_err(), fail);
+        assert!(!rx.recv().unwrap().exists());
+    }
+}
