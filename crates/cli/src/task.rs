@@ -1,7 +1,7 @@
 //! Создание задачи и ожидание итога.
 
 use crate::{
-    http::{Client, Lost, Request},
+    http::{Client, Lost, Reply, Request, Retry},
     note,
     show::{clean, field},
     Failure, Output, Res, EXIT_DENIED, EXIT_FAILED, EXIT_UNFINISHED,
@@ -14,6 +14,8 @@ pub struct TaskOptions {
     pub timeout_ms: Option<u64>,
     pub system: bool,
     pub no_wait: bool,
+    /// Вывод команды идёт в терминал без очистки.
+    pub raw: bool,
 }
 
 /// Модуль, действие и его аргументы.
@@ -59,26 +61,48 @@ pub fn start(
     if let Some(input) = input {
         body["input"] = input;
     }
-    let text = body.to_string();
-    let reply = api.send(&Request {
-        kind: Some("application/json"),
-        body: text.as_bytes(),
-        ..Request::new("POST", "/tasks")
-    });
-    let reply = reply.map_err(|e| match e {
-        // Повторить нельзя: команда могла бы выполниться дважды.
-        Lost::Unknown(t) => Failure::new(
-            "network",
-            format!("{t}. Создана ли задача, неизвестно: проверьте в панели, прежде чем повторять"),
-        ),
-        e => e.into(),
-    })?;
+    // По этому номеру сервер узнаёт повтор и не создаёт вторую задачу.
+    let mut unique = [0u8; 16];
+    getrandom::fill(&mut unique)
+        .map_err(|e| Failure::new("random", format!("нет случайных чисел: {e}")))?;
+    let unique: String = unique.iter().map(|b| format!("{b:02x}")).collect();
+    body["request_id"] = unique.into();
+    let reply = create(api, body.to_string().as_bytes())?;
     if !reply.ok() {
         return Err(reply.failure());
     }
     reply.json()["id"]
         .as_u64()
         .ok_or_else(|| Failure::new("bad_reply", "сервер не назвал номер задачи"))
+}
+
+fn create(api: &mut Client, body: &[u8]) -> Res<Reply> {
+    let mut retry = Retry::new();
+    // Дошла ли до сервера хоть одна из попыток.
+    let mut maybe_created = false;
+    loop {
+        let reason = match api.send(&Request {
+            kind: Some("application/json"),
+            body,
+            ..Request::new("POST", "/tasks")
+        }) {
+            Ok(r) if r.temporary() => {
+                maybe_created = true;
+                r.failure()
+            }
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                maybe_created |= matches!(e, Lost::Unknown(_));
+                e.into()
+            }
+        };
+        retry.pause(reason).map_err(|mut e| {
+            if maybe_created {
+                e.message += ". Создана ли задача, неизвестно: проверьте в панели";
+            }
+            e
+        })?;
+    }
 }
 
 pub fn started(id: u64) -> Output {
@@ -98,7 +122,7 @@ pub fn wait(api: &mut Client, id: u64) -> Res<Value> {
     let mut pause = Duration::from_millis(50);
     let mut asked = false;
     loop {
-        let mut t = api.get_patiently(&path).map_err(|mut e| {
+        let t = api.get_patiently(&path).map_err(|mut e| {
             if e.code == "network" {
                 e.message += &format!(". Задача осталась на сервере: homectl task --wait {id}");
             }
@@ -106,10 +130,6 @@ pub fn wait(api: &mut Client, id: u64) -> Res<Value> {
         })?;
         let state = field(&t, "state");
         if is_final(&state) {
-            // По этому признаку `expired` объясняется иначе.
-            if asked {
-                t["asked_approval"] = true.into();
-            }
             return Ok(t);
         }
         match state.as_str() {
@@ -142,11 +162,15 @@ pub fn wait(api: &mut Client, id: u64) -> Res<Value> {
 /// Объясняет итог задачи, если он не `ok`.
 pub fn check(t: &Value) -> Res<()> {
     let state = field(t, "state");
+    let code = t["error"]["code"].as_str().map(clean);
     let (exit, text) = match state.as_str() {
         "ok" => return Ok(()),
         "denied" => (EXIT_DENIED, "владелец отклонил"),
-        "expired" if t["asked_approval"] == true => (EXIT_DENIED, "подтверждения никто не дал"),
-        "expired" => (EXIT_UNFINISHED, "машина не в сети"),
+        "expired" => match code.as_deref() {
+            Some("not_approved") => (EXIT_DENIED, "подтверждения никто не дал"),
+            Some("offline") => (EXIT_UNFINISHED, "машина не в сети"),
+            _ => (EXIT_UNFINISHED, "срок вышел"),
+        },
         "timeout" => (EXIT_UNFINISHED, "время вышло"),
         "cancelled" => (EXIT_UNFINISHED, "отменена"),
         "lost" => (
@@ -156,7 +180,7 @@ pub fn check(t: &Value) -> Res<()> {
         "error" => (EXIT_UNFINISHED, "ошибка"),
         _ => (EXIT_FAILED, "ещё не закончена"),
     };
-    let code = t["error"]["code"].as_str().map_or(state, clean);
+    let code = code.unwrap_or(state);
     let mut message = format!("задача {}: {text}", field(t, "id"));
     if let Some(reason) = t["error"]["message"].as_str() {
         message += &format!(": {} ({code})", clean(reason));
@@ -184,10 +208,11 @@ fn exit_code(code: i64) -> i32 {
 }
 
 /// `run`: вывод команды идёт как есть, её код становится кодом `homectl`.
-pub fn finish_run(t: Value) -> Output {
+pub fn finish_run(t: Value, raw: bool) -> Output {
     let text = |name: &str| t[name].as_str().unwrap_or_default().to_owned();
     let mut out = Output::new(Value::Null, text("stdout"));
     out.errors = text("stderr");
+    out.raw = raw;
     let mut notes = Vec::new();
     for name in ["stdout", "stderr"] {
         if t["truncated"][name] == true {
@@ -235,9 +260,10 @@ mod tests {
         let exit = |t: Value| check(&t).map_or_else(|e| e.exit, |()| 0);
         assert_eq!(exit(json!({"state": "ok"})), 0);
         assert_eq!(exit(json!({"state": "denied"})), 254);
+        let expired = |code: &str| json!({"state": "expired", "error": {"code": code}});
+        assert_eq!(exit(expired("not_approved")), 254);
+        assert_eq!(exit(expired("offline")), 253);
         assert_eq!(exit(json!({"state": "expired"})), 253);
-        let asked = json!({"state": "expired", "asked_approval": true});
-        assert_eq!(exit(asked), 254);
         assert_eq!(exit(json!({"state": "lost"})), 253);
         assert_eq!(exit(json!({"state": "running"})), 255);
         assert_eq!(exit(json!({})), 255);

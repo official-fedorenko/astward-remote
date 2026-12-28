@@ -86,8 +86,18 @@ pub fn write(
 }
 
 fn part_path(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // Предел имени 255 байт (в Windows 255 знаков): длинное вместе с суффиксом не поместится.
+    if name.len() > 255 - ".homectl-part".len() {
+        let mut keep = 200;
+        while !name.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        let hash = hex(&Sha256::digest(name.as_bytes())[..8]);
+        return path.with_file_name(format!("{}.{hash}.homectl-part", &name[..keep]));
+    }
     let mut p: OsString = path.into();
-    // Свой суффикс: простой `.homectl-part` используют браузеры и загрузчики.
+    // Свой суффикс: простой `.part` используют браузеры и загрузчики.
     p.push(".homectl-part");
     p.into()
 }

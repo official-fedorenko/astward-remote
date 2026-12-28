@@ -7,7 +7,8 @@ use std::{ffi::OsString, path::PathBuf};
 pub const USAGE: &str = "\
 homectl login АДРЕС                          записать адрес панели и токен (токен читается из stdin)
 homectl machines                             машины
-homectl run [--cwd КАТАЛОГ] МАШИНА КОМАНДА   выполнить команду; всё после МАШИНЫ относится к ней
+homectl run [--cwd КАТАЛОГ] [--raw] МАШИНА КОМАНДА
+                                             выполнить команду; всё после МАШИНЫ относится к ней
 homectl ps МАШИНА                            процессы
 homectl ls [--after ИМЯ] МАШИНА КАТАЛОГ      файлы
 homectl get [--overwrite] МАШИНА ФАЙЛ КУДА   скачать файл с машины
@@ -21,6 +22,9 @@ homectl cancel НОМЕР                         отменить задачу
 Общие: --json (один документ JSON в stdout), --config ФАЙЛ.
 Для задач: --timeout СЕКУНДЫ, --system (от имени системы), --no-wait (только номер задачи).
 МАШИНА: имя или номер. Если нужно подтверждение, homectl ждёт решения в панели.
+
+В терминале из вывода команды убираются управляющие последовательности, кроме цветов;
+--raw их оставляет. В файл и в канал вывод всегда идёт как есть.
 
 Код выхода: у run код самой команды; 253 задача не выполнена, 254 запрещено или
 не подтверждено, 255 ошибка клиента, сети или сервера.";
@@ -111,6 +115,7 @@ const FLAGS: &[&str] = &[
     "--wait",
     "--overwrite",
     "--help",
+    "--raw",
 ];
 const VALUES: &[&str] = &[
     "--config",
@@ -191,7 +196,7 @@ pub fn parse(raw: Vec<OsString>) -> Res<Args> {
         ["machines"] => Command::Machines,
         ["run", machine, ref cmd @ ..] if !cmd.is_empty() => {
             allowed.extend(task);
-            allowed.push("--cwd");
+            allowed.extend(["--cwd", "--raw"]);
             Command::Run {
                 machine: s(machine),
                 cmd: cmd.join(" "),
@@ -287,6 +292,7 @@ pub fn parse(raw: Vec<OsString>) -> Res<Args> {
             timeout_ms,
             system: p.has("--system"),
             no_wait: p.has("--no-wait"),
+            raw: p.has("--raw"),
         },
         config: p.value("--config").map(PathBuf::from),
     })
@@ -360,6 +366,7 @@ mod tests {
             &["ps", "pc", "--timeout", "x"],
             &["ps", "pc", "--what"],
             &["machines", "--system"],
+            &["ps", "pc", "--raw"],
             &["task", "x"],
             &["call", "pc", "files"],
             &["call", "pc", "files.stat", "[1]"],

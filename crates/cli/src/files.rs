@@ -39,9 +39,11 @@ struct Temp {
 
 impl Temp {
     fn create(target: &Path) -> Res<(Self, File)> {
-        let mut path = target.as_os_str().to_owned();
-        path.push(format!(".homectl-{}", std::process::id()));
-        let path = PathBuf::from(path);
+        // Без имени цели: вместе с добавкой длинное имя не поместилось бы.
+        let mut unique = [0u8; 8];
+        getrandom::fill(&mut unique)
+            .map_err(|e| Failure::new("random", format!("нет случайных чисел: {e}")))?;
+        let path = target.with_file_name(format!(".homectl-{:016x}", u64::from_ne_bytes(unique)));
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -64,6 +66,8 @@ fn check_target(path: &Path, overwrite: bool) -> Res<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(failed(path)(e)),
         Ok(m) if m.is_dir() => "это каталог, укажите имя файла",
+        // Устройство вроде /dev/null заменилось бы обычным файлом.
+        Ok(m) if !m.is_file() && !m.is_symlink() => "это не обычный файл",
         Ok(_) if overwrite => return Ok(()),
         Ok(_) => "уже существует, нужен --overwrite",
     };
@@ -148,7 +152,8 @@ pub fn put(
             let id = task::start(api, &machine, what, Some(input), options)?;
             (id, size, 0)
         }
-        PutTarget::Resume(id) => (id, meta.len(), accepted(api, id)?),
+        // Файл уже принят: останется дождаться итога.
+        PutTarget::Resume(id) => (id, meta.len(), accepted(api, id)?.unwrap_or(meta.len())),
     };
     upload(api, id, &mut file, local, size, from).map_err(|mut e| {
         if e.code == "network" {
@@ -185,12 +190,20 @@ fn hash(file: &mut File) -> io::Result<(u64, String)> {
     Ok((size, hex))
 }
 
-/// Сколько байт сервер уже принял.
-fn accepted(api: &mut Client, id: u64) -> Res<u64> {
-    api.get_patiently(&format!("/tasks/{id}/input"))?["offset"]
-        .as_u64()
-        .ok_or_else(|| Failure::new("bad_reply", "сервер не назвал смещение"))
+/// Сколько байт сервер уже принял. `None`: файл ему больше не нужен, запись о нём
+/// удаляется вместе с окончанием задачи. Почему, скажет её состояние.
+fn accepted(api: &mut Client, id: u64) -> Res<Option<u64>> {
+    match api.get_patiently(&format!("/tasks/{id}/input")) {
+        Ok(v) => v["offset"]
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| Failure::new("bad_reply", "сервер не назвал смещение")),
+        Err(e) if NOT_NEEDED.contains(&e.code.as_str()) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
+
+const NOT_NEEDED: [&str; 2] = ["not_found", "not_awaiting_input"];
 
 fn upload(
     api: &mut Client,
@@ -217,11 +230,11 @@ fn upload(
             body: &buf,
             ..Request::new("PUT", &path)
         });
-        offset = match reply {
+        let next = match reply {
             Ok(r) if r.ok() => {
                 retry = Retry::new();
                 corrected = None;
-                offset + len
+                Some(offset + len)
             }
             Ok(r) => {
                 let v = r.json();
@@ -231,10 +244,9 @@ fn upload(
                             let text = "сервер не принимает файл дальше";
                             return Err(Failure::new("bad_reply", text));
                         }
-                        real
+                        Some(real)
                     }
-                    // Задача уже не ждёт файл: почему, скажет её состояние.
-                    (409, _, Some("not_awaiting_input")) => return Ok(()),
+                    (404 | 409, _, Some(code)) if NOT_NEEDED.contains(&code) => None,
                     // Кусок с оборванного соединения сервер ещё дописывает.
                     (409, _, Some("busy")) => {
                         retry.pause(r.failure())?;
@@ -252,6 +264,10 @@ fn upload(
                 accepted(api, id)?
             }
         };
+        let Some(next) = next else {
+            return Ok(());
+        };
+        offset = next;
         if size > 4 * CHUNK && offset < size {
             note(&format!("{} из {}", show::size(offset), show::size(size)));
         }

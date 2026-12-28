@@ -16,7 +16,10 @@ mod task;
 use args::{Args, Command, USAGE};
 use http::Client;
 use serde_json::{json, Value};
-use std::{io::Write, path::Path};
+use std::{
+    io::{self, IsTerminal, Write},
+    path::Path,
+};
 use task::TaskOptions;
 
 /// Ошибка клиента, сети или сервера. Коды у верхней границы, как 255 у ssh:
@@ -56,6 +59,8 @@ pub struct Output {
     pub text: String,
     /// Уходит в stderr; только без `--json`.
     pub errors: String,
+    /// Не очищать для терминала.
+    pub raw: bool,
     pub exit: i32,
 }
 
@@ -65,6 +70,7 @@ impl Output {
             json,
             text,
             errors: String::new(),
+            raw: false,
             exit: 0,
         }
     }
@@ -76,18 +82,26 @@ fn main() {
     let as_json = args::wants_json(&raw);
     let exit = match args::parse(raw).and_then(run) {
         Ok(out) => {
-            if as_json {
-                print(&format!("{}\n", out.json));
+            let written = if as_json {
+                write(io::stdout(), &format!("{}\n", out.json), out.raw)
             } else {
-                print(&out.text);
-                let _ = std::io::stderr().write_all(out.errors.as_bytes());
+                write(io::stdout(), &out.text, out.raw)
+                    .and_then(|()| write(io::stderr(), &out.errors, out.raw))
+            };
+            match written {
+                Ok(()) => out.exit,
+                Err(e) => {
+                    note(&format!("вывод не записан: {e}"));
+                    EXIT_FAILED
+                }
             }
-            out.exit
         }
         Err(e) => {
             if as_json {
                 let error = json!({"code": e.code, "message": e.message});
-                print(&format!("{}\n", json!({"error": error, "exit": e.exit})));
+                let text = format!("{}\n", json!({"error": error, "exit": e.exit}));
+                // Код и так говорит о неудаче.
+                let _ = write(io::stdout(), &text, false);
             } else {
                 note(&e.message);
             }
@@ -97,15 +111,24 @@ fn main() {
     std::process::exit(exit);
 }
 
-/// Без `println!`: он паникует, когда читатель закрыл канал (`homectl ps pc | head`).
-fn print(text: &str) {
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+/// Без `println!`: он паникует, когда вывод не принимают.
+fn write(mut out: impl Write + IsTerminal, text: &str, raw: bool) -> io::Result<()> {
+    let cleaned;
+    let mut text = text;
+    if !raw && out.is_terminal() {
+        cleaned = show::terminal(text);
+        text = &cleaned;
+    }
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        // Читатель взял, сколько хотел: `homectl ps pc | head`.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        r => r,
+    }
 }
 
 /// Сообщение человеку в stderr.
 pub fn note(text: &str) {
-    let _ = writeln!(std::io::stderr(), "{}", show::clean(text));
+    let _ = writeln!(io::stderr(), "{}", show::clean(text));
 }
 
 fn run(args: Args) -> Res<Output> {
@@ -138,7 +161,7 @@ fn run(args: Args) -> Res<Output> {
             if options.no_wait {
                 return Ok(task::started(id));
             }
-            Ok(task::finish_run(task::wait(&mut api, id)?))
+            Ok(task::finish_run(task::wait(&mut api, id)?, options.raw))
         }
         Command::Ps { machine } => {
             let what = ("processes", "list", json!({}));

@@ -89,7 +89,7 @@ impl Target {
     }
 }
 
-/// Почему ответа нет. Для `POST` разница важна: повторить его можно только в первом случае.
+/// Почему ответа нет.
 #[derive(Debug)]
 pub enum Lost {
     /// Запрос точно не дошёл.
@@ -137,7 +137,7 @@ impl Reply {
 
     /// Так отвечает прокси, пока сервер перезапускается.
     pub fn temporary(&self) -> bool {
-        matches!(self.status, 429 | 502 | 503 | 504)
+        matches!(self.status, 502..=504)
     }
 
     pub fn failure(&self) -> Failure {
@@ -237,11 +237,8 @@ impl Client {
     }
 
     pub fn send(&mut self, request: &Request) -> Result<Reply, Lost> {
-        // Простоявшее соединение сервер мог закрыть. Для POST это неотличимо от
-        // выполненного запроса, поэтому ему всегда новое; остальные можно повторить.
-        if request.method == "POST" {
-            self.conn = None;
-        }
+        // Простоявшее соединение сервер мог закрыть. Повтор безопасен для всех запросов:
+        // создание задачи различается по `request_id`.
         let reused = self.conn.is_some();
         match self.send_once(request) {
             Err(Lost::Unknown(_)) if reused => self.send_once(request),

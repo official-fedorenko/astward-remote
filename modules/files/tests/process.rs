@@ -395,6 +395,32 @@ fn trailing_slash_does_not_follow_link() {
     }
 }
 
+/// Имя, которое само помещается, а с суффиксом временного файла уже нет.
+#[test]
+fn long_names_are_written() {
+    let d = Dir::new();
+    // Отличие только в конце: временные имена не должны совпасть.
+    let names = ["я".repeat(125) + "1", "я".repeat(125) + "2"];
+    let mut open: Vec<Module> = names
+        .iter()
+        .map(|n| {
+            let (m, resume) = write(&d.0.join(n), b"data");
+            assert_eq!(resume["offset"], 0);
+            m
+        })
+        .collect();
+    for m in &mut open {
+        m.data(b"data");
+    }
+    for m in open {
+        ok(m.eof());
+    }
+    for n in &names {
+        assert_eq!(fs::read(d.0.join(n)).unwrap(), b"data");
+    }
+    assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+}
+
 /// `.part` рядом принадлежит другой программе.
 #[test]
 fn foreign_part_file_survives() {

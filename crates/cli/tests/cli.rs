@@ -252,8 +252,11 @@ fn run_passes_output_and_exit_code() {
         (r.exit, r.out.as_str(), r.err.as_str()),
         (3, "привет\n", "беда\n")
     );
+    let mut body = server.body("POST /tasks");
+    let unique = body.as_object_mut().unwrap().remove("request_id").unwrap();
+    assert_eq!(unique.as_str().unwrap().len(), 32);
     assert_eq!(
-        server.body("POST /tasks"),
+        body,
         json!({"machine": 3, "module": "exec", "action": "run", "run_as": "user",
                "args": {"cmd": "dir /b --json"}, "timeout_ms": 5000})
     );
@@ -287,15 +290,16 @@ fn approval_is_awaited() {
     assert!(r.err.contains("отклонил"), "{}", r.err);
 
     // Срок подтверждения и машина не в сети дают одно состояние, но разный смысл.
-    let server = simple(&["pending_approval", "expired"], json!({}));
+    let error = |code: &str| json!({"error": {"code": code, "message": "срок"}});
+    let server = simple(&["pending_approval", "expired"], error("not_approved"));
     let r = Home::new(&server.url).run(&["--json", "ps", "ноут"]);
     assert_eq!(r.exit, 254);
     let v: Value = serde_json::from_str(&r.out).unwrap();
     assert_eq!(
         (&v["error"]["code"], &v["exit"]),
-        (&json!("expired"), &json!(254))
+        (&json!("not_approved"), &json!(254))
     );
-    let server = simple(&["expired"], json!({}));
+    let server = simple(&["expired"], error("offline"));
     let r = Home::new(&server.url).run(&["run", "ноут", "x"]);
     assert_eq!(r.exit, 253);
     assert!(r.err.contains("не в сети"));
@@ -341,16 +345,41 @@ fn broken_link_while_waiting_is_survived() {
     assert!(r.err.contains("пробую ещё"));
 }
 
-/// Ответ на создание потерян: повтор мог бы выполнить команду дважды.
+/// Ответ на создание потерян. Повтор идёт с тем же `request_id`, у другой задачи он свой.
 #[test]
-fn lost_creation_is_not_repeated() {
+fn lost_creation_is_repeated_with_same_id() {
+    let server = Server::start(|s, n| match (s.what.as_str(), n) {
+        ("GET /machines", _) => machines(),
+        ("POST /tasks", 1) => Reply::Drop,
+        ("POST /tasks", 2) => Reply::Json(502, json!(null)),
+        ("POST /tasks", _) => created("sent"),
+        ("GET /tasks/7", n) => task(&["ok"], n, json!({"exit_code": 0})),
+        _ => panic!("{}", s.what),
+    });
+    let home = Home::new(&server.url);
+    assert_eq!(home.run(&["run", "ноут", "x"]).exit, 0);
+    assert_eq!(home.run(&["run", "ноут", "x"]).exit, 0);
+    let log = server.log.lock().unwrap();
+    let posts: Vec<&Seen> = log.iter().filter(|s| s.what == "POST /tasks").collect();
+    // Соединение после `GET /machines` общее, поэтому первый повтор мгновенный.
+    assert_eq!(posts.len(), 4);
+    assert!(posts[0] == posts[1] && posts[1] == posts[2]);
+    assert_ne!(posts[2].body, posts[3].body);
+}
+
+/// Отказ сервера это ответ, а не обрыв: повторять нечего.
+#[test]
+fn refused_creation_is_not_repeated() {
     let server = Server::start(|s, _| match s.what.as_str() {
         "GET /machines" => machines(),
-        _ => Reply::Drop,
+        _ => Reply::Json(
+            429,
+            json!({"error": {"code": "too_many_tasks", "message": "много"}}),
+        ),
     });
     let r = Home::new(&server.url).run(&["run", "ноут", "x"]);
     assert_eq!(r.exit, 255);
-    assert!(r.err.contains("неизвестно"), "{}", r.err);
+    assert!(r.err.contains("too_many_tasks"), "{}", r.err);
     assert_eq!(server.seen(), ["GET /machines", "POST /tasks"]);
 }
 
@@ -437,6 +466,125 @@ fn put_resumes_by_number() {
     let seen = server.seen();
     assert!(!seen.contains(&"POST /tasks".to_owned()));
     assert_eq!(seen.iter().filter(|s| s.starts_with("PUT")).count(), 1);
+}
+
+/// Ответ на последний кусок потерян, а задача уже кончилась и запись о файле удалена.
+#[test]
+fn put_believes_task_state() {
+    let gone = || {
+        Reply::Json(
+            404,
+            json!({"error": {"code": "not_found", "message": "нет"}}),
+        )
+    };
+    let server = Server::start(move |s, n| match s.what.as_str() {
+        "GET /machines" => machines(),
+        "POST /tasks" => created("awaiting_input"),
+        // Первый обрыв клиент повторяет сразу, поэтому нужен и второй.
+        "PUT /tasks/7/input" => Reply::Drop,
+        "GET /tasks/7/input" => gone(),
+        "GET /tasks/7" => task(&["ok"], n, json!({})),
+        _ => panic!("{}", s.what),
+    });
+    let home = Home::new(&server.url);
+    fs::write(home.path("f"), "x").unwrap();
+    let r = home.run(&["put", "ноут", &home.path("f"), "/x"]);
+    assert_eq!(r.exit, 0, "{}", r.err);
+    let r = home.run(&["put", "--resume", "7", &home.path("f")]);
+    assert_eq!(r.exit, 0, "{}", r.err);
+}
+
+#[cfg(target_os = "linux")]
+fn homectl(home: &Home, args: &[&str]) -> Command {
+    let mut c = Command::new(program("homectl"));
+    c.args(["--config", &home.path("client.json")]);
+    c.args(args).stdin(Stdio::null());
+    c
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unwritten_output_is_failure() {
+    let server = simple(&["ok"], json!({"exit_code": 0, "stdout": "важное\n"}));
+    let home = Home::new(&server.url);
+    for args in [&["run", "ноут", "x"][..], &["--json", "machines"]] {
+        let full = fs::OpenOptions::new().write(true).open("/dev/full");
+        let out = homectl(&home, args).stdout(full.unwrap()).output().unwrap();
+        assert_eq!(out.status.code(), Some(255));
+        assert!(String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("не записан"));
+    }
+    // Закрытый канал не ошибка: читателю хватило.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = homectl(&home, &["machines"]).stdout(writer).status();
+    assert_eq!(status.unwrap().code(), Some(0));
+}
+
+/// В настоящем терминале опасное вычищено, с `--raw` и в канале вывод нетронут.
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_output_is_cleaned() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    const EVIL: &str = "\x1b]52;c;QQ==\x07\x1b[31mцвет\n";
+    let server = simple(
+        &["ok"],
+        json!({"exit_code": 0, "stdout": EVIL, "stderr": EVIL}),
+    );
+    let home = Home::new(&server.url);
+    let on_terminal = |args: &[&str]| {
+        let (mut master, mut slave) = (0, 0);
+        let none = std::ptr::null_mut();
+        // SAFETY: оба дескриптора после проверки принадлежат только нам.
+        let (master, slave) = unsafe {
+            let made = libc::openpty(&mut master, &mut slave, none, none.cast(), none.cast());
+            assert_eq!(made, 0);
+            (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+        };
+        let mut c = homectl(&home, args);
+        c.stdout(slave.try_clone().unwrap()).stderr(slave);
+        assert!(c.status().unwrap().success());
+        // Копии конца терминала закрываются вместе с командой, иначе чтение не кончится.
+        drop(c);
+        let mut out = Vec::new();
+        // После закрытия другого конца Linux отдаёт остаток и затем EIO.
+        let _ = fs::File::from(master).read_to_end(&mut out);
+        String::from_utf8(out).unwrap()
+    };
+    let shown = on_terminal(&["run", "ноут", "x"]);
+    assert_eq!(shown.matches("\x1b[31mцвет").count(), 2, "{shown:?}");
+    assert!(
+        !shown.contains("\x1b]") && !shown.contains('\x07'),
+        "{shown:?}"
+    );
+    let raw = on_terminal(&["run", "--raw", "ноут", "x"]);
+    assert_eq!(raw.matches("\x1b]52").count(), 2, "{raw:?}");
+    let piped = home.run(&["run", "ноут", "x"]);
+    assert_eq!((piped.out.as_str(), piped.err.as_str()), (EVIL, EVIL));
+}
+
+/// Замена сокета проверяет то же, что замена `/dev/null`, но без root и без вреда.
+#[cfg(unix)]
+#[test]
+fn get_replaces_only_files() {
+    let server = sender(b"new".to_vec(), "screenshot.jpg", None);
+    let home = Home::new(&server.url);
+    let (socket, link) = (home.path("s"), home.path("l"));
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let r = home.run(&["get", "--overwrite", "ноут", "/x", &socket]);
+    assert_eq!(r.exit, 255);
+    assert!(r.err.contains("не обычный файл"), "{}", r.err);
+    assert!(server.seen().is_empty());
+    // Ссылка заменяется сама, её цель остаётся.
+    fs::write(home.path("t"), "old").unwrap();
+    std::os::unix::fs::symlink(home.path("t"), &link).unwrap();
+    assert_eq!(
+        home.run(&["get", "--overwrite", "ноут", "/x", &link]).exit,
+        0
+    );
+    assert_eq!(fs::read(&link).unwrap(), b"new");
+    assert_eq!(fs::read(home.path("t")).unwrap(), b"old");
 }
 
 #[test]
