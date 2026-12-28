@@ -109,7 +109,7 @@ pub fn started(id: u64) -> Output {
     Output::new(json!({ "id": id }), format!("{id}\n"))
 }
 
-fn is_final(state: &str) -> bool {
+pub fn is_final(state: &str) -> bool {
     matches!(
         state,
         "ok" | "error" | "cancelled" | "timeout" | "lost" | "expired" | "denied"

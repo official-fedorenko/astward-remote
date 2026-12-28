@@ -7,7 +7,7 @@ use crate::{
     task::{self, TaskOptions, What},
     Failure, Output, Res,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -67,12 +67,27 @@ fn check_target(path: &Path, overwrite: bool) -> Res<()> {
         Err(e) => return Err(failed(path)(e)),
         Ok(m) if m.is_dir() => "это каталог, укажите имя файла",
         // Устройство вроде /dev/null заменилось бы обычным файлом.
-        Ok(m) if !m.is_file() && !m.is_symlink() => "это не обычный файл",
+        Ok(m) if !m.is_file() && !(m.is_symlink() && replaceable_link(path)) => {
+            "это не обычный файл"
+        }
         Ok(_) if overwrite => return Ok(()),
         Ok(_) => "уже существует, нужен --overwrite",
     };
     let text = format!("{}: {text}", path.display());
     Err(Failure::new("local_file", text))
+}
+
+/// Ссылка на файл или в никуда. Ссылки в `/dev` (`stdout`, `fd`) нужны другим программам,
+/// на что бы они сейчас ни вели.
+fn replaceable_link(path: &Path) -> bool {
+    let dir = path.parent().and_then(|d| fs::canonicalize(d).ok());
+    if cfg!(unix) && dir.is_some_and(|d| d.starts_with("/dev")) {
+        return false;
+    }
+    match fs::metadata(path) {
+        Ok(target) => target.is_file(),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 /// Выполняет действие и сохраняет его единственный артефакт в `local`.
@@ -152,9 +167,13 @@ pub fn put(
             let id = task::start(api, &machine, what, Some(input), options)?;
             (id, size, 0)
         }
-        // Файл уже принят: останется дождаться итога.
-        PutTarget::Resume(id) => (id, meta.len(), accepted(api, id)?.unwrap_or(meta.len())),
+        PutTarget::Resume(id) => {
+            check_resumed(id, &api.get_patiently(&format!("/tasks/{id}"))?)?;
+            // Файл уже принят: останется дождаться итога.
+            (id, meta.len(), accepted(api, id)?.unwrap_or(meta.len()))
+        }
     };
+    let before = from == size && size > 0;
     upload(api, id, &mut file, local, size, from).map_err(|mut e| {
         if e.code == "network" {
             let name = local.display();
@@ -167,8 +186,28 @@ pub fn put(
     }
     let t = task::wait(api, id)?;
     task::check(&t)?;
-    let text = format!("отправлено: {}\n", show::size(size));
+    let text = if before {
+        "файл был принят раньше, задача выполнена\n".to_owned()
+    } else {
+        format!("отправлено: {}\n", show::size(size))
+    };
     Ok(Output::new(t, text))
+}
+
+/// Под ошибочным номером может быть любая задача, и её успех ничего не говорит о файле.
+fn check_resumed(id: u64, t: &Value) -> Res<()> {
+    if (t["module"].as_str(), t["action"].as_str()) != (Some("files"), Some("write")) {
+        let text = format!("задача {id} не отправка файла, проверьте номер");
+        return Err(Failure::new("bad_task", text));
+    }
+    let state = show::field(t, "state");
+    if task::is_final(&state) {
+        let text = format!(
+            "задача {id} уже закончена ({state}), файл сейчас не отправлялся. Подробнее: homectl task {id}"
+        );
+        return Err(Failure::new("already_finished", text));
+    }
+    Ok(())
 }
 
 fn hash(file: &mut File) -> io::Result<(u64, String)> {

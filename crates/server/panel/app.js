@@ -667,16 +667,37 @@ async function wake(id, ms, signal) {
   await Promise.race([hit, sleep(ms, signal)]).finally(() => done.abort());
 }
 
-/** Ответ мог потеряться вместе со связью: с тем же `request_id` повтор не создаст вторую задачу. */
+/** Запросы без ответа: задача могла создаться. Повтор того же действия идёт с прежним номером. */
+const unanswered = new Map();
+/** Их повтор безвреден, а прежняя задача принесла бы устаревший ответ. */
+const HARMLESS = new Set(['files.list', 'files.stat', 'files.read', 'processes.list', 'screenshot.list', 'screenshot.capture', 'exec.shell']);
+
+/** С тем же `request_id` сервер возвращает уже созданную задачу, а не делает вторую. */
 async function create(spec, signal) {
-  const body = { ...spec, request_id: [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('') };
-  for (let pause = 1000; ; pause *= 2) {
-    try {
-      return await api('POST', '/tasks', body, { signal });
-    } catch (e) {
-      if (!e.offline || pause > 4000) throw e;
+  const key = JSON.stringify(spec);
+  const old = unanswered.get(key);
+  unanswered.delete(key);
+  // Сервер помнит номера сутки.
+  const request_id = old && nowS() - old.at < 82800 ? old.request_id
+    : [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  let lost = false;
+  try {
+    for (let pause = 1000; ; pause *= 2) {
+      try {
+        const r = await api('POST', '/tasks', { ...spec, request_id }, { signal });
+        lost = false;
+        return r;
+      } catch (e) {
+        lost = e.offline || e.name === 'AbortError' || e.code === 'bad_json';
+        if (!e.offline || pause > 4000) throw e;
+      }
       await sleep(pause, signal);
     }
+  } catch (e) {
+    if (!lost || HARMLESS.has(`${spec.module}.${spec.action}`)) throw e;
+    unanswered.set(key, { request_id, at: old?.request_id === request_id ? old.at : nowS() });
+    if (e.name === 'AbortError') throw e;
+    throw new ApiError(0, 'offline', `${e.status ? `Сервер ответил ошибкой ${e.status}.` : e.message} Задача могла создаться: проверьте в разделе «Задачи». Если повторить, ничего не меняя, второй не будет.`);
   }
 }
 
@@ -2263,12 +2284,13 @@ function scriptsView({ signal }) {
     const machines = arr(s.machines).filter((mid) => machine(mid));
     if (!machines.length) throw new Error('У сценария не выбраны машины.');
     const picks = machines.map((mid) => ({ mid, ...check([bdi(machineName(mid)), machine(mid).online ? '' : ', не в сети'], { checked: machine(mid).online }) }));
+    // Переживает ошибку на одной из машин: на остальных повторное нажатие не запустит сценарий снова.
+    const made = new Map();
     const ids = await confirmBox(`Запустить «${clean(s.name)}»?`, [argList(s.args), picks.map((p) => p.el)], 'Запустить', async () => {
       const on_ = picks.filter((p) => p.box.checked);
       if (!on_.length) throw new Error('Отметьте хотя бы одну машину.');
-      const made = [];
-      for (const p of on_) made.push([p.mid, (await create({ machine: p.mid, script_id: s.id })).id]);
-      return made;
+      for (const p of on_) if (!made.has(p.mid)) made.set(p.mid, (await create({ machine: p.mid, script_id: s.id })).id);
+      return [...made];
     });
     if (ids) fill(out, ids.map(([mid, id]) => h('div', null, h('h3', null, machineName(mid)), taskView(id, { signal }))));
   };

@@ -3,6 +3,7 @@
 #   wsl -d Ubuntu -- bash /mnt/e/claude/homectl/tools/dist.sh КАТАЛОГ_WINDOWS [КОММИТ]
 # Настоящим ключом подписывает release.sh: он задаёт HOMECTL_DIST_KEY и передаёт пароль первой строкой stdin.
 # Итог: КАТАЛОГ/{linux,windows}/: сервер, агент, modules/<имя>/{бинарник,manifest.json,manifest.sig}
+# и файлы COMMIT (появляется последним: нет его, выпуск неполный) и KEY (чьим ключом подписано).
 set -euo pipefail
 out=$1; rev=${2:-HEAD}; cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH" CARGO_TERM_COLOR=never CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
@@ -11,31 +12,47 @@ base="$HOME/.cache/homectl-target/dist"; key="$HOME/.homectl/test-sign.key"; pas
 if [ -n "${HOMECTL_DIST_KEY:-}" ]; then
   base="$HOME/.cache/homectl-target/release"; key=$HOMECTL_DIST_KEY; IFS= read -r password
 fi
+if [ -z "${HOMECTL_DIST_KEY:-}" ] && grep -qsF настоящий "$out/KEY"; then
+  echo "в $out лежит выпуск с настоящим ключом, тестовым он не заменяется: укажите другой каталог" >&2; exit 1
+fi
+commit=$(git -c safe.directory='*' rev-parse --short "$rev^{commit}")
 src="$base/src"; mkdir -p "$base/tmp" "$HOME/.homectl"; rm -rf "$src"; mkdir "$src"
 # /tmp в WSL лежит в памяти, и нескольким сборкам сразу его не хватает.
 export TMPDIR="$base/tmp"
-git -c safe.directory='*' archive "$rev" | tar x -C "$src"
+# -m: со временем коммита cargo счёл бы старый код уже собранным и оставил программы из нового.
+git -c safe.directory='*' archive "$commit" | tar x -m -C "$src"
 cd "$src"
 CARGO_TARGET_DIR="$base/tool" cargo build -q --release -p homectl-manifest --features cli --bin homectl-sign
 sign="$base/tool/release/homectl-sign"
 with_key() { "$sign" "$@" < <(printf '%s\n' "$password"); }
 [ -n "${HOMECTL_DIST_KEY:-}" ] || [ -e "$key" ] || "$sign" keygen --out "$key" --no-passphrase >/dev/null
 export HOMECTL_SIGN_PUBKEY; HOMECTL_SIGN_PUBKEY=$(with_key pubkey --key "$key")
+kind=ТЕСТОВЫЙ
+if [ -n "${HOMECTL_DIST_KEY:-}" ]; then
+  kind=настоящий; test_key="$HOME/.homectl/test-sign.key"
+  if [ -e "$test_key" ] && [ "$("$sign" pubkey --key "$test_key" </dev/null)" = "$HOMECTL_SIGN_PUBKEY" ]; then
+    echo "$key это тестовый ключ" >&2; exit 1
+  fi
+fi
 build() { CARGO_TARGET_DIR="$base/$1" cargo build -q --release --workspace --target "$1"; }
 build x86_64-unknown-linux-musl </dev/null & a=$!; build x86_64-pc-windows-gnu </dev/null & b=$!; wait $a; wait $b
+new="$out/.new"; rm -rf "$new"; mkdir -p "$new"
 for os in linux windows; do
   if [ $os = linux ]; then t=x86_64-unknown-linux-musl; e=; else t=x86_64-pc-windows-gnu; e=.exe; fi
-  r="$base/$t/$t/release"; d="$out/$os"; rm -rf "$d.new"; mkdir -p "$d.new"
-  for b in homectl-server homectl-agent homectl; do [ -e "$r/$b$e" ] && cp "$r/$b$e" "$d.new/"; done
+  r="$base/$t/$t/release"; d="$new/$os"; mkdir "$d"
+  for b in homectl-server homectl-agent homectl; do [ -e "$r/$b$e" ] && cp "$r/$b$e" "$d/"; done
   for m in exec files processes screenshot; do
     [ -e "modules/$m/manifest.template.json" ] || continue
-    mkdir -p "$d.new/modules/$m"; cp "$r/$m$e" "$d.new/modules/$m/"
+    mkdir -p "$d/modules/$m"; cp "$r/$m$e" "$d/modules/$m/"
     with_key sign --key "$key" --binary "$r/$m$e" --template "modules/$m/manifest.template.json" \
-      --version "$(sed -n 's/^version = "\(.*\)"/\1/p' modules/$m/Cargo.toml | head -1)" --target $t --out "$d.new/modules/$m" >/dev/null
-    "$sign" verify --manifest "$d.new/modules/$m/manifest.json" --signature "$d.new/modules/$m/manifest.sig" \
-      --binary "$d.new/modules/$m/$m$e" --component module --name "$m" --pubkey "$HOMECTL_SIGN_PUBKEY" >/dev/null
+      --version "$(sed -n 's/^version = "\(.*\)"/\1/p' modules/$m/Cargo.toml | head -1)" --target $t --out "$d/modules/$m" >/dev/null
+    "$sign" verify --manifest "$d/modules/$m/manifest.json" --signature "$d/modules/$m/manifest.sig" \
+      --binary "$d/modules/$m/$m$e" --component module --name "$m" --pubkey "$HOMECTL_SIGN_PUBKEY" >/dev/null
   done
-  rm -rf "$d"; mv "$d.new" "$d"
 done
-git -C "$OLDPWD" -c safe.directory='*' rev-parse --short "$rev" > "$out/COMMIT" 2>/dev/null || true
-find "$out" -type f \( -name '*.exe' -o -perm -u+x \) ! -name '*.json' ! -name '*.sig' ! -name COMMIT -printf '%s %P\n' | sort -k2
+printf '%s\n' "$kind" "$HOMECTL_SIGN_PUBKEY" > "$new/KEY"; echo "$commit" > "$new/COMMIT"
+rm -f "$out/COMMIT"; mv -f "$new/KEY" "$out/KEY"
+for os in linux windows; do rm -rf "${out:?}/$os"; mv "$new/$os" "$out/$os"; done
+mv "$new/COMMIT" "$out/COMMIT"; rmdir "$new"
+echo "коммит $commit, ключ: $kind"
+find "$out" -type f \( -name '*.exe' -o -perm -u+x \) ! -name '*.json' ! -name '*.sig' ! -name COMMIT ! -name KEY -printf '%s %P\n' | sort -k2

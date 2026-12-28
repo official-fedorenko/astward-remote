@@ -417,7 +417,10 @@ fn receiver(size: usize, stored: Arc<Mutex<Vec<u8>>>) -> Server {
                     json!({"offset": stored.len(), "state": "awaiting_input"}),
                 )
             }
-            "GET /tasks/7" => task(&["pending_approval", "running", "ok"], n, json!({})),
+            "GET /tasks/7" => {
+                let kind = json!({"module": "files", "action": "write"});
+                task(&["pending_approval", "running", "ok"], n, kind)
+            }
             _ => panic!("{}", s.what),
         }
     })
@@ -490,8 +493,32 @@ fn put_believes_task_state() {
     fs::write(home.path("f"), "x").unwrap();
     let r = home.run(&["put", "ноут", &home.path("f"), "/x"]);
     assert_eq!(r.exit, 0, "{}", r.err);
-    let r = home.run(&["put", "--resume", "7", &home.path("f")]);
-    assert_eq!(r.exit, 0, "{}", r.err);
+}
+
+/// Под ошибочным номером другая или уже законченная задача: это не успех.
+#[test]
+fn resume_checks_task() {
+    let write = json!({"module": "files", "action": "write"});
+    for (kind, state, text) in [
+        (json!({}), "ok", "не отправка файла"),
+        (json!({}), "running", "не отправка файла"),
+        (write.clone(), "ok", "уже закончена (ok)"),
+        (write.clone(), "expired", "уже закончена (expired)"),
+    ] {
+        let server = Server::start(move |s, n| match s.what.as_str() {
+            "GET /tasks/7" => task(&[state], n, kind.clone()),
+            _ => Reply::Json(
+                404,
+                json!({"error": {"code": "not_found", "message": "нет"}}),
+            ),
+        });
+        let home = Home::new(&server.url);
+        fs::write(home.path("f"), "data").unwrap();
+        let r = home.run(&["put", "--resume", "7", &home.path("f")]);
+        assert_eq!((r.exit, r.out.as_str()), (255, ""));
+        assert!(r.err.contains(text), "{}", r.err);
+        assert!(!server.seen().iter().any(|s| s.starts_with("PUT")));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -585,6 +612,26 @@ fn get_replaces_only_files() {
     );
     assert_eq!(fs::read(&link).unwrap(), b"new");
     assert_eq!(fs::read(home.path("t")).unwrap(), b"old");
+
+    let requests = server.seen().len();
+    let device = home.path("d");
+    std::os::unix::fs::symlink("/dev/null", &device).unwrap();
+    // Стандартный вывод здесь обычный файл, но ссылка в /dev общая для всех программ.
+    let log = fs::File::create(home.path("log")).unwrap();
+    let mut c = Command::new(program("homectl"));
+    c.args(["--config", &home.path("client.json"), "get", "--overwrite"]);
+    c.args(["ноут", "/x", "/dev/stdout"]).stdin(Stdio::null());
+    let stdout = c.stdout(log).output().unwrap();
+    let err = String::from_utf8(stdout.stderr).unwrap();
+    assert!(err.contains("не обычный файл"), "{err}");
+    let r = home.run(&["get", "--overwrite", "ноут", "/x", &device]);
+    assert!(
+        r.exit == 255 && r.err.contains("не обычный файл"),
+        "{}",
+        r.err
+    );
+    assert!(fs::symlink_metadata(&device).unwrap().is_symlink());
+    assert_eq!(server.seen().len(), requests);
 }
 
 #[test]
