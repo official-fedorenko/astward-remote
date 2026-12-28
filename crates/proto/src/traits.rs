@@ -20,9 +20,12 @@ pub trait Module: Send + Sync {
     ) -> Result<Box<dyn TaskHandle>, TaskError>;
 }
 
+/// Методы не блокируют: их зовёт поток, который держит соединение.
 pub trait TaskHandle: Send {
     fn input(&mut self, data: &[u8]) -> io::Result<()>;
     fn close_input(&mut self);
+    /// Сервер разрешил отправить ещё `bytes` байт потока.
+    fn credit(&mut self, stream: u8, bytes: u64);
     fn event(&mut self, name: &str, data: &str) -> io::Result<()>;
     fn cancel(&mut self);
 }
@@ -41,7 +44,7 @@ pub struct Task {
 }
 
 pub struct TaskError {
-    pub code: &'static str,
+    pub code: String,
     pub message: String,
 }
 
@@ -50,6 +53,15 @@ pub enum ModuleEvent {
         id: u64,
         stream: u8,
         bytes: Vec<u8>,
+    },
+    Eof {
+        id: u64,
+        stream: u8,
+    },
+    /// Вход записан в stdin модуля: можно выдать `credit`.
+    InputConsumed {
+        id: u64,
+        bytes: u64,
     },
     Event {
         id: u64,

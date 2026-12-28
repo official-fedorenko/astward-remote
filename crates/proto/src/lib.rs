@@ -33,9 +33,19 @@ pub fn valid_module_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
         && name != "core"
+        && !name.starts_with('-')
+        && !windows_device(name)
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// `con`, `com1` и подобные имена Windows не даёт использовать как каталоги.
+fn windows_device(name: &str) -> bool {
+    matches!(name, "con" | "prn" | "aux" | "nul")
+        || (name.len() == 4
+            && (name.starts_with("com") || name.starts_with("lpt"))
+            && name.as_bytes()[3].is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -52,7 +62,7 @@ mod tests {
     #[test]
     fn module_names() {
         assert!(valid_module_name("files"));
-        for bad in ["", "core", "../x", "A", "a b"] {
+        for bad in ["", "core", "../x", "A", "a b", "con", "com1", "-x"] {
             assert!(!valid_module_name(bad), "{bad}");
         }
     }
