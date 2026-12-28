@@ -2,20 +2,29 @@
 # Проверка проекта. Запуск из Windows:
 #   wsl -d Ubuntu -- bash /mnt/e/claude/homectl/tools/check.sh [linux|windows|clippy|fmt|size ...]
 # Без аргументов: fmt, clippy, linux и windows параллельно. Каталоги сборки в WSL, у каждой цели свой.
+#   -s ИМЯ    отдельный слот сборки (у каждого параллельного исполнителя свой)
+#   -p ПАКЕТ  только этот пакет, можно повторять; по умолчанию весь workspace
+# Одновременно работают не более двух проверок, остальные ждут: в WSL мало памяти.
 set -u
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH" CARGO_TERM_COLOR=never
-base="$HOME/.cache/homectl-target"; logs="$base/logs"; mkdir -p "$logs"
+slot=main; pk=()
+while getopts s:p: o; do case $o in s) slot=$OPTARG;; p) pk+=(-p "$OPTARG");; *) exit 2;; esac; done; shift $((OPTIND-1))
+[[ $slot =~ ^[a-z0-9-]+$ ]] || exit 2
+[ ${#pk[@]} -eq 0 ] && pk=(--workspace)
+root="$HOME/.cache/homectl-target"; base="$root/$slot"; logs="$base/logs"; mkdir -p "$logs"
+exec 8>"$root/lock1" 9>"$root/lock2"
+until flock -n 8 || flock -n 9; do sleep 1; done
 WIN=x86_64-pc-windows-gnu; MUSL=x86_64-unknown-linux-musl
 # Windows-тесты запускаются на самой Windows через interop WSL.
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
-fmt()     { cargo fmt --all --check; }
-clippy()  { CARGO_TARGET_DIR="$base/clippy" cargo clippy -q --workspace --all-targets -- -D warnings; }
-linux()   { CARGO_TARGET_DIR="$base/linux" cargo test -q --workspace; }
-windows() { CARGO_TARGET_DIR="$base/windows" cargo test -q --workspace --target $WIN; }
-size()    { CARGO_TARGET_DIR="$base/size" cargo build -q --release --workspace --target $MUSL &&
-            CARGO_TARGET_DIR="$base/size" cargo build -q --release --workspace --target $WIN &&
+fmt()     { if [ "${pk[0]}" = --workspace ]; then cargo fmt --all --check; else cargo fmt "${pk[@]}" --check; fi; }
+clippy()  { CARGO_TARGET_DIR="$base/clippy" cargo clippy -q "${pk[@]}" --all-targets -- -D warnings; }
+linux()   { CARGO_TARGET_DIR="$base/linux" cargo test -q "${pk[@]}"; }
+windows() { CARGO_TARGET_DIR="$base/windows" cargo test -q "${pk[@]}" --target $WIN; }
+size()    { CARGO_TARGET_DIR="$base/size" cargo build -q --release "${pk[@]}" --target $MUSL &&
+            CARGO_TARGET_DIR="$base/size" cargo build -q --release "${pk[@]}" --target $WIN &&
             find "$base/size"/*/release -maxdepth 1 -type f \( -perm -u+x -o -name '*.exe' \) -printf '%s %P %h\n'; }
 [ $# -eq 0 ] && set -- fmt clippy linux windows
 declare -A pid; rc=0

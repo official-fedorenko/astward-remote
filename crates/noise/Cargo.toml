@@ -1,0 +1,8 @@
+[package]
+name = "homectl-noise"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+homectl-proto.workspace = true
+snow = "0.10"

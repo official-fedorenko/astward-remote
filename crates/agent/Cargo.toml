@@ -1,0 +1,11 @@
+[package]
+name = "homectl-agent"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+homectl-proto.workspace = true
+homectl-noise.workspace = true
+homectl-manifest.workspace = true
+serde.workspace = true
+serde_json.workspace = true

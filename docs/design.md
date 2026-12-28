@@ -1,0 +1,94 @@
+# design.md: устройство реализации
+
+Дополняет protocol.md и plugins.md. Решения приняты оркестратором 29.12.2026 по поручению владельца.
+
+## Крейты
+
+| Путь | Пакет / бинарник | Что внутри |
+|---|---|---|
+| `crates/proto` | `homectl-proto` | кадры, сообщения, трейты |
+| `crates/noise` | `homectl-noise` | Noise IK без ввода-вывода: `Initiator`, `Responder`, `Session` (encrypt/decrypt), генерация ключей |
+| `crates/manifest` | `homectl-manifest`, бинарник `homectl-sign` (feature `cli`) | манифест, проверка и создание подписи, `keygen`, `sign` |
+| `crates/module-sdk` | `homectl-module-sdk` | цикл stdin/stdout для модулей |
+| `crates/agent` | `homectl-agent` | агент, без tokio |
+| `crates/server` | `homectl-server` | сервер, lib + bin, чтобы тесты поднимали его в процессе |
+| `modules/exec`, `files`, `processes`, `screenshot` | одноимённые бинарники | модули |
+
+## Строка подключения
+
+`hc1.` + base64url без `=` от JSON:
+
+```json
+{"e":[{"u":"wss://node.example.com/agent","k":"<base64 публичного ключа сервера>","p":10}],"t":"<токен>"}
+```
+
+`p`: приоритет, меньше значит важнее. Агент принимает строку через `-install --connect <строка>`, `--connect-file <путь>`
+или запрос в консоли. `ws://` разрешён только для loopback и частных адресов (шифрует всё равно Noise).
+
+## Где лежат ключи и данные
+
+| Что | Где |
+|---|---|
+| Агент, служба Windows | `%ProgramData%\homectl\`, доступ только SYSTEM и Administrators |
+| Агент, пользователь Windows | `%LOCALAPPDATA%\homectl\` |
+| Агент, служба Linux | `/etc/homectl/` (ключ, конфиг, 0600), программа и модули в `/opt/homectl/` |
+| Агент, пользователь Linux | `~/.local/share/homectl/`, 0700 |
+| Сервер | `--data <каталог>`: `server.key` (0600), `homectl.db`, `artifacts/`, `inputs/`, `packages/` |
+| Ключ подписи | `%USERPROFILE%\.homectl\sign.key` на основном ПК; в репозиторий и на VPS не попадает |
+
+Публичный ключ подписи вшивается при сборке из переменной `HOMECTL_SIGN_PUBKEY` (base64). Без неё сборка идёт,
+но любая подпись считается неверной. Закрытый ключ агента и токены в логи не пишутся.
+Конфиг агента `config.json`: `endpoints`, `disabled_modules`, `allow_unsigned_modules`, `mdns`, `service_name`, `bin_name`.
+Запись всех файлов состояния: временный файл, fsync, переименование.
+
+## Сервер
+
+`homectl-server --data DIR [--panel 127.0.0.1:7080] [--agents 127.0.0.1:7081] [--public-node-url URL] [--public-panel-url URL]`
+
+- `homectl-server init --data DIR` создаёт ключ, базу и администратора: пароль читает из stdin, печатает секрет TOTP и `otpauth://` один раз.
+- Панель и агенты на разных портах. Порт агентов отдаёт только `/agent`.
+- SQLite в одном потоке-владельце, запросы через канал. WAL. Миграции по `user_version`.
+- Проверка `Origin` сравнивает с `--public-panel-url`. `Secure` у cookie снимается, только если этот URL `http://` на loopback.
+
+### Вход в панель
+
+- Пароль: argon2id. TOTP: SHA-1, 6 цифр, 30 с, окно ±1, использованный шаг повторно не принимается.
+- `POST /api/v1/login {"password","totp"}` → cookie `hc_session` (32 случайных байта, в базе только SHA-256), 30 дней, скользящий срок. `POST /api/v1/logout`.
+- Ограничение: 5 неудач за 15 минут с адреса и 20 всего, дальше `429`. Ответ одинаковый при неверном пароле и TOTP.
+- Все изменяющие запросы панели требуют верный `Origin`.
+
+### Остальной API панели (cookie)
+
+| Запрос | Смысл |
+|---|---|
+| `POST /api/v1/enroll` `{"name"}` | строка подключения, токен на 15 минут |
+| `PATCH /api/v1/machines/{id}` `{"name","groups"}`, `DELETE` | переименовать, отозвать ключ |
+| `GET/POST/DELETE /api/v1/tokens` | токены LLM `hcl_<43 символа>`: `name`, `machines`, `actions`; показывается один раз |
+| `PUT /api/v1/tokens/{id}/modes/{machine}` `{"mode","ttl_s"}` | режим LLM |
+| `POST /api/v1/llm/stop` | «Стоп» |
+| `GET /api/v1/approvals`, `POST /api/v1/approvals/{id}` `{"decision":"once|always|15m|deny"}` | подтверждения |
+| `GET/POST/PUT/DELETE /api/v1/scripts` | сценарии: `name`, `module`, `action`, `args` |
+| `GET /api/v1/audit?before=&limit=` | журнал, только добавление |
+| `POST /api/v1/agent-updates` | загрузка подписанного агента, multipart как у модулей |
+| `GET /api/v1/events` | WebSocket панели: изменения машин, задач и подтверждений |
+
+Ошибки: `{"error":{"code","message"}}`. Токен LLM видит только разрешённые ему машины; чужое отвечает `404`.
+Группа в `POST /tasks` создаёт по задаче на машину: `{"tasks":[id,...]}`.
+
+### Состояния задачи
+
+`awaiting_input` → `pending_approval` → `queued` → `sent` → `running` → `ok | error | cancelled | timeout | lost | expired | denied`.
+Вывод хранится до 1 МиБ на поток (остальное отбрасывается с пометкой `truncated`), срок хранения 30 дней.
+`ttl_s` по умолчанию 0: офлайн-машина сразу даёт `expired`. Id задач из базы, не повторяются.
+
+## Агент
+
+- Потоки: соединение (владеет сокетом), на задачу читатель stdout и писатель stdin модуля. Общение через ограниченные каналы.
+- Обновление: см. protocol.md, раздел 9. Отметка о пробном запуске лежит в `update.json`.
+- Режимы: `-install`, `-uninstall`, `-status`, `-run` (обычная работа в консоли), `-service` (запуск службой).
+  Двойной клик без конфига: установка с запросом строки подключения.
+
+## Тесты
+
+Юнит-тесты в крейтах. Сквозные в `crates/server/tests`: сервер в процессе, агент настоящим бинарником, порты `127.0.0.1:0`,
+каталоги временные. Каждый тест независим и укладывается в секунды. Проверка всего: `tools/check.sh`.

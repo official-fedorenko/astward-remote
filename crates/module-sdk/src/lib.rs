@@ -1,0 +1,1 @@
+//! См. docs/design.md.
