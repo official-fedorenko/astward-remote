@@ -1,0 +1,42 @@
+[Unit]
+Description=homectl server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=homectl
+Group=homectl
+StateDirectory=homectl
+StateDirectoryMode=0700
+ExecStart=/opt/homectl/homectl-server --data /var/lib/homectl --panel 127.0.0.1:7080 --agents 127.0.0.1:7081 --public-node-url wss://node.fedorenko.tech/agent --public-panel-url https://panel.fedorenko.tech
+Restart=always
+RestartSec=2
+UMask=0077
+LimitNOFILE=8192
+MemoryMax=1G
+TasksMax=256
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
