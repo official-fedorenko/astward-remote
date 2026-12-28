@@ -1,0 +1,244 @@
+//! Обновления агента: загрузка, выдача для ручной установки, предложение машине.
+
+use crate::{
+    api::{detached, parse_id, stored_json, ApiError, IdPath, Json},
+    artifacts::file_response,
+    auth::Actor,
+    db::{self, Audit},
+    modules::{host, keep_binary, read_form, refuse},
+    storage,
+    util::now,
+    Shared,
+};
+use axum::{
+    extract::{multipart::MultipartRejection, Multipart, Path, State},
+    http::StatusCode,
+    response::Response,
+    Extension,
+};
+use homectl_manifest::{target_matches, Component, Error, Manifest, Version};
+use homectl_proto::{msg::SignedManifest, Control};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+pub async fn upload(
+    State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    form: Result<Multipart, MultipartRejection>,
+) -> Result<Json, ApiError> {
+    let (text, signature, binary) = read_form(&app, form).await?;
+    let signature = signature.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_module",
+            "обновление агента принимается только с подписью",
+        )
+    })?;
+    detached(async move {
+        let key = app.sign_key.ok_or_else(|| refuse(Error::NoKey))?;
+        let bytes = text.as_bytes();
+        let m = Manifest::open_with(&key, bytes, &signature, Component::Agent, "agent")
+            .map_err(refuse)?;
+        let keeping = app.packages.read().await;
+        keep_binary(&app, &m, binary).await?;
+        let version = m.version.to_string();
+        let reply = json!({"version": version, "target": m.target, "sha256": m.sha256});
+        let detail = reply.clone();
+        let clash = app
+            .db
+            .call(move |c| {
+                let clash = c
+                    .prepare("SELECT target FROM agent_updates WHERE version = ? AND sha256 <> ?")?
+                    .query_map([&version, &m.sha256], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .iter()
+                    .any(|t| target_matches(t, &m.target));
+                if clash {
+                    return Ok(true);
+                }
+                c.execute(
+                    "INSERT OR REPLACE INTO agent_updates
+                     (sha256, version, target, size, manifest, signature, added_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    params![
+                        m.sha256,
+                        version,
+                        m.target,
+                        m.size as i64,
+                        text,
+                        signature,
+                        now()
+                    ],
+                )?;
+                let audit = Audit {
+                    detail,
+                    ..actor.audit("agent.upload")
+                };
+                db::audit(c, now(), audit)?;
+                Ok(false)
+            })
+            .await?;
+        drop(keeping);
+        if clash {
+            storage::sweep_packages(&app).await;
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "version_exists",
+                "эта версия уже загружена с другим содержимым, поднимите версию",
+            ));
+        }
+        Ok(Json(StatusCode::CREATED, reply))
+    })
+    .await
+}
+
+pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
+    let rows = app
+        .db
+        .call(|c| {
+            c.prepare(
+                "SELECT version, target, sha256, size, added_at FROM agent_updates
+                 ORDER BY added_at DESC, target",
+            )?
+            .query_map([], |r| {
+                Ok(json!({
+                    "version": r.get::<_, String>(0)?,
+                    "target": r.get::<_, String>(1)?,
+                    "sha256": r.get::<_, String>(2)?,
+                    "size": r.get::<_, i64>(3)?,
+                    "added_at": r.get::<_, i64>(4)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await?;
+    Ok(Json(StatusCode::OK, json!({"updates": rows})))
+}
+
+/// Самая новая сборка для платформы. Подпись проверяется каждый раз: ключ вшит в программу
+/// и мог смениться вместе с ней.
+fn latest(
+    c: &Connection,
+    key: Option<[u8; 32]>,
+    host: &str,
+) -> rusqlite::Result<Option<(Manifest, SignedManifest)>> {
+    let Some(key) = key else { return Ok(None) };
+    let rows: Vec<(String, String)> = c
+        .prepare("SELECT manifest, signature FROM agent_updates")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(manifest, signature)| {
+            let bytes = manifest.as_bytes();
+            let m = Manifest::open_with(&key, bytes, &signature, Component::Agent, "agent").ok()?;
+            let signed = SignedManifest {
+                manifest,
+                signature: Some(signature),
+            };
+            target_matches(&m.target, host).then_some((m, signed))
+        })
+        .max_by(|(a, _), (b, _)| a.version.cmp(&b.version)))
+}
+
+pub async fn download(
+    State(app): State<Shared>,
+    Path(target): Path<String>,
+) -> Result<Response, ApiError> {
+    let key = app.sign_key;
+    let found = app.db.call(move |c| latest(c, key, &target)).await?;
+    let (m, _) = found.ok_or_else(ApiError::not_found)?;
+    let name = if m.target.contains("windows") {
+        "homectl-agent.exe"
+    } else {
+        "homectl-agent"
+    };
+    file_response(&app.storage.package(&m.sha256), m.size, name).await
+}
+
+pub enum Offer {
+    New(Version, SignedManifest),
+    /// Установлена такая же версия или новее.
+    Current,
+    NoBuild,
+}
+
+/// Что можно предложить машине. Версию она сообщила сама в `hello`.
+pub fn offer(c: &Connection, key: Option<[u8; 32]>, hello: &Value) -> rusqlite::Result<Offer> {
+    let text = |name: &str| hello[name].as_str().unwrap_or("");
+    let Some((m, signed)) = latest(c, key, &host(text("os"), text("arch")))? else {
+        return Ok(Offer::NoBuild);
+    };
+    let installed: Result<Version, _> = text("agent_version").parse();
+    Ok(if installed.is_ok_and(|v| m.version <= v) {
+        Offer::Current
+    } else {
+        Offer::New(m.version, signed)
+    })
+}
+
+/// Обновление для агента, протокол которого не подходит.
+pub fn for_machine(
+    c: &Connection,
+    key: Option<[u8; 32]>,
+    machine: i64,
+) -> rusqlite::Result<Option<SignedManifest>> {
+    let Some(hello) = hello_of(c, machine)? else {
+        return Ok(None);
+    };
+    Ok(match offer(c, key, &hello)? {
+        Offer::New(_, signed) => Some(signed),
+        _ => None,
+    })
+}
+
+fn hello_of(c: &Connection, machine: i64) -> rusqlite::Result<Option<Value>> {
+    let hello: Option<String> = c
+        .query_row(
+            "SELECT hello FROM machines WHERE id = ? AND revoked_at IS NULL",
+            [machine],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(hello.map(|h| stored_json(&h)))
+}
+
+pub async fn update(
+    State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    Path(id): IdPath,
+) -> Result<Json, ApiError> {
+    let id = parse_id(&id)?;
+    let conflict = |code, text| Ok(Err(ApiError::new(StatusCode::CONFLICT, code, text)));
+    let a = app.clone();
+    app.db
+        .call(move |c| {
+            let Some(hello) = hello_of(c, id)? else {
+                return Ok(Err(ApiError::not_found()));
+            };
+            let (version, signed) = match offer(c, a.sign_key, &hello)? {
+                Offer::New(version, signed) => (version.to_string(), signed),
+                Offer::Current => {
+                    return conflict("up_to_date", "на машине такая же версия или новее")
+                }
+                Offer::NoBuild => {
+                    return Ok(Err(ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "no_build",
+                        "агента для этой платформы на сервере нет",
+                    )))
+                }
+            };
+            if !a.hub.offer(id, Control::UpdateOffer(signed)) {
+                return conflict("offline", "машина не на связи");
+            }
+            let audit = Audit {
+                machine: Some(id),
+                detail: json!({"version": version}),
+                ..actor.audit("machine.update_offer")
+            };
+            db::audit(c, now(), audit)?;
+            Ok(Ok(Json(StatusCode::ACCEPTED, json!({"version": version}))))
+        })
+        .await?
+}

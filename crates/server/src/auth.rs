@@ -4,6 +4,7 @@ use crate::{
     api::{detached, ApiError, Json, Parsed},
     db::{self, Audit},
     init::MAX_PASSWORD,
+    llm,
     net::{client_ip, rate_key},
     totp,
     util::{lock, now, random_token, sha256},
@@ -36,12 +37,15 @@ const WINDOW: Duration = Duration::from_secs(15 * 60);
 const MAX_PER_ADDR: usize = 5;
 const SLOW_AFTER: usize = 20;
 
-/// Кто выполняет запрос. Токены LLM добавятся сюда же.
+/// Кто выполняет запрос.
 #[derive(Clone)]
 pub struct Actor {
     pub name: String,
     pub ip: String,
+    /// Пустая у токена.
     pub session: Vec<u8>,
+    /// Запрос от LLM, а не из панели.
+    pub token: Option<i64>,
 }
 
 impl Actor {
@@ -212,8 +216,13 @@ pub async fn login(
         .db
         .call(move |c| {
             let at = now();
-            let last = c.query_row("SELECT totp_last_step FROM admin", [], |r| r.get(0))?;
-            let step = totp::verify(&secret, &given, at, last).filter(|_| password_ok);
+            let (last, current): (_, Vec<u8>) =
+                c.query_row("SELECT totp_last_step, totp_secret FROM admin", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            // Пока проверялся пароль, `reset-admin` мог его сменить.
+            let step = totp::verify(&secret, &given, at, last)
+                .filter(|_| password_ok && current == secret);
             if let Some(step) = step {
                 c.execute("UPDATE admin SET totp_last_step = ?", [step])?;
                 c.execute(
@@ -284,6 +293,15 @@ pub async fn require_session(
     mut request: Request,
     next: Next,
 ) -> Response {
+    // Токену закрыто всё, что не разрешено явно: такие маршруты сюда не попадают.
+    if bearer(request.headers()).is_some() {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "panel_only",
+            "этот запрос доступен только из панели",
+        )
+        .into_response();
+    }
     let ip = client_ip(peer, request.headers());
     let Some(token) = cookie(request.headers()) else {
         return ApiError::unauthorized().into_response();
@@ -306,6 +324,7 @@ pub async fn require_session(
         name: "panel".into(),
         ip: ip.to_string(),
         session,
+        token: None,
     });
     let mut response = next.run(request).await;
     // Выход уже поставил свою пустую cookie.
@@ -315,11 +334,68 @@ pub async fn require_session(
     response
 }
 
-/// Сессию не закрыли, пока соединение переключалось на WebSocket.
+/// Маршруты, открытые и панели, и токенам LLM.
+pub async fn session_or_token(
+    state: State<Shared>,
+    peer: ConnectInfo<SocketAddr>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some(token) = bearer(request.headers()) else {
+        return require_session(state, peer, request, next).await;
+    };
+    // Неясно, чьи права применять.
+    if cookie(request.headers()).is_some() {
+        return ApiError::bad_request("cookie и Authorization вместе").into_response();
+    }
+    let ip = client_ip(peer.0, request.headers());
+    let app = &state.0;
+    let found = app.db.call(move |c| llm::find(c, &token)).await;
+    let (id, name) = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => return ApiError::unauthorized().into_response(),
+        Err(_) => return ApiError::internal().into_response(),
+    };
+    if !app.rates.allow(id, Instant::now()) {
+        return ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "слишком много запросов, повторите позже",
+        )
+        .into_response();
+    }
+    request.extensions_mut().insert(Actor {
+        name: format!("token:{id} {name}"),
+        ip: ip.to_string(),
+        session: Vec::new(),
+        token: Some(id),
+    });
+    next.run(request).await
+}
+
+/// `Some` и при непонятном токене: такой запрос точно не от панели.
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    headers.get_all(header::AUTHORIZATION).iter().find_map(|v| {
+        let v = v.as_bytes();
+        let (scheme, token) = v.split_at_checked(6)?;
+        scheme
+            .eq_ignore_ascii_case(b"bearer")
+            .then(|| String::from_utf8_lossy(token).trim().to_owned())
+    })
+}
+
+/// Проверка для открытых WebSocket. Срок не продлевает: иначе забытая вкладка держала бы
+/// сессию вечно.
 pub async fn session_alive(app: &App, hash: &[u8]) -> bool {
     let hash = hash.to_vec();
-    let checked = app.db.call(move |c| check_session(c, &hash, now())).await;
-    matches!(checked, Ok(Some(_)))
+    let alive = app.db.call(move |c| {
+        c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE hash = ? AND expires_at > ?)",
+            (hash, now()),
+            |r| r.get(0),
+        )
+    });
+    alive.await.unwrap_or(false)
 }
 
 /// `Some(true)`: срок продлён, cookie надо выдать заново.

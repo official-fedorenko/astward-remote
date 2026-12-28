@@ -5,6 +5,7 @@ use crate::{
     auth::Actor,
     db::{self, Audit},
     flow::{feed, Down, DownTx, Feed, Window},
+    queue,
     storage::{hash_prefix, valid_sha256, Limits},
     tasks,
     util::{lock, log, now},
@@ -87,7 +88,8 @@ struct Progress {
 }
 
 async fn progress(app: &App, task: i64) -> Result<Progress, ApiError> {
-    app.db
+    let found = app
+        .db
         .call(move |c| {
             c.query_row(
                 "SELECT i.size, i.sha256, i.received, t.state = 'awaiting_input'
@@ -104,12 +106,23 @@ async fn progress(app: &App, task: i64) -> Result<Progress, ApiError> {
             )
             .optional()
         })
-        .await?
-        .ok_or_else(ApiError::not_found)
+        .await?;
+    match found {
+        Some(p) => Ok(p),
+        // Файл законченной задачи уже удалён, а сама она ещё видна.
+        None if tasks::exists(app, task).await? => Err(not_waiting()),
+        None => Err(ApiError::not_found()),
+    }
 }
 
-pub async fn offset(State(app): State<Shared>, Path(id): IdPath) -> Result<Json, ApiError> {
-    let p = progress(&app, parse_id(&id)?).await?;
+pub async fn offset(
+    State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    Path(id): IdPath,
+) -> Result<Json, ApiError> {
+    let id = parse_id(&id)?;
+    tasks::own(&app, &actor, id).await?;
+    let p = progress(&app, id).await?;
     Ok(Json(
         StatusCode::OK,
         json!({"offset": p.received, "size": p.size}),
@@ -143,6 +156,7 @@ pub async fn upload(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json, ApiError> {
     let id = parse_id(&id)?;
+    tasks::own(&app, &actor, id).await?;
     let part = body.map_err(|e| {
         if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
             ApiError::new(e.status(), "too_large", "кусок больше 4 МиБ")
@@ -203,7 +217,7 @@ async fn store_part(
     let state = if received == p.size {
         complete(&app, &actor, id).await?
     } else {
-        "awaiting_input"
+        "awaiting_input".into()
     };
     Ok(Json(
         StatusCode::OK,
@@ -229,7 +243,7 @@ fn append(path: PathBuf, at: u64, part: &[u8]) -> io::Result<()> {
 
 /// Файл принят целиком: сверка и отправка задачи. После ошибки сервера задача заканчивается:
 /// новых кусков не будет, и ждать ей больше нечего.
-pub async fn complete(app: &Shared, actor: &Actor, id: i64) -> Result<&'static str, ApiError> {
+pub async fn complete(app: &Shared, actor: &Actor, id: i64) -> Result<String, ApiError> {
     let done = check_and_send(app, actor, id).await;
     if done.is_err() {
         tasks::refuse_input(app, id, "internal", "входной файл не принят").await;
@@ -237,7 +251,7 @@ pub async fn complete(app: &Shared, actor: &Actor, id: i64) -> Result<&'static s
     done
 }
 
-async fn check_and_send(app: &Shared, actor: &Actor, id: i64) -> Result<&'static str, ApiError> {
+async fn check_and_send(app: &Shared, actor: &Actor, id: i64) -> Result<String, ApiError> {
     let p = progress(app, id).await?;
     let size = p.size;
     let path = app.storage.input(id);
@@ -249,7 +263,7 @@ async fn check_and_send(app: &Shared, actor: &Actor, id: i64) -> Result<&'static
     });
     let Ok(Ok(sha256)) = hashed.await else {
         tasks::refuse_input(app, id, "internal", "входной файл не прочитан").await;
-        return Ok("error");
+        return Ok("error".into());
     };
     if p.sha256.is_some_and(|want| want != sha256) {
         tasks::refuse_input(
@@ -259,40 +273,29 @@ async fn check_and_send(app: &Shared, actor: &Actor, id: i64) -> Result<&'static
             "SHA-256 файла не совпал с заявленным",
         )
         .await;
-        return Ok("error");
+        return Ok("error".into());
     }
-    let (who, sha) = (actor.clone(), sha256.clone());
-    let queued = app
-        .db
+    let (who, a) = (actor.clone(), app.clone());
+    app.db
         .call(move |c| {
             c.execute(
                 "UPDATE inputs SET sha256 = ? WHERE task_id = ?",
-                params![sha, id],
+                params![sha256, id],
             )?;
-            let queued = c.execute(
-                "UPDATE tasks SET state = 'queued' WHERE id = ? AND state = 'awaiting_input'",
-                [id],
-            )? == 1;
-            if queued {
+            let at = now();
+            let state = queue::input_ready(&a, c, id, at)?;
+            if state.is_some() {
                 let audit = Audit {
                     task: Some(id),
-                    detail: json!({"size": size, "sha256": sha}),
+                    detail: json!({"size": size, "sha256": sha256}),
                     ..who.audit("task.input")
                 };
-                db::audit(c, now(), audit)?;
+                db::audit(c, at, audit)?;
             }
-            Ok(queued)
+            Ok(state)
         })
-        .await?;
-    if !queued {
-        return Err(not_waiting());
-    }
-    let input = Input {
-        path: app.storage.input(id),
-        size,
-        sha256,
-    };
-    tasks::send_with_input(app, id, input).await
+        .await?
+        .ok_or_else(not_waiting)
 }
 
 /// Готовый входной файл отправленной задачи.
@@ -356,7 +359,7 @@ pub async fn resume(input: Input, id: u64, data: Value, window: Arc<Window>, dow
 }
 
 /// Брошенные загрузки: сутки без новых кусков.
-pub async fn expire_stale(app: &App, at: i64) {
+pub async fn expire_stale(app: &Shared, at: i64) {
     let border = at - app.limits.keep_s;
     let stale = app
         .db

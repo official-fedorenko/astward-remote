@@ -2,7 +2,9 @@
 
 use crate::{
     api::{parse_id, ApiError},
+    auth::Actor,
     storage::{self, quota_left},
+    tasks,
     util::now,
     App, Shared,
 };
@@ -11,11 +13,13 @@ use axum::{
     extract::{Path, State},
     http::{header, HeaderValue},
     response::Response,
+    Extension,
 };
 use homectl_proto::frame::STREAM_RESULT;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::Path as FilePath;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt},
@@ -154,9 +158,11 @@ pub fn of_task(c: &Connection, task: i64) -> rusqlite::Result<Vec<Value>> {
 
 pub async fn download(
     State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
     Path((task, name)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let task = parse_id(&task)?;
+    tasks::own(&app, &actor, task).await?;
     let wanted = name.clone();
     let found: Option<(i64, i64)> = app
         .db
@@ -170,9 +176,11 @@ pub async fn download(
         })
         .await?;
     let (id, size) = found.ok_or_else(ApiError::not_found)?;
-    let file = File::open(app.storage.artifact(id))
-        .await
-        .map_err(|_| ApiError::not_found())?;
+    file_response(&app.storage.artifact(id), size as u64, &name).await
+}
+
+pub async fn file_response(path: &FilePath, size: u64, name: &str) -> Result<Response, ApiError> {
+    let file = File::open(path).await.map_err(|_| ApiError::not_found())?;
     let chunks = futures_util::stream::try_unfold(file, |mut file| async move {
         let mut buf = vec![0; 64 * 1024];
         let n = file.read(&mut buf).await?;
@@ -189,7 +197,7 @@ pub async fn download(
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     headers.insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&disposition(&name)).map_err(|_| ApiError::internal())?,
+        HeaderValue::from_str(&disposition(name)).map_err(|_| ApiError::internal())?,
     );
     Ok(response)
 }

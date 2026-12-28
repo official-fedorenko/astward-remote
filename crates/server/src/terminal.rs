@@ -2,8 +2,8 @@
 
 use crate::{
     api::{parse_id, ApiError, IdPath},
-    auth::Actor,
-    events::{PING_EVERY, SEND_LIMIT, SILENCE},
+    auth::{session_alive, Actor},
+    events::{SEND_LIMIT, SILENCE},
     flow::{Down, DownTx, Window},
     tasks,
     util::lock,
@@ -36,6 +36,9 @@ use std::{
 use tokio::{sync::Notify, time::timeout};
 
 const KEEP: usize = 256 * 1024;
+const MAX_CHUNK: usize = 32 * 1024;
+/// Куски из разных потоков не склеиваются, поэтому ограничено и их число.
+const MAX_CHUNKS: usize = 1024;
 const MAX_MESSAGE: usize = 64 * 1024;
 /// Код закрытия: терминал открыт в другой вкладке. Панель не должна переподключаться сама,
 /// иначе две вкладки отбирали бы его друг у друга.
@@ -48,22 +51,30 @@ pub struct Terminal {
 
 struct Screen {
     chunks: VecDeque<Chunk>,
-    /// Номер первого куска в `chunks`.
+    /// Сколько байт вывода было до первого куска в `chunks`.
     base: u64,
     bytes: usize,
     /// Растёт при каждом подключении.
     epoch: u64,
-    /// Подключённая вкладка и номер следующего её куска.
-    viewer: Option<(u64, u64)>,
+    viewer: Option<Viewer>,
     session: Vec<u8>,
     ended: Option<String>,
+}
+
+/// Подключённая вкладка. Места считаются в байтах от начала вывода.
+#[derive(Clone, Copy)]
+struct Viewer {
+    id: u64,
+    at: u64,
+    /// Конец повтора, о котором вкладке ещё не сказали.
+    replay: Option<u64>,
 }
 
 struct Chunk {
     stream: u8,
     bytes: Vec<u8>,
-    /// Вкладка ещё не забрала этот кусок, и `credit` за него не выдан.
-    owed: bool,
+    /// Сколько последних байт вкладка ещё не забрала: `credit` за них не выдан.
+    owed: usize,
 }
 
 /// Байты потоков, за которые пора выдать `credit`.
@@ -74,8 +85,11 @@ enum Next {
     Chunk {
         stream: u8,
         bytes: Vec<u8>,
-        owed: bool,
+        /// За сколько из них пора выдать `credit`.
+        owed: u64,
     },
+    /// Дальше идёт новый вывод.
+    Replayed,
     Replaced,
     Ended(String),
 }
@@ -100,25 +114,34 @@ impl Terminal {
     /// в терминале остановилась бы.
     pub fn push(&self, stream: u8, bytes: &[u8]) -> Seen {
         let mut s = lock(&self.screen);
-        let owed = s.viewer.is_some();
         let mut seen = Seen::new();
-        if !owed {
+        let owed = if s.viewer.is_some() {
+            bytes.len()
+        } else {
             seen.push((stream, bytes.len() as u64));
-        }
+            0
+        };
         s.bytes += bytes.len();
-        s.chunks.push_back(Chunk {
-            stream,
-            bytes: bytes.to_vec(),
-            owed,
-        });
-        while s.bytes > KEEP {
+        // Программа может печатать по байту: отдельный кусок на каждый обошёлся бы дорого.
+        match s.chunks.back_mut() {
+            Some(last) if last.stream == stream && last.bytes.len() + bytes.len() <= MAX_CHUNK => {
+                last.bytes.extend_from_slice(bytes);
+                last.owed += owed;
+            }
+            _ => s.chunks.push_back(Chunk {
+                stream,
+                bytes: bytes.to_vec(),
+                owed,
+            }),
+        }
+        while s.bytes > KEEP || s.chunks.len() > MAX_CHUNKS {
             let Some(old) = s.chunks.pop_front() else {
                 break;
             };
             s.bytes -= old.bytes.len();
-            s.base += 1;
-            if old.owed {
-                seen.push((old.stream, old.bytes.len() as u64));
+            s.base += old.bytes.len() as u64;
+            if old.owed > 0 {
+                seen.push((old.stream, old.owed as u64));
             }
         }
         drop(s);
@@ -129,7 +152,11 @@ impl Terminal {
     fn attach(&self, session: Vec<u8>) -> u64 {
         let mut s = lock(&self.screen);
         s.epoch += 1;
-        s.viewer = Some((s.epoch, s.base));
+        s.viewer = Some(Viewer {
+            id: s.epoch,
+            at: s.base,
+            replay: Some(s.base + s.bytes as u64),
+        });
         s.session = session;
         let id = s.epoch;
         drop(s);
@@ -140,7 +167,7 @@ impl Terminal {
     /// `None`: эту вкладку уже заменили.
     fn detach(&self, id: u64) -> Option<Seen> {
         let mut s = lock(&self.screen);
-        s.viewer.filter(|(v, _)| *v == id)?;
+        s.viewer.filter(|v| v.id == id)?;
         s.viewer = None;
         Some(s.settle())
     }
@@ -160,18 +187,34 @@ impl Terminal {
 
     fn poll(&self, id: u64) -> Option<Next> {
         let mut s = lock(&self.screen);
-        let Some((_, at)) = s.viewer.filter(|(v, _)| *v == id) else {
+        let Some(mut viewer) = s.viewer.filter(|v| v.id == id) else {
             return Some(Next::Replaced);
         };
-        let at = at.max(s.base);
-        let index = (at - s.base) as usize;
-        if let Some(chunk) = s.chunks.get_mut(index) {
+        viewer.at = viewer.at.max(s.base);
+        if viewer.replay.is_some_and(|end| viewer.at >= end) {
+            viewer.replay = None;
+            s.viewer = Some(viewer);
+            return Some(Next::Replayed);
+        }
+        let mut skip = (viewer.at - s.base) as usize;
+        for chunk in &mut s.chunks {
+            let len = chunk.bytes.len();
+            if skip >= len {
+                skip -= len;
+                continue;
+            }
+            // Последний кусок повтора мог дорасти новым выводом.
+            let left = viewer.replay.map_or(len, |end| (end - viewer.at) as usize);
+            let to = len.min(skip.saturating_add(left));
+            let before = chunk.owed;
+            chunk.owed = before.min(len - to);
             let next = Next::Chunk {
                 stream: chunk.stream,
-                bytes: chunk.bytes.clone(),
-                owed: std::mem::take(&mut chunk.owed),
+                bytes: chunk.bytes[skip..to].to_vec(),
+                owed: (before - chunk.owed) as u64,
             };
-            s.viewer = Some((id, at + 1));
+            viewer.at += (to - skip) as u64;
+            s.viewer = Some(viewer);
             return Some(next);
         }
         s.ended.clone().map(Next::Ended)
@@ -205,12 +248,9 @@ impl Terminal {
 impl Screen {
     /// Вкладки больше нет: всё, что она не забрала, считается просмотренным.
     fn settle(&mut self) -> Seen {
-        let owed = self.chunks.iter_mut().filter(|c| c.owed);
-        owed.map(|c| {
-            c.owed = false;
-            (c.stream, c.bytes.len() as u64)
-        })
-        .collect()
+        let owed = self.chunks.iter_mut().filter(|c| c.owed > 0);
+        owed.map(|c| (c.stream, std::mem::take(&mut c.owed) as u64))
+            .collect()
     }
 }
 
@@ -263,15 +303,15 @@ pub async fn stream(
 /// Работает в своей задаче tokio: уход клиента не бросит её посередине.
 async fn run(app: Shared, id: u64, live: Live, session: Vec<u8>, socket: WebSocket) {
     // Из панели могли выйти, пока соединение переключалось на WebSocket.
-    if !crate::auth::session_alive(&app, &session).await {
+    if !session_alive(&app, &session).await {
         return;
     }
-    let viewer = live.terminal.attach(session);
+    let viewer = live.terminal.attach(session.clone());
     let (sink, stream) = socket.split();
     // Два независимых направления: вставка большого текста ждёт окна, пока оболочка
     // не выведет эхо, а его должен забирать `output`.
     tokio::select! {
-        _ = output(&app, id, &live, viewer, sink) => {}
+        _ = output(&app, id, &live, (viewer, &session), sink) => {}
         _ = input(id, &live, stream) => {}
     }
     if let Some(seen) = live.terminal.detach(viewer) {
@@ -284,23 +324,31 @@ async fn output(
     app: &Shared,
     id: u64,
     live: &Live,
-    viewer: u64,
+    (viewer, session): (u64, &[u8]),
     mut sink: SplitSink<WebSocket, Message>,
 ) {
-    let mut ping = tokio::time::interval(PING_EVERY);
+    let mut ping = tokio::time::interval(app.timing.ping_every);
     loop {
         let (message, last) = tokio::select! {
-            _ = ping.tick() => (Message::Ping(Default::default()), false),
+            _ = ping.tick() => {
+                // Срок сессии мог выйти при открытой вкладке.
+                if !session_alive(app, session).await {
+                    let _ = timeout(SEND_LIMIT, sink.close()).await;
+                    return;
+                }
+                (Message::Ping(Default::default()), false)
+            }
             next = live.terminal.next(viewer) => match next {
                 Next::Chunk { stream, bytes, owed } => {
-                    if owed {
-                        app.hub.seen(live.conn, id, &[(stream, bytes.len() as u64)]);
+                    if owed > 0 {
+                        app.hub.seen(live.conn, id, &[(stream, owed)]);
                     }
                     let mut message = Vec::with_capacity(bytes.len() + 1);
                     message.push(stream);
                     message.extend_from_slice(&bytes);
                     (Message::Binary(message.into()), false)
                 }
+                Next::Replayed => (Message::Text(json!({"t": "replayed"}).to_string().into()), false),
                 Next::Ended(text) => (Message::Text(text.into()), true),
                 Next::Replaced => {
                     let close = CloseFrame { code: CLOSE_REPLACED, reason: "replaced".into() };
@@ -368,7 +416,7 @@ async fn input(id: u64, live: &Live, mut stream: SplitStream<WebSocket>) {
 mod tests {
     use super::*;
 
-    fn chunk(bytes: &[u8], owed: bool) -> Option<Next> {
+    fn chunk(bytes: &[u8], owed: u64) -> Option<Next> {
         Some(Next::Chunk {
             stream: 1,
             bytes: bytes.to_vec(),
@@ -381,27 +429,38 @@ mod tests {
         let t = Terminal::new(vec![1]);
         assert_eq!(t.push(1, b"a"), [(1, 1)], "без вкладки сразу");
         let first = t.attach(vec![1]);
-        assert_eq!(t.poll(first), chunk(b"a", false));
+        assert_eq!(t.poll(first), chunk(b"a", 0));
+        assert_eq!(t.poll(first), Some(Next::Replayed));
         assert!(t.push(1, b"bc").is_empty(), "ждёт вкладку");
-        assert_eq!(t.poll(first), chunk(b"bc", true));
+        assert_eq!(t.poll(first), chunk(b"bc", 2));
+        assert_eq!(t.poll(first), None);
         t.push(1, b"d");
         let second = t.attach(vec![2]);
         assert_eq!(t.poll(first), Some(Next::Replaced));
         assert_eq!(t.detach(first), None);
-        assert_eq!(t.poll(second), chunk(b"a", false));
-        assert_eq!(t.poll(second), chunk(b"bc", false), "уже оплачен");
         t.push(1, b"e");
+        assert_eq!(t.poll(second), chunk(b"abcd", 1), "bc уже оплачен");
+        assert_eq!(t.poll(second), Some(Next::Replayed), "e уже не повтор");
+        t.push(1, b"f");
         t.end("конец".into());
-        assert_eq!(t.poll(second), chunk(b"d", true));
-        assert_eq!(t.detach(second), Some(vec![(1, 1)]), "остался только e");
+        assert_eq!(t.detach(second), Some(vec![(1, 2)]), "остались e и f");
         assert_eq!(t.detach(second), None);
         assert!(!t.logout(&[1]) && t.logout(&[2]));
+    }
+
+    #[test]
+    fn new_terminal_has_nothing_to_replay() {
+        let t = Terminal::new(vec![]);
+        let v = t.attach(vec![]);
+        assert_eq!(t.poll(v), Some(Next::Replayed));
+        assert_eq!(t.poll(v), None);
     }
 
     #[test]
     fn keeps_last_part_and_credits_dropped() {
         let t = Terminal::new(vec![]);
         let viewer = t.attach(vec![]);
+        assert_eq!(t.poll(viewer), Some(Next::Replayed));
         let big = vec![7; 32 * 1024];
         let mut seen = 0;
         for _ in 0..10 {
@@ -410,11 +469,36 @@ mod tests {
         assert_eq!(seen, 2 * 32 * 1024);
         assert!(lock(&t.screen).bytes <= KEEP);
         for _ in 0..8 {
-            assert_eq!(t.poll(viewer), chunk(&big, true));
+            assert_eq!(t.poll(viewer), chunk(&big, 32 * 1024));
         }
         assert_eq!(t.poll(viewer), None);
         t.end("x".into());
         assert_eq!(t.poll(viewer), Some(Next::Ended("x".into())));
+    }
+
+    #[test]
+    fn single_bytes_are_joined() {
+        let t = Terminal::new(vec![]);
+        for i in 0..KEEP {
+            t.push(1, &[i as u8]);
+        }
+        assert_eq!(lock(&t.screen).chunks.len(), KEEP / MAX_CHUNK);
+        let v = t.attach(vec![]);
+        let mut got = Vec::new();
+        while let Some(Next::Chunk { bytes, .. }) = t.poll(v) {
+            got.extend(bytes);
+        }
+        assert!(got.len() == KEEP && got.iter().enumerate().all(|(i, b)| *b == i as u8));
+        // Вкладка успевает забирать каждый байт: на память это не влияет.
+        for _ in 0..KEEP {
+            t.push(1, b"x");
+            assert_eq!(t.poll(v), chunk(b"x", 1));
+        }
+        assert!(lock(&t.screen).chunks.len() <= KEEP / MAX_CHUNK + 1);
+        for i in 0..10_000u32 {
+            t.push(1 + (i % 2) as u8, b"y");
+        }
+        assert!(lock(&t.screen).chunks.len() <= MAX_CHUNKS);
     }
 
     #[test]

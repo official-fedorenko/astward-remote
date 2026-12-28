@@ -1,10 +1,10 @@
-//! HTTP API панели.
+//! HTTP API панели и LLM.
 
 use crate::{
     artifacts,
     auth::{self, Actor},
     db::DbError,
-    enroll, events, inputs, machines, modules, net, panel, tasks, terminal,
+    enroll, events, inputs, llm, machines, modules, net, panel, scripts, tasks, terminal, updates,
     util::{now, random_token, valid_label},
     Shared,
 };
@@ -12,10 +12,11 @@ use axum::{
     extract::{
         rejection::QueryRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
     },
-    http::{header, HeaderValue, StatusCode},
+    handler::Handler,
+    http::{header, HeaderValue, Method, StatusCode},
     middleware,
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{on, post, MethodFilter, MethodRouter},
     Extension, Router,
 };
 use serde::{de::DeserializeOwned, Deserialize};
@@ -28,40 +29,139 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsa
     img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'; \
     frame-ancestors 'none'";
 
+/// Маршруты `/api/v1`. Обычный открыт только панели; токенам LLM доступны те, что добавлены
+/// через `shared`.
+#[derive(Default)]
+struct Routes {
+    panel: Router<Shared>,
+    shared: Router<Shared>,
+    all: Vec<Route>,
+}
+
+/// Метод, путь и доступность токену.
+pub type Route = (Method, &'static str, bool);
+
+impl Routes {
+    fn panel<H, T>(self, method: Method, path: &'static str, handler: H) -> Self
+    where
+        H: Handler<T, Shared>,
+        T: 'static,
+    {
+        self.panel_large(method, path, handler, MAX_BODY)
+    }
+
+    fn panel_large<H, T>(
+        mut self,
+        method: Method,
+        path: &'static str,
+        handler: H,
+        max: usize,
+    ) -> Self
+    where
+        H: Handler<T, Shared>,
+        T: 'static,
+    {
+        self.panel = self.panel.route(path, route(&method, handler, max));
+        self.all.push((method, path, false));
+        self
+    }
+
+    fn shared<H, T>(mut self, method: Method, path: &'static str, handler: H, max: usize) -> Self
+    where
+        H: Handler<T, Shared>,
+        T: 'static,
+    {
+        self.shared = self.shared.route(path, route(&method, handler, max));
+        self.all.push((method, path, true));
+        self
+    }
+}
+
+fn route<H, T>(method: &Method, handler: H, max: usize) -> MethodRouter<Shared>
+where
+    H: Handler<T, Shared>,
+    T: 'static,
+{
+    let filter = match *method {
+        Method::GET => MethodFilter::GET,
+        Method::PUT => MethodFilter::PUT,
+        Method::PATCH => MethodFilter::PATCH,
+        Method::DELETE => MethodFilter::DELETE,
+        _ => MethodFilter::POST,
+    };
+    on(filter, handler).layer(DefaultBodyLimit::max(max))
+}
+
+fn routes() -> Routes {
+    const GET: Method = Method::GET;
+    const POST: Method = Method::POST;
+    const PUT: Method = Method::PUT;
+    const DELETE: Method = Method::DELETE;
+    const UPLOAD: usize = modules::MAX_UPLOAD;
+    Routes::default()
+        .shared(GET, "/machines", machines::list, MAX_BODY)
+        .shared(GET, "/modules", modules::list, MAX_BODY)
+        .shared(GET, "/tasks", tasks::list, MAX_BODY)
+        .shared(POST, "/tasks", tasks::create, MAX_BODY)
+        .shared(GET, "/tasks/{id}", tasks::show, MAX_BODY)
+        .shared(DELETE, "/tasks/{id}", tasks::cancel, MAX_BODY)
+        .shared(GET, "/tasks/{id}/input", inputs::offset, MAX_BODY)
+        .shared(PUT, "/tasks/{id}/input", inputs::upload, inputs::MAX_PART)
+        .shared(
+            GET,
+            "/tasks/{id}/artifacts/{name}",
+            artifacts::download,
+            MAX_BODY,
+        )
+        .panel(POST, "/logout", auth::logout)
+        .panel(POST, "/enroll", create_enroll)
+        .panel(Method::PATCH, "/machines/{id}", machines::update)
+        .panel(DELETE, "/machines/{id}", machines::revoke)
+        .panel(POST, "/machines/{id}/update", updates::update)
+        .panel(POST, "/machines/{id}/modules", modules::install)
+        .panel(DELETE, "/machines/{id}/modules/{name}", modules::uninstall)
+        .panel_large(POST, "/modules", modules::upload, UPLOAD)
+        .panel(GET, "/agent-updates", updates::list)
+        .panel_large(POST, "/agent-updates", updates::upload, UPLOAD)
+        .panel(GET, "/agent-updates/{target}/download", updates::download)
+        .panel(GET, "/tasks/{id}/stream", terminal::stream)
+        .panel(GET, "/tokens", llm::tokens)
+        .panel(POST, "/tokens", llm::create_token)
+        .panel(DELETE, "/tokens/{id}", llm::delete_token)
+        .panel(PUT, "/tokens/{id}/modes/{machine}", llm::set_mode)
+        .panel(POST, "/llm/stop", llm::stop)
+        .panel(GET, "/approvals", llm::approvals)
+        .panel(POST, "/approvals/{id}", llm::decide)
+        .panel(DELETE, "/approvals/rules/{id}", llm::delete_rule)
+        .panel(
+            DELETE,
+            "/approvals/grants/{token}/{machine}",
+            llm::delete_grant,
+        )
+        .panel(GET, "/scripts", scripts::list)
+        .panel(POST, "/scripts", scripts::create)
+        .panel(PUT, "/scripts/{id}", scripts::update)
+        .panel(DELETE, "/scripts/{id}", scripts::delete)
+        .panel(GET, "/events", events::stream)
+        .panel(GET, "/audit", audit_log)
+}
+
+/// Все маршруты, закрытые входом.
+pub fn route_list() -> Vec<Route> {
+    routes().all
+}
+
 pub fn router(app: Shared) -> Router {
-    // Всё, что добавлено до route_layer, закрыто сессией.
-    let v1 = Router::new()
-        .route("/logout", post(auth::logout))
-        .route("/enroll", post(create_enroll))
-        .route("/machines", get(machines::list))
-        .route(
-            "/machines/{id}",
-            patch(machines::update).delete(machines::revoke),
-        )
-        .route("/machines/{id}/modules", post(modules::install))
-        .route("/machines/{id}/modules/{name}", delete(modules::uninstall))
-        .route(
-            "/modules",
-            get(modules::list)
-                .post(modules::upload)
-                .layer(DefaultBodyLimit::max(modules::MAX_UPLOAD)),
-        )
-        .route("/tasks", get(tasks::list).post(tasks::create))
-        .route("/tasks/{id}", get(tasks::show).delete(tasks::cancel))
-        .route(
-            "/tasks/{id}/input",
-            get(inputs::offset)
-                .put(inputs::upload)
-                .layer(DefaultBodyLimit::max(inputs::MAX_PART)),
-        )
-        .route("/tasks/{id}/artifacts/{name}", get(artifacts::download))
-        .route("/tasks/{id}/stream", get(terminal::stream))
-        .route("/events", get(events::stream))
-        .route("/audit", get(audit_log))
+    let Routes { panel, shared, .. } = routes();
+    let v1 = panel
         .route_layer(middleware::from_fn_with_state(
             app.clone(),
             auth::require_session,
         ))
+        .merge(shared.route_layer(middleware::from_fn_with_state(
+            app.clone(),
+            auth::session_or_token,
+        )))
         .route("/login", post(auth::login));
     Router::new()
         .nest("/api/v1", v1)

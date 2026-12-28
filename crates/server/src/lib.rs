@@ -12,14 +12,18 @@ mod http;
 mod hub;
 mod init;
 mod inputs;
+mod llm;
 mod machines;
 mod modules;
 mod net;
 mod panel;
+mod queue;
+mod scripts;
 mod storage;
 mod tasks;
 mod terminal;
 mod totp;
+mod updates;
 mod util;
 mod wol;
 
@@ -35,8 +39,9 @@ use std::{
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use util::{log, now};
 
+pub use api::{route_list, Route};
 pub use enroll::{enroll, Enrolled};
-pub use init::{init, Admin, KdfParams, MIN_PASSWORD};
+pub use init::{init, reset_admin, Admin, KdfParams, MIN_PASSWORD};
 pub use storage::Limits;
 
 pub type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -59,6 +64,8 @@ pub struct Timing {
     pub task_grace: Duration,
     /// Сколько терминал живёт без открытой вкладки.
     pub terminal_grace: Duration,
+    /// Ping панели; вместе с ним проверяется срок её сессии.
+    pub ping_every: Duration,
 }
 
 impl Default for Timing {
@@ -70,6 +77,7 @@ impl Default for Timing {
             headers: Duration::from_secs(150),
             task_grace: Duration::from_secs(60),
             terminal_grace: Duration::from_secs(60),
+            ping_every: Duration::from_secs(25),
         }
     }
 }
@@ -119,6 +127,9 @@ pub(crate) struct App {
     uploads: inputs::Uploads,
     sign_key: Option<[u8; 32]>,
     unsaved: tasks::Unsaved,
+    rates: llm::Rates,
+    /// Загрузка бинарника держит на чтение, уборка лишних на запись.
+    packages: tokio::sync::RwLock<()>,
 }
 
 pub(crate) type Shared = Arc<App>;
@@ -170,6 +181,8 @@ pub async fn start(config: Config) -> Res<Running> {
         uploads: inputs::Uploads::default(),
         sign_key: config.sign_key,
         unsaved: tasks::Unsaved::default(),
+        rates: llm::Rates::default(),
+        packages: tokio::sync::RwLock::default(),
         db: db::Db::spawn(conn)?,
     });
     let sign_key = config.sign_key;
@@ -259,11 +272,14 @@ async fn housekeeping(app: Shared, stopped: watch::Receiver<bool>) {
                     "DELETE FROM enroll_tokens WHERE used_at IS NULL AND expires_at <= ?",
                     [at],
                 )?;
+                c.execute("DELETE FROM grants WHERE expires_at <= ?", [at])?;
+                c.execute("DELETE FROM modes WHERE expires_at <= ?", [at])?;
                 tasks::purge(c, at)
             })
             .await;
         inputs::expire_stale(&app, now()).await;
         storage::sweep(&app, now()).await;
+        storage::sweep_packages(&app).await;
         tokio::select! {
             _ = &mut stop => return,
             _ = tokio::time::sleep(HOUR) => {}
@@ -271,7 +287,7 @@ async fn housekeeping(app: Shared, stopped: watch::Receiver<bool>) {
     }
 }
 
-/// Задачи, о которых агент молчит, и итоги, которые не удалось записать.
+/// Задачи, о которых агент молчит, итоги, которые не удалось записать, и сроки очереди.
 async fn watchdog(app: Shared, stopped: watch::Receiver<bool>) {
     let every = (app.timing.task_grace / 10).clamp(Duration::from_millis(20), HOUR);
     let stop = wait_stop(stopped);
@@ -283,5 +299,7 @@ async fn watchdog(app: Shared, stopped: watch::Receiver<bool>) {
         }
         tasks::lose(&app, app.hub.overdue(Instant::now())).await;
         tasks::save_again(&app).await;
+        let a = app.clone();
+        let _ = app.db.call(move |c| queue::tick(&a, c, now())).await;
     }
 }

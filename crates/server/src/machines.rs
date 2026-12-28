@@ -4,7 +4,7 @@ use crate::{
     api::{detached, parse_id, stored_json, ApiError, IdPath, Json, Parsed},
     auth::Actor,
     db::{self, Audit},
-    enroll,
+    enroll, llm, queue,
     util::{clip, now, valid_label},
     Shared,
 };
@@ -22,8 +22,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub enum Admission {
-    Accepted { machine: i64, proto: u32 },
+    Accepted {
+        machine: i64,
+        proto: u32,
+    },
     Rejected(&'static str),
+    /// Машина своя, но протокол не подходит.
+    Outdated {
+        machine: i64,
+    },
 }
 
 /// Решает судьбу соединения с уже доказанным ключом `peer`. Вызывать внутри транзакции.
@@ -83,7 +90,7 @@ pub fn admit(
     };
     Ok(match proto {
         Some(proto) => Admission::Accepted { machine, proto },
-        None => Admission::Rejected("proto_unsupported"),
+        None => Admission::Outdated { machine },
     })
 }
 
@@ -165,16 +172,21 @@ pub fn in_group(c: &Connection, group: &str) -> rusqlite::Result<Vec<i64>> {
     .collect()
 }
 
-pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
+pub async fn list(
+    State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json, ApiError> {
     let online = app.hub.online();
     let machines = app
         .db
         .call(move |c| {
+            let own = actor.token.map(|t| llm::machines_of(c, t)).transpose()?;
             c.prepare(
                 "SELECT id, name, groups, created_at, last_seen, last_ip, needs_update, hello
-                 FROM machines WHERE revoked_at IS NULL ORDER BY id",
+                 FROM machines WHERE revoked_at IS NULL
+                   AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id",
             )?
-            .query_map([], |r| {
+            .query_map([own.map(|ids| json!(ids).to_string())], |r| {
                 let id: i64 = r.get(0)?;
                 let on = online.contains(&id);
                 let last_seen: i64 = if on { now() } else { r.get(4)? };
@@ -270,6 +282,7 @@ pub async fn revoke(
 ) -> Result<Json, ApiError> {
     let id = parse_id(&id)?;
     let found = detached(async move {
+        let a = app.clone();
         let found = app
             .db
             .call(move |c| {
@@ -278,6 +291,10 @@ pub async fn revoke(
                     [now(), id],
                 )?;
                 if changed == 1 {
+                    for table in ["modes", "grants", "rules"] {
+                        c.execute(&format!("DELETE FROM {table} WHERE machine_id = ?"), [id])?;
+                    }
+                    queue::machine_gone(&a, c, id, now())?;
                     let audit = Audit {
                         machine: Some(id),
                         ..actor.audit("machine.revoke")
@@ -323,6 +340,7 @@ mod tests {
         let run = |key: u8, token, proto| match admit(&c, &[key], hello(token, proto), "::1", 50) {
             Ok(Admission::Accepted { .. }) => "ok",
             Ok(Admission::Rejected(code)) => code,
+            Ok(Admission::Outdated { .. }) => "outdated",
             Err(e) => panic!("{e}"),
         };
         assert_eq!(run(1, None, 1), "unknown_device");
@@ -331,7 +349,7 @@ mod tests {
         assert_eq!(run(2, Some("t1"), 1), "bad_token", "токен одноразовый");
         assert_eq!(run(1, Some("мусор"), 1), "ok", "ключ важнее токена");
         assert_eq!(run(1, Some("t2"), 1), "ok");
-        assert_eq!(run(3, Some("t2"), 9), "proto_unsupported", "t2 был цел");
+        assert_eq!(run(3, Some("t2"), 9), "outdated", "t2 был цел");
         assert_eq!(run(3, None, 1), "ok", "ключ записан и при чужом протоколе");
         c.execute("UPDATE machines SET revoked_at = 1", []).unwrap();
         assert_eq!(run(1, Some("t2"), 1), "revoked");

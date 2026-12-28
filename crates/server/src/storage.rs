@@ -101,11 +101,42 @@ pub async fn sweep(app: &App, at: i64) {
     }
 }
 
+/// Бинарники, которых нет в базе: отклонённые загрузки и заменённые версии.
+pub async fn sweep_packages(app: &App) {
+    let _alone = app.packages.write().await;
+    let known = app
+        .db
+        .call(|c| {
+            c.prepare(
+                "SELECT sha256 FROM modules WHERE uploaded = 1
+                 UNION SELECT sha256 FROM agent_updates",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<HashSet<String>>>()
+        })
+        .await;
+    let Ok(known) = known else { return };
+    let Ok(entries) = fs::read_dir(app.storage.root.join(PACKAGES)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        // Временные файлы принадлежат загрузкам, которые ещё идут.
+        if name
+            .to_str()
+            .is_some_and(|n| valid_sha256(n) && !known.contains(n))
+        {
+            remove(&entry.path());
+        }
+    }
+}
+
 /// Входной файл живой задачи не трогаем, сколько бы она ни шла.
 fn expire(c: &Connection, border: i64) -> rusqlite::Result<()> {
     c.execute(
         "DELETE FROM inputs WHERE touched_at < ? AND task_id NOT IN
-         (SELECT id FROM tasks WHERE state IN ('awaiting_input','queued','sent','running'))",
+         (SELECT id FROM tasks WHERE state IN
+           ('awaiting_input','pending_approval','queued','sent','running'))",
         [border],
     )?;
     c.execute("DELETE FROM artifacts WHERE created_at < ?", [border])?;

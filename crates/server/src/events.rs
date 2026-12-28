@@ -1,6 +1,10 @@
 //! `GET /events`: краткие уведомления панели. Подробности она дочитывает сама.
 
-use crate::{api::ApiError, auth::Actor, Shared};
+use crate::{
+    api::ApiError,
+    auth::{session_alive, Actor},
+    Shared,
+};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -16,7 +20,6 @@ use std::time::Duration;
 use tokio::{sync::broadcast, time::timeout};
 
 /// Браузер сам отвечает на ping. Без ответа вкладка считается закрытой, а телефон уснувшим.
-pub const PING_EVERY: Duration = Duration::from_secs(25);
 pub const SILENCE: Duration = Duration::from_secs(70);
 pub const SEND_LIMIT: Duration = Duration::from_secs(30);
 
@@ -42,8 +45,24 @@ impl Events {
         let _ = self.0.send(event);
     }
 
+    fn changed(&self, what: &str, id: i64) {
+        self.send(Event::Text(json!({"t": what, "id": id}).to_string()));
+    }
+
     pub fn machine(&self, id: i64) {
-        self.send(Event::Text(json!({"t": "machine", "id": id}).to_string()));
+        self.changed("machine", id);
+    }
+
+    pub fn approval(&self, id: i64) {
+        self.changed("approval", id);
+    }
+
+    pub fn token(&self, id: i64) {
+        self.changed("token", id);
+    }
+
+    pub fn script(&self, id: i64) {
+        self.changed("script", id);
     }
 
     pub fn module(&self, name: &str) {
@@ -76,16 +95,22 @@ pub async fn stream(
     let events = app.events.0.subscribe();
     Ok(ws
         .max_message_size(1024)
-        .on_upgrade(move |socket| run(socket, events, actor)))
+        .on_upgrade(move |socket| run(app, socket, events, actor)))
 }
 
-async fn run(socket: WebSocket, mut events: broadcast::Receiver<Event>, actor: Actor) {
+async fn run(app: Shared, socket: WebSocket, mut events: broadcast::Receiver<Event>, actor: Actor) {
     let (mut sink, mut stream) = socket.split();
     let output = async {
-        let mut ping = tokio::time::interval(PING_EVERY);
+        let mut ping = tokio::time::interval(app.timing.ping_every);
         loop {
             let message = tokio::select! {
-                _ = ping.tick() => Message::Ping(Default::default()),
+                _ = ping.tick() => {
+                    // Срок сессии мог выйти при открытой вкладке.
+                    if !session_alive(&app, &actor.session).await {
+                        break;
+                    }
+                    Message::Ping(Default::default())
+                }
                 event = events.recv() => match event {
                     Ok(Event::Text(text)) => Message::Text(text.into()),
                     Ok(Event::Logout(session)) if session != actor.session => continue,

@@ -51,6 +51,8 @@ struct Conn {
     id: u64,
     tx: mpsc::Sender<Control>,
     down: DownTx,
+    /// `false`: протокол агента не подходит, соединение живёт только ради обновления.
+    full: bool,
 }
 
 struct Active {
@@ -151,7 +153,7 @@ impl Hub {
     }
 
     /// Новое соединение машины; прежнее закрывается. `None`: сервер останавливается.
-    pub fn join(&self, machine: i64, down: DownTx) -> Option<Joined> {
+    pub fn join(&self, machine: i64, down: DownTx, full: bool) -> Option<Joined> {
         let mut h = lock(&self.inner);
         if h.closed {
             return None;
@@ -160,7 +162,7 @@ impl Hub {
         h.running += 1;
         let id = h.next_conn;
         let (tx, commands) = mpsc::channel(COMMANDS);
-        h.conns.insert(machine, Conn { id, tx, down });
+        h.conns.insert(machine, Conn { id, tx, down, full });
         Some(Joined { conn: id, commands })
     }
 
@@ -197,7 +199,22 @@ impl Hub {
     }
 
     pub fn online(&self) -> HashSet<i64> {
-        lock(&self.inner).conns.keys().copied().collect()
+        let h = lock(&self.inner);
+        let full = h.conns.iter().filter(|(_, c)| c.full);
+        full.map(|(id, _)| *id).collect()
+    }
+
+    /// Задача у агента или её итог ещё пишется.
+    pub fn has(&self, id: u64) -> bool {
+        lock(&self.inner).active.contains_key(&id)
+    }
+
+    /// Сообщение вне задач. `false`: машины нет на связи.
+    pub fn offer(&self, machine: i64, message: Control) -> bool {
+        let h = lock(&self.inner);
+        h.conns
+            .get(&machine)
+            .is_some_and(|c| c.tx.try_send(message).is_ok())
     }
 
     /// Отправка и учёт под одной блокировкой: иначе задача, попавшая в момент обрыва,
@@ -210,7 +227,8 @@ impl Hub {
         terminal: Option<Arc<Terminal>>,
     ) -> Dispatch {
         let mut h = lock(&self.inner);
-        let Some((conn, tx)) = h.conns.get(&machine).map(|c| (c.id, c.tx.clone())) else {
+        let conn = h.conns.get(&machine).filter(|c| c.full);
+        let Some((conn, tx)) = conn.map(|c| (c.id, c.tx.clone())) else {
             return Dispatch::Offline;
         };
         if h.active.values().filter(|t| t.conn == conn).count() >= MAX_ACTIVE_PER_CONN {
@@ -430,7 +448,7 @@ mod tests {
     }
 
     fn join(hub: &Hub, machine: i64) -> (u64, mpsc::Receiver<Control>) {
-        let j = hub.join(machine, mpsc::channel(1).0).unwrap();
+        let j = hub.join(machine, mpsc::channel(1).0, true).unwrap();
         (j.conn, j.commands)
     }
 

@@ -110,6 +110,75 @@ CREATE TABLE artifacts (
 CREATE INDEX tasks_machine ON tasks(machine_id, id);
 CREATE INDEX audit_action ON audit(action, id);
 ",
+    "
+ALTER TABLE tasks ADD COLUMN token_id INTEGER;
+ALTER TABLE tasks ADD COLUMN script_id INTEGER;
+ALTER TABLE tasks ADD COLUMN ttl_s INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN approval_until INTEGER;
+ALTER TABLE tasks ADD COLUMN approved INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN wakes INTEGER;
+CREATE INDEX tasks_state ON tasks(state);
+CREATE INDEX tasks_token ON tasks(token_id, id);
+CREATE TABLE tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  hash BLOB NOT NULL UNIQUE,
+  machines TEXT NOT NULL,
+  actions TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE modes (
+  token_id INTEGER NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,
+  machine_id INTEGER NOT NULL,
+  mode TEXT NOT NULL,
+  expires_at INTEGER,
+  PRIMARY KEY (token_id, machine_id)
+) WITHOUT ROWID;
+CREATE TABLE grants (
+  token_id INTEGER NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,
+  machine_id INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY (token_id, machine_id)
+) WITHOUT ROWID;
+CREATE TABLE rules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_id INTEGER NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,
+  machine_id INTEGER NOT NULL,
+  module TEXT NOT NULL,
+  action TEXT NOT NULL,
+  args TEXT NOT NULL,
+  run_as TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  UNIQUE (token_id, machine_id, module, action, args, run_as, sha256)
+);
+CREATE TABLE scripts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  module TEXT NOT NULL,
+  action TEXT NOT NULL,
+  args TEXT NOT NULL,
+  run_as TEXT NOT NULL,
+  machines TEXT NOT NULL
+);
+CREATE TABLE requests (
+  token_id INTEGER NOT NULL,
+  request_id TEXT NOT NULL,
+  body BLOB NOT NULL,
+  tasks TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (token_id, request_id)
+) WITHOUT ROWID;
+CREATE TABLE agent_updates (
+  sha256 TEXT PRIMARY KEY,
+  version TEXT NOT NULL,
+  target TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  manifest TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  added_at INTEGER NOT NULL
+) WITHOUT ROWID;
+",
 ];
 
 #[derive(Debug)]

@@ -31,6 +31,13 @@ subtle = "2"
 # Тот же крейт, что у homectl-noise: открытый ключ из закрытого.
 snow = "0.10"
 
+# Оба уже есть в дереве через tokio; нужны, чтобы не показывать вводимый пароль.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [dev-dependencies]
 # Уже есть в дереве через axum; тестам нужен клиент.
 tokio-tungstenite = "0.28"

@@ -8,7 +8,6 @@
 - Установки агента с автозапуском (двойной клик, `-install`): пока он работает, только если запущен вручную.
 - Обновления агента с сервера.
 - Доступа для ассистента (этап 4: токены, подтверждения, сценарии). До него не работает и консольный `homectl`.
-- Смены пароля и TOTP: потеряли их, потеряли вход в панель.
 
 Порядок с нуля: ключ подписи → выпуск → сервер → машины → модули.
 
@@ -43,13 +42,16 @@ wsl -d Ubuntu -- bash /mnt/e/claude/homectl/tools/release.sh /mnt/c/homectl-rele
 
 ```
 C:\homectl-release\
-  COMMIT                     из какого коммита собрано
+  COMMIT                     из какого коммита собрано; нет файла, выпуск неполный, повторите
+  KEY                        чьим ключом подписано: «настоящий» или «ТЕСТОВЫЙ»
   linux\   homectl-server, homectl-agent, homectl, modules\
   windows\ homectl-server.exe, homectl-agent.exe, homectl.exe, modules\
 ```
 
 В сервер и агент вшита открытая часть ключа, поэтому берите их из одного выпуска. Сборки `dist.sh` подписаны
-тестовым ключом и с этими не совместимы.
+тестовым ключом и с этими не совместимы. На сервер и машины ставьте только то, где в `KEY` написано «настоящий».
+
+Вернуться к прошлой версии: допишите её коммит в конец, `release.sh /mnt/c/homectl-release КОММИТ`.
 
 Меняли модуль, поднимите `version` в его `Cargo.toml`: другую программу под старой версией сервер не примет.
 
@@ -75,15 +77,23 @@ sudo install -m 644 /tmp/homectl.service /etc/systemd/system/homectl.service
 
 ### Пароль и TOTP
 
-Пароль от 12 символов. Так он не появится ни на экране, ни в истории команд:
+Пароль от 12 символов. Программа спросит его дважды и не покажет на экране:
 
 ```bash
-read -rsp 'Пароль панели: ' P; echo
-printf '%s\n' "$P" | sudo -u homectl /opt/homectl/homectl-server init --data /var/lib/homectl; unset P
+sudo -u homectl /opt/homectl/homectl-server init --data /var/lib/homectl
 ```
 
 Программа один раз покажет секрет TOTP. Сразу внесите его в приложение с кодами (Google Authenticator, Aegis
 и подобные) и в менеджер паролей, затем очистите экран: `clear`.
+
+**Забыли пароль или потеряли TOTP.** VPS, службу останавливать не нужно:
+
+```bash
+sudo -u homectl /opt/homectl/homectl-server reset-admin --data /var/lib/homectl
+```
+
+Программа спросит новый пароль и один раз покажет новый секрет TOTP; прежние перестанут действовать, а все входы в панель
+закроются. Машины, токены ассистента и ключ сервера останутся. Старую запись в приложении с кодами удалите.
 
 ```bash
 sudo systemctl daemon-reload
@@ -102,7 +112,8 @@ sudo ln -s /etc/nginx/sites-available/homectl /etc/nginx/sites-enabled/homectl
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-Если `nginx -t` ругается, `reload` не выполнится, и остальные сайты продолжат работать как были.
+Если `nginx -t` ругается, `reload` не выполнится, и остальные сайты пока работают как были. **Сразу отключите новую
+настройку**, иначе после перезагрузки VPS nginx не запустится и упадут все сайты: `sudo rm /etc/nginx/sites-enabled/homectl`.
 Откройте `https://panel.fedorenko.tech` и войдите.
 
 Если пишете настройку прокси сами, в ней нужны:
@@ -141,8 +152,12 @@ node.fedorenko.tech {
 
 1. В `/etc/systemd/system/homectl.service` замените `--public-panel-url https://panel.fedorenko.tech`
    на `--public-panel-url http://127.0.0.1:7080`.
-2. Удалите из настройки nginx блок `server` с портом 443 и `panel.fedorenko.tech`. Сертификат не трогайте, им пользуется `node.`.
-3. `sudo systemctl daemon-reload && sudo systemctl restart homectl && sudo nginx -t && sudo systemctl reload nginx`
+2. Сделайте копию настройки nginx: `sudo cp /etc/nginx/sites-available/homectl ~/nginx-homectl.old`.
+3. Удалите из `/etc/nginx/sites-available/homectl` блок `server` с портом 443 и `panel.fedorenko.tech`.
+   Сертификат не трогайте, им пользуется `node.`.
+4. `sudo nginx -t && sudo systemctl reload nginx`. Если `nginx -t` ругается, сразу верните копию:
+   `sudo cp ~/nginx-homectl.old /etc/nginx/sites-available/homectl`.
+5. `sudo systemctl daemon-reload && sudo systemctl restart homectl`
 
 Дальше на ПК держите открытым окно с `ssh -N -L 7080:127.0.0.1:7080 vps` и заходите на `http://127.0.0.1:7080`
 (именно так, не `localhost`). С телефона понадобится приложение с туннелями SSH.
@@ -173,7 +188,8 @@ node.fedorenko.tech {
 sudo -u homectl /opt/homectl/homectl-server enroll --data /var/lib/homectl --name Ноутбук
 ```
 
-Машину украли или продали: страница машины → «Сведения» → «Отозвать доступ». Её ключ больше никогда не примут.
+Машину украли или продали: страница машины → «Сведения» → «Отозвать доступ». Её ключ больше не примут. Одно исключение:
+восстановление старой копии, см. раздел 7.
 
 ## 5. Модули
 
@@ -218,18 +234,28 @@ sudo systemctl start homectl
 ПК: `scp vps:homectl-backup.tgz .`, затем сотрите файл на сервере: `ssh vps rm homectl-backup.tgz`.
 **В копии ключ сервера и секрет TOTP**, храните её как пароль: в зашифрованном архиве или на своей флешке.
 
-Восстановить: `scp homectl-backup.tgz vps:`, затем на VPS:
+Восстановить. ПК, каталог закрыт от других пользователей сервера:
+
+```powershell
+ssh vps "install -d -m 700 homectl-restore"
+scp homectl-backup.tgz vps:homectl-restore/
+```
+
+VPS:
 
 ```bash
 sudo systemctl stop homectl
 sudo mv /var/lib/homectl /var/lib/homectl.bad
 sudo install -d -o homectl -g homectl -m 700 /var/lib/homectl
-sudo tar xzf ~/homectl-backup.tgz -C /var/lib/homectl
+sudo tar xzf ~/homectl-restore/homectl-backup.tgz -C /var/lib/homectl
 sudo chown -R homectl:homectl /var/lib/homectl
 sudo systemctl start homectl
 ```
 
-Когда всё заработает, удалите `/var/lib/homectl.bad` и копию на сервере.
+**Сразу после этого заново отзовите в панели всё, что отзывали после даты копии:** украденные и проданные машины, токены
+ассистента. Копия о них не знает и снова их пустит. Если в копии старый пароль панели, смените его через `reset-admin`.
+
+Когда всё заработает, удалите на сервере `/var/lib/homectl.bad` и `~/homectl-restore`.
 
 ## 8. Предупреждения Windows
 

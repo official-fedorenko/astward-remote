@@ -4,7 +4,7 @@ use crate::{
     api::{detached, parse_id, stored_json, ApiError, IdPath, Json, Parsed},
     auth::Actor,
     db::{self, Audit},
-    storage,
+    llm, storage,
     tasks::{self, Spec},
     util::{now, random_token},
     App, Shared,
@@ -36,7 +36,7 @@ const INSTALL_TIMEOUT_MS: u64 = 3600 * 1000;
 const COMMON: i64 = 0;
 
 /// Недописанный файл удаляется, даже если загрузку бросили посередине.
-struct Temp(PathBuf);
+pub struct Temp(PathBuf);
 
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -61,11 +61,11 @@ fn broken<E>(_: E) -> ApiError {
     ApiError::bad_request("тело multipart не прочитано или слишком большое")
 }
 
-pub async fn upload(
-    State(app): State<Shared>,
-    Extension(actor): Extension<Actor>,
+/// Манифест, подпись и бинарник во временном файле.
+pub async fn read_form(
+    app: &App,
     form: Result<Multipart, axum::extract::multipart::MultipartRejection>,
-) -> Result<Json, ApiError> {
+) -> Result<(String, Option<String>, Temp), ApiError> {
     let mut form = form.map_err(broken)?;
     let (mut manifest, mut signature, mut binary) = (None, None, None);
     while let Some(mut field) = form.next_field().await.map_err(broken)? {
@@ -97,31 +97,25 @@ pub async fn upload(
     let (Some(manifest), Some(binary)) = (manifest, binary) else {
         return Err(ApiError::bad_request("нужны manifest и binary"));
     };
-    let signature = signature.filter(|s| !s.is_empty());
+    Ok((manifest, signature.filter(|s| !s.is_empty()), binary))
+}
+
+pub async fn upload(
+    State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    form: Result<Multipart, axum::extract::multipart::MultipartRejection>,
+) -> Result<Json, ApiError> {
+    let (manifest, signature, binary) = read_form(&app, form).await?;
     detached(async move { store(app, actor, manifest, signature, binary).await }).await
 }
 
-async fn store(
-    app: Shared,
-    actor: Actor,
-    text: String,
-    signature: Option<String>,
-    binary: Temp,
-) -> Result<Json, ApiError> {
-    let refuse = |e: homectl_manifest::Error| {
-        ApiError::new(StatusCode::BAD_REQUEST, "bad_module", e.to_string())
-    };
-    let signed = signature.is_some();
-    if let Some(s) = &signature {
-        let key = app
-            .sign_key
-            .ok_or_else(|| refuse(homectl_manifest::Error::NoKey))?;
-        verify_signature_with(&key, text.as_bytes(), s).map_err(refuse)?;
-    }
-    let m = Manifest::parse(text.as_bytes()).map_err(refuse)?;
-    if m.component != Component::Module {
-        return Err(refuse(homectl_manifest::Error::WrongIdentity));
-    }
+pub fn refuse(e: homectl_manifest::Error) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "bad_module", e.to_string())
+}
+
+/// Сверяет бинарник с манифестом и кладёт на место. Вызывать, держа `app.packages` на чтение,
+/// пока о файле не узнает база: иначе уборка сочтёт его лишним.
+pub async fn keep_binary(app: &App, m: &Manifest, binary: Temp) -> Result<(), ApiError> {
     let to = app.storage.package(&m.sha256);
     let checked = m.clone();
     let saved = tokio::task::spawn_blocking(move || {
@@ -136,7 +130,29 @@ async fn store(
     saved
         .await
         .map_err(|_| ApiError::internal())?
-        .map_err(refuse)?;
+        .map_err(refuse)
+}
+
+async fn store(
+    app: Shared,
+    actor: Actor,
+    text: String,
+    signature: Option<String>,
+    binary: Temp,
+) -> Result<Json, ApiError> {
+    let signed = signature.is_some();
+    if let Some(s) = &signature {
+        let key = app
+            .sign_key
+            .ok_or_else(|| refuse(homectl_manifest::Error::NoKey))?;
+        verify_signature_with(&key, text.as_bytes(), s).map_err(refuse)?;
+    }
+    let m = Manifest::parse(text.as_bytes()).map_err(refuse)?;
+    if m.component != Component::Module {
+        return Err(refuse(homectl_manifest::Error::WrongIdentity));
+    }
+    let keeping = app.packages.read().await;
+    keep_binary(&app, &m, binary).await?;
 
     let reply = json!({"name": m.name, "version": m.version, "target": m.target,
                        "sha256": m.sha256, "signed": signed});
@@ -168,7 +184,9 @@ async fn store(
             Ok(false)
         })
         .await?;
+    drop(keeping);
     if clash {
+        storage::sweep_packages(&app).await;
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "version_exists",
@@ -195,6 +213,9 @@ fn put(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT (name, sha256, machine_id) DO UPDATE SET
            uploaded = max(uploaded, ?10),
+           version = iif(signed > ?9, version, ?4),
+           target = iif(signed > ?9, target, ?5),
+           size = iif(signed > ?9, size, ?6),
            manifest = iif(signed > ?9, manifest, ?7),
            signature = iif(signed > ?9, signature, ?8),
            signed = max(signed, ?9)",
@@ -244,10 +265,15 @@ fn parse_stored(text: &str, signed: bool) -> Option<Manifest> {
     Some(m)
 }
 
-pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
+/// Токену: только разрешённые ему действия на его машинах.
+pub async fn list(
+    State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json, ApiError> {
     let rows = app
         .db
-        .call(|c| {
+        .call(move |c| {
+            let scope = actor.token.map(|t| llm::scope(c, t)).transpose()?;
             c.prepare(
                 "SELECT manifest, signed, uploaded, machine_id FROM modules
                  ORDER BY name, machine_id, version, target",
@@ -256,14 +282,22 @@ pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
                 let signed: bool = r.get(1)?;
                 let machine: i64 = r.get(3)?;
                 let manifest = parse_stored(&r.get::<_, String>(0)?, signed);
-                Ok(manifest.map(|m| {
-                    json!({
+                Ok(manifest.and_then(|mut m| {
+                    if let Some((machines, actions)) = &scope {
+                        let name = m.name.clone();
+                        m.actions.retain(|a| llm::listed(actions, &name, &a.name));
+                        let foreign = machine != COMMON && !machines.contains(&machine);
+                        if foreign || m.actions.is_empty() {
+                            return None;
+                        }
+                    }
+                    Some(json!({
                         "name": m.name, "title": m.title, "version": m.version,
                         "target": m.target, "sha256": m.sha256, "size": m.size,
                         "actions": m.actions, "signed": signed,
                         "uploaded": r.get::<_, bool>(2).unwrap_or(false),
                         "machine": (machine != COMMON).then_some(machine),
-                    })
+                    }))
                 }))
             })?
             .filter_map(Result::transpose)
@@ -286,6 +320,7 @@ fn installed(c: &Connection, machine: i64) -> rusqlite::Result<Vec<ModuleInfo>> 
 pub struct Kind {
     pub file_input: bool,
     pub interactive: bool,
+    pub dangerous: bool,
 }
 
 /// Что известно о действии модуля, установленного на машине. `None`: манифеста нет.
@@ -314,6 +349,7 @@ pub fn action(
         m.action(action).map(|a| Kind {
             file_input: a.input == Some(Input::File),
             interactive: a.interactive,
+            dangerous: a.dangerous,
         })
     }))
 }
@@ -379,7 +415,8 @@ pub fn learn(
 /// Размер загруженного бинарника.
 pub fn package_size(c: &Connection, sha256: &str) -> rusqlite::Result<Option<u64>> {
     c.query_row(
-        "SELECT size FROM modules WHERE sha256 = ? AND uploaded = 1 LIMIT 1",
+        "SELECT size FROM modules WHERE sha256 = ?1 AND uploaded = 1
+         UNION SELECT size FROM agent_updates WHERE sha256 = ?1 LIMIT 1",
         [sha256],
         |r| r.get::<_, i64>(0),
     )
@@ -388,7 +425,7 @@ pub fn package_size(c: &Connection, sha256: &str) -> rusqlite::Result<Option<u64
 }
 
 /// Тройка цели по тому, что агент сообщил о себе.
-fn host(os: &str, arch: &str) -> String {
+pub fn host(os: &str, arch: &str) -> String {
     match os {
         "windows" => format!("{arch}-pc-windows-msvc"),
         _ => format!("{arch}-unknown-{os}-gnu"),

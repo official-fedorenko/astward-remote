@@ -8,8 +8,9 @@ use crate::{
     machines::{self, Admission},
     modules,
     net::client_ip,
+    queue,
     storage::valid_sha256,
-    tasks,
+    tasks, updates,
     util::{clip, log, now},
     App, Shared,
 };
@@ -30,7 +31,10 @@ use futures_util::{
 use homectl_noise::{accept, Session, MAX_MESSAGE};
 use homectl_proto::{
     frame::{AGENT_ID_BASE, ID_LIMIT, STREAM_RESULT, STREAM_STDIN},
-    msg::{Credit, ErrorMsg, Event, Id, ModuleManifest, ModuleName, Reject, UpdateGet, Welcome},
+    msg::{
+        Credit, ErrorMsg, Event, Id, ModuleManifest, ModuleName, Reject, SignedManifest, UpdateGet,
+        Welcome,
+    },
     Control, Frame, ParseError, PROTO_MAX, PROTO_MIN,
 };
 use std::{
@@ -87,6 +91,8 @@ struct Ready {
     socket: WebSocket,
     session: Session,
     machine: i64,
+    /// Протокол не подходит: соединение нужно только для этого обновления.
+    update: Option<SignedManifest>,
 }
 
 /// До принятого `hello` чужие соединения и задачи не затрагиваются: первое сообщение
@@ -107,14 +113,32 @@ async fn handshake(app: &App, mut socket: WebSocket, ip: &str) -> Option<Ready> 
     let Ok(Control::Hello(hello)) = Control::parse(json) else {
         return None;
     };
-    let admission = app
+    let key = app.sign_key;
+    let (admission, update) = app
         .db
         .call({
             let ip = ip.to_owned();
-            move |c| machines::admit(c, &peer, hello, &ip, now())
+            move |c| {
+                let admission = machines::admit(c, &peer, hello, &ip, now())?;
+                let update = match admission {
+                    Admission::Outdated { machine } => updates::for_machine(c, key, machine)?,
+                    _ => None,
+                };
+                Ok((admission, update))
+            }
         })
         .await
         .ok()?;
+    let reject = |code: &str, update| {
+        log!("агент с {ip} отклонён: {code}");
+        Control::Reject(Reject {
+            code: code.into(),
+            server_min: PROTO_MIN,
+            server_max: PROTO_MAX,
+            update,
+            retry_after_s: RETRY_AFTER_S,
+        })
+    };
     let (reply, machine) = match admission {
         Admission::Accepted { machine, proto } => (
             Control::Welcome(Welcome {
@@ -123,20 +147,11 @@ async fn handshake(app: &App, mut socket: WebSocket, ip: &str) -> Option<Ready> 
             }),
             Some(machine),
         ),
-        Admission::Rejected(code) => {
-            log!("агент с {ip} отклонён: {code}");
-            // `update: true` появится вместе с раздачей обновлений: сейчас предложить нечего.
-            (
-                Control::Reject(Reject {
-                    code: code.into(),
-                    server_min: PROTO_MIN,
-                    server_max: PROTO_MAX,
-                    update: false,
-                    retry_after_s: RETRY_AFTER_S,
-                }),
-                None,
-            )
-        }
+        Admission::Outdated { machine } => (
+            reject("proto_unsupported", update.is_some()),
+            update.is_some().then_some(machine),
+        ),
+        Admission::Rejected(code) => (reject(code, false), None),
     };
     let wire = seal(&mut session, &reply)?;
     socket.send(Message::Binary(wire.into())).await.ok()?;
@@ -148,6 +163,7 @@ async fn handshake(app: &App, mut socket: WebSocket, ip: &str) -> Option<Ready> 
         socket,
         session,
         machine,
+        update,
     })
 }
 
@@ -172,9 +188,11 @@ async fn serve(app: &Shared, ready: Ready) {
         socket,
         session,
         machine,
+        update,
     } = ready;
+    let full = update.is_none();
     let (down, down_rx) = mpsc::channel(8);
-    let Some(Joined { conn, commands }) = app.hub.join(machine, down.clone()) else {
+    let Some(Joined { conn, commands }) = app.hub.join(machine, down.clone(), full) else {
         return;
     };
     app.events.machine(machine);
@@ -189,6 +207,13 @@ async fn serve(app: &Shared, ready: Ready) {
         // Пишет отдельная задача, поэтому чтение не ждёт записи.
         let (out, wires) = mpsc::channel(OUT_QUEUE);
         let mut writer = tokio::spawn(write_all(sink, wires, app.timing.dead_after));
+        if full {
+            let a = app.clone();
+            let _ = app
+                .db
+                .call(move |c| queue::pump(&a, c, machine, now()))
+                .await;
+        }
         let mut link = Link {
             app,
             session,
@@ -200,8 +225,9 @@ async fn serve(app: &Shared, ready: Ready) {
             failed: HashMap::new(),
             asked: HashSet::new(),
             transfers: HashMap::new(),
+            full,
         };
-        let why = link.run(stream, commands, down_rx).await;
+        let why = link.run(update, stream, commands, down_rx).await;
         log!("машина {machine}: соединение закрыто: {why}");
         link.close().await;
         tokio::spawn(async move {
@@ -250,6 +276,8 @@ struct Link<'a> {
     asked: HashSet<String>,
     /// Бинарники, которые агент сейчас скачивает.
     transfers: HashMap<u64, Arc<Window>>,
+    /// `false`: от агента с чужим протоколом принимаем только нужное для обновления.
+    full: bool,
 }
 
 type Step = Result<(), &'static str>;
@@ -263,11 +291,16 @@ async fn next_down(out: &mpsc::Sender<Vec<u8>>, down: &mut mpsc::Receiver<Down>)
 impl Link<'_> {
     async fn run(
         &mut self,
+        update: Option<SignedManifest>,
         mut stream: SplitStream<WebSocket>,
         mut commands: mpsc::Receiver<Control>,
         mut down: mpsc::Receiver<Down>,
     ) -> &'static str {
-        if let Err(why) = self.ask_manifests().await {
+        let first = match update {
+            Some(update) => self.send(&Control::UpdateOffer(update)),
+            None => self.ask_manifests().await,
+        };
+        if let Err(why) = first {
             return why;
         }
         let dead_after = self.app.timing.dead_after;
@@ -489,6 +522,13 @@ impl Link<'_> {
             Err(ParseError::Invalid(_)) => return Err("неверное сообщение"),
         };
         let (app, conn) = (self.app, self.conn);
+        let for_update = matches!(
+            msg,
+            Control::Ping(_) | Control::Credit(_) | Control::UpdateGet(_) | Control::Error(_)
+        );
+        if !self.full && !for_update {
+            return Ok(());
+        }
         match msg {
             Control::Ping(seq) => return self.send(&Control::Pong(seq)),
             Control::Modules(m) => {

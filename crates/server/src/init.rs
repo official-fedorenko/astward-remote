@@ -8,7 +8,7 @@ use crate::{
 use argon2::{password_hash::SaltString, Argon2, PasswordHasher};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use homectl_noise::{generate_keypair, Keypair};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use snow::{
     params::DHChoice,
     resolvers::{CryptoResolver, DefaultResolver},
@@ -45,9 +45,7 @@ impl Admin {
 /// Создаёт ключ (если его ещё нет), базу и администратора. Если администратор уже есть: ошибка.
 /// Параметры argon2id задаются снаружи, чтобы тесты не тратили на пароль секунды.
 pub fn init(data: &Path, password: &str, kdf: KdfParams) -> Res<Admin> {
-    if password.chars().count() < MIN_PASSWORD || password.len() > MAX_PASSWORD {
-        return Err(format!("пароль: от {MIN_PASSWORD} символов до {MAX_PASSWORD} байт").into());
-    }
+    check_password(password)?;
     private_dir(data)?;
     if !key_path(data).try_exists()? {
         save_key(&key_path(data), &generate_keypair()?.private)?;
@@ -63,12 +61,7 @@ pub fn init(data: &Path, password: &str, kdf: KdfParams) -> Res<Admin> {
     if conn.query_row("SELECT EXISTS (SELECT 1 FROM admin)", [], |r| r.get(0))? {
         return Err("администратор уже создан".into());
     }
-    let salt = SaltString::encode_b64(&random::<16>()?).map_err(|e| e.to_string())?;
-    let hash = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, kdf)
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| e.to_string())?
-        .to_string();
-    let secret = random::<20>()?.to_vec();
+    let (hash, secret) = credentials(password, kdf)?;
     conn.execute(
         "INSERT INTO admin (id, password_hash, totp_secret) VALUES (1, ?, ?)",
         params![hash, secret],
@@ -85,6 +78,53 @@ pub fn init(data: &Path, password: &str, kdf: KdfParams) -> Res<Admin> {
     Ok(Admin {
         totp_secret: secret,
     })
+}
+
+/// Новый пароль и новый TOTP вместо забытых, можно рядом с работающим сервером. Все сессии
+/// закрываются; машины, токены LLM и ключ сервера не меняются.
+pub fn reset_admin(data: &Path, password: &str, kdf: KdfParams) -> Res<Admin> {
+    check_password(password)?;
+    let mut conn = open_db(data)?;
+    let (hash, secret) = credentials(password, kdf)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE admin SET password_hash = ?, totp_secret = ?, totp_last_step = 0",
+        params![hash, secret],
+    )?;
+    if changed == 0 {
+        return Err("администратора ещё нет: сначала нужен init".into());
+    }
+    tx.execute("DELETE FROM sessions", [])?;
+    db::audit(
+        &tx,
+        now(),
+        db::Audit {
+            actor: "local",
+            action: "admin.reset",
+            ..Default::default()
+        },
+    )?;
+    tx.commit()?;
+    Ok(Admin {
+        totp_secret: secret,
+    })
+}
+
+fn check_password(password: &str) -> Res<()> {
+    if password.chars().count() < MIN_PASSWORD || password.len() > MAX_PASSWORD {
+        return Err(format!("пароль: от {MIN_PASSWORD} символов до {MAX_PASSWORD} байт").into());
+    }
+    Ok(())
+}
+
+/// Хеш пароля и новый секрет TOTP.
+fn credentials(password: &str, kdf: KdfParams) -> Res<(String, Vec<u8>)> {
+    let salt = SaltString::encode_b64(&random::<16>()?).map_err(|e| e.to_string())?;
+    let hash = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, kdf)
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| e.to_string())?
+        .to_string();
+    Ok((hash, random::<20>()?.to_vec()))
 }
 
 fn key_path(data: &Path) -> PathBuf {

@@ -1,15 +1,13 @@
-use homectl_server::{enroll, init, start, Config, Enrolled, KdfParams, Res};
-use std::{
-    collections::HashMap,
-    io::{BufRead, Write},
-    path::Path,
-    process::ExitCode,
-    time::Duration,
-};
+mod console;
+
+use homectl_server::{enroll, init, reset_admin, start, Config, Enrolled, KdfParams, Res};
+use std::{collections::HashMap, io::Write, path::Path, process::ExitCode, time::Duration};
 
 const USAGE: &str = "\
 homectl-server init --data DIR
-    создать ключ, базу и администратора (пароль из stdin)
+    создать ключ, базу и администратора (пароль с консоли или из stdin)
+homectl-server reset-admin --data DIR
+    новый пароль и новый TOTP, все входы в панель закрываются; машины, токены LLM и ключ остаются
 homectl-server enroll --data DIR --name ИМЯ [--ttl-h 1..24] [--token-file ФАЙЛ]
     зарегистрировать машину; без --ttl-h токен живёт 15 минут
 homectl-server --data DIR [--panel 127.0.0.1:7080] [--agents 127.0.0.1:7081]
@@ -54,17 +52,11 @@ fn run() -> Res<()> {
             println!("{USAGE}");
             Ok(())
         }
-        Some("init") => {
+        Some(command @ ("init" | "reset-admin")) => {
+            let set = if command == "init" { init } else { reset_admin };
             let flags = Flags::parse(args.skip(1), &["--data"])?;
-            eprintln!("Пароль администратора:");
-            let mut line = String::new();
-            std::io::stdin().lock().read_line(&mut line)?;
-            let password = line.trim_end_matches(['\r', '\n']);
-            let admin = init(
-                Path::new(flags.need("--data")?),
-                password,
-                KdfParams::default(),
-            )?;
+            let data = Path::new(flags.need("--data")?);
+            let admin = set(data, &console::read_password()?, KdfParams::default())?;
             println!("Секрет TOTP: {}", admin.secret_base32());
             println!("{}", admin.otpauth());
             println!("Больше он показан не будет.");

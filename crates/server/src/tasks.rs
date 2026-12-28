@@ -5,12 +5,15 @@ use crate::{
     artifacts,
     auth::Actor,
     db::{self, Audit},
-    hub::{Buf, Dispatch, Output, Unfinished},
-    inputs::{self, Declared, Input},
+    hub::{Buf, Output, Unfinished},
+    inputs::{self, Declared},
+    llm::{self, canonical, Verdict},
     machines, modules,
+    queue::{self, APPROVAL_S},
+    scripts,
     storage::{self, quota_left},
     terminal::{close_if_abandoned, Terminal},
-    util::{clip, lock, log, now, valid_label},
+    util::{clip, lock, log, now, sha256, valid_label},
     wol, App, Shared,
 };
 use axum::{
@@ -19,16 +22,13 @@ use axum::{
     Extension,
 };
 use homectl_proto::{
-    msg::{Done, RunAsWire, Status, TaskMsg},
+    msg::{Done, RunAsWire, Status},
     valid_module_name,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const INPUT_TIMEOUT_MS: u64 = 3600 * 1000;
@@ -37,9 +37,12 @@ const MAX_TIMEOUT_MS: u64 = 24 * 3600 * 1000;
 const MAX_ARGS: usize = 60 * 1024;
 const MAX_RESULT: usize = 32 * 1024;
 const KEEP_S: i64 = 30 * 24 * 3600;
+const MAX_TTL_S: i64 = 7 * 24 * 3600;
+/// Столько сервер помнит `request_id`.
+const REPEAT_S: i64 = 24 * 3600;
 
-/// Конечные состояния: из них задача уже не выходит. `denied` появится с режимами LLM.
-const FINAL: &str = "('ok','error','cancelled','timeout','lost','expired','denied')";
+/// Конечные состояния: из них задача уже не выходит.
+pub const FINAL: &str = "('ok','error','cancelled','timeout','lost','expired','denied')";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,19 +51,21 @@ pub struct NewTask {
     group: Option<String>,
     module: Option<String>,
     action: Option<String>,
-    #[serde(default)]
-    args: Map<String, Value>,
+    args: Option<Map<String, Value>>,
     run_as: Option<RunAsWire>,
     #[serde(default, deserialize_with = "present")]
     timeout_ms: Option<Option<u64>>,
     #[serde(default)]
-    ttl_s: u64,
+    ttl_s: i64,
     input: Option<Declared>,
-    script_id: Option<Value>,
+    script_id: Option<i64>,
+    request_id: Option<String>,
 }
 
 /// Отличает `"timeout_ms": null` от отсутствующего поля.
-fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<u64>>, D::Error> {
+pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
     Option::deserialize(d).map(Some)
 }
 
@@ -74,20 +79,31 @@ pub struct Spec {
     pub input: Option<Declared>,
 }
 
-/// Что можно проверить без базы.
-fn check(body: NewTask) -> Result<Spec, ApiError> {
-    if body.script_id.is_some() {
-        return Err(ApiError::not_supported("script_id"));
-    }
-    if body.ttl_s > 0 {
-        return Err(ApiError::not_supported("ttl_s больше 0"));
-    }
-    let (Some(module), Some(action)) = (body.module, body.action) else {
-        return Err(ApiError::bad_request("нужны module и action"));
-    };
+/// Что запустить: действие из запроса или сценарий.
+enum What {
+    Action(Spec),
+    Script {
+        id: i64,
+        timeout_ms: Option<Option<u64>>,
+    },
+}
+
+/// `request_id` и хеш всего запроса: под тем же номером может прийти другой.
+struct Repeat {
+    id: String,
+    body: Vec<u8>,
+}
+
+struct Order {
+    what: What,
+    ttl_s: i64,
+    repeat: Option<Repeat>,
+}
+
+pub fn check_action(module: &str, action: &str, args: &Value) -> Result<(), ApiError> {
     if module == "core" {
-        match action.as_str() {
-            "wol" if !body.args.is_empty() => {
+        match action {
+            "wol" if args.as_object().is_some_and(|a| !a.is_empty()) => {
                 return Err(ApiError::bad_request(
                     "core.wol: адрес подберёт сервер, args не нужны",
                 ))
@@ -96,16 +112,12 @@ fn check(body: NewTask) -> Result<Spec, ApiError> {
             // Для установки и удаления модулей есть /machines/{id}/modules.
             _ => return Err(ApiError::not_supported("это действие core")),
         }
-    } else if !valid_module_name(&module) {
+    } else if !valid_module_name(module) {
         return Err(ApiError::bad_request("module: неверное имя"));
     }
-    if !valid_label(&action) || action.len() > 64 {
+    if !valid_label(action) || action.len() > 64 {
         return Err(ApiError::bad_request("action: неверное имя"));
     }
-    if matches!(body.timeout_ms, Some(Some(ms)) if !(1..=MAX_TIMEOUT_MS).contains(&ms)) {
-        return Err(ApiError::bad_request("timeout_ms: от 1 до суток"));
-    }
-    let args = Value::Object(body.args);
     if args.to_string().len() > MAX_ARGS {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -113,14 +125,46 @@ fn check(body: NewTask) -> Result<Spec, ApiError> {
             "args больше 60 КиБ",
         ));
     }
-    Ok(Spec {
+    Ok(())
+}
+
+/// Что можно проверить без базы.
+fn check(body: NewTask) -> Result<What, ApiError> {
+    if matches!(body.timeout_ms, Some(Some(ms)) if !(1..=MAX_TIMEOUT_MS).contains(&ms)) {
+        return Err(ApiError::bad_request("timeout_ms: от 1 до суток"));
+    }
+    if !(0..=MAX_TTL_S).contains(&body.ttl_s) {
+        return Err(ApiError::bad_request("ttl_s: от 0 до 7 суток"));
+    }
+    if let Some(id) = body.script_id {
+        let own = body.module.is_some()
+            || body.action.is_some()
+            || body.args.is_some()
+            || body.run_as.is_some()
+            || body.input.is_some();
+        if own {
+            return Err(ApiError::bad_request(
+                "script_id: действие и параметры берутся из сценария",
+            ));
+        }
+        return Ok(What::Script {
+            id,
+            timeout_ms: body.timeout_ms,
+        });
+    }
+    let (Some(module), Some(action)) = (body.module, body.action) else {
+        return Err(ApiError::bad_request("нужны module и action"));
+    };
+    let args = Value::Object(body.args.unwrap_or_default());
+    check_action(&module, &action, &args)?;
+    Ok(What::Action(Spec {
         module,
         action,
         args,
         run_as: body.run_as.unwrap_or(RunAsWire::User),
         timeout_ms: body.timeout_ms,
         input: body.input,
-    })
+    }))
 }
 
 struct Resolved {
@@ -170,7 +214,7 @@ fn resolve(spec: &Spec, kind: Option<modules::Kind>, group: bool) -> Result<Reso
     })
 }
 
-fn run_as_name(run_as: RunAsWire) -> &'static str {
+pub fn run_as_name(run_as: RunAsWire) -> &'static str {
     match run_as {
         RunAsWire::User => "user",
         RunAsWire::System => "system",
@@ -180,140 +224,335 @@ fn run_as_name(run_as: RunAsWire) -> &'static str {
 pub async fn create(
     State(app): State<Shared>,
     Extension(actor): Extension<Actor>,
-    Parsed(mut body): Parsed<NewTask>,
+    Parsed(raw): Parsed<Value>,
 ) -> Result<Json, ApiError> {
-    let (machine, group) = (body.machine.take(), body.group.take());
-    if machine.is_some() == group.is_some() {
-        return Err(ApiError::bad_request(
-            "нужно что-то одно: machine или group",
-        ));
-    }
-    let spec = check(body)?;
-    if let Some(input) = &spec.input {
+    let hash = sha256(canonical(&raw).as_bytes());
+    let mut body: NewTask =
+        serde_json::from_value(raw).map_err(|e| ApiError::bad_request(format!("JSON: {e}")))?;
+    let (target, group) = match (body.machine.take(), body.group.take()) {
+        (Some(id), None) => (Target::Machine(id), false),
+        (None, Some(name)) => (Target::Group(name), true),
+        _ => {
+            return Err(ApiError::bad_request(
+                "нужно что-то одно: machine или group",
+            ))
+        }
+    };
+    let repeat = match body.request_id.take() {
+        Some(id) if valid_label(&id) && id.chars().count() <= 64 => Some(Repeat { id, body: hash }),
+        Some(_) => return Err(ApiError::bad_request("request_id: 1-64 знака")),
+        None => None,
+    };
+    let ttl_s = body.ttl_s;
+    let what = check(body)?;
+    if let What::Action(Spec {
+        input: Some(input), ..
+    }) = &what
+    {
         input.check(app.limits)?;
     }
-    match machine {
-        Some(machine) => launch_one(app, actor, spec, machine).await,
-        None => {
-            let made = detached(launch(app, actor, spec, Target::Group(group))).await?;
-            let ids: Vec<i64> = made.iter().map(|(id, _)| *id).collect();
-            Ok(Json(StatusCode::CREATED, json!({"tasks": ids})))
-        }
+    let order = Order {
+        what,
+        ttl_s,
+        repeat,
+    };
+    let made = detached(launch(app, actor, order, target)).await?;
+    if group {
+        let ids: Vec<i64> = made.tasks.iter().map(|(id, _)| *id).collect();
+        return Ok(Json(made.status(), json!({"tasks": ids})));
     }
+    made.one()
 }
 
+/// Задача, которую сервер составил сам.
 pub async fn launch_one(
     app: Shared,
     actor: Actor,
     spec: Spec,
     machine: i64,
 ) -> Result<Json, ApiError> {
-    let made = detached(launch(app, actor, spec, Target::Machine(machine))).await?;
-    let (id, state) = made.first().ok_or_else(ApiError::not_found)?;
-    Ok(Json(StatusCode::CREATED, json!({"id": id, "state": state})))
+    let order = Order {
+        what: What::Action(spec),
+        ttl_s: 0,
+        repeat: None,
+    };
+    detached(launch(app, actor, order, Target::Machine(machine)))
+        .await?
+        .one()
 }
 
 enum Target {
     Machine(i64),
-    Group(Option<String>),
+    Group(String),
 }
 
-struct Created {
-    id: i64,
-    machine: i64,
-    args: Value,
-    how: Resolved,
+/// Задачи и их состояния. `new`: созданы сейчас, а не найдены по `request_id`.
+struct Made {
+    new: bool,
+    tasks: Vec<(i64, String)>,
+}
+
+impl Made {
+    fn status(&self) -> StatusCode {
+        if self.new {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        }
+    }
+
+    fn one(&self) -> Result<Json, ApiError> {
+        let (id, state) = self.tasks.first().ok_or_else(ApiError::not_found)?;
+        let status = if state == "pending_approval" {
+            StatusCode::ACCEPTED
+        } else {
+            self.status()
+        };
+        Ok(Json(status, json!({"id": id, "state": state})))
+    }
+}
+
+struct Recorded {
+    made: Made,
+    interactive: bool,
+    empty_input: bool,
 }
 
 /// Записывает задачи и отправляет их. Вызывать через `detached`: если клиент отключится,
 /// созданное всё равно должно быть отправлено.
-async fn launch(
-    app: Shared,
-    actor: Actor,
-    spec: Spec,
-    target: Target,
-) -> Result<Vec<(i64, &'static str)>, ApiError> {
+async fn launch(app: Shared, actor: Actor, order: Order, target: Target) -> Result<Made, ApiError> {
     let online = app.hub.online();
     let (who, limits) = (actor.clone(), app.limits);
-    let (spec, created) = app
+    // Запись и отправка в разных транзакциях: у отправленной задачи номер точно сохранён.
+    let recorded = app
         .db
-        .call(move |c| {
-            let created = record(c, &who, &spec, target, &online, limits)?;
-            Ok((spec, created))
-        })
-        .await?;
-    let mut out = Vec::new();
-    for t in created? {
-        app.events.task(t.id, "queued");
-        let state = match &spec.input {
-            Some(input) if input.size == 0 => inputs::complete(&app, &actor, t.id).await?,
-            Some(_) => "awaiting_input",
-            None => {
-                let msg = TaskMsg {
-                    id: t.id as u64,
-                    module: spec.module.clone(),
-                    action: spec.action.clone(),
-                    args: t.args,
-                    timeout_ms: t.how.timeout_ms,
-                    run_as: spec.run_as,
-                };
-                let terminal = t
-                    .how
-                    .interactive
-                    .then(|| Terminal::new(actor.session.clone()));
-                send(&app, t.machine, msg, None, terminal).await
-            }
-        };
-        out.push((t.id, state));
+        .call(move |c| record(c, &who, order, target, &online, limits))
+        .await??;
+    let Recorded {
+        mut made,
+        interactive,
+        empty_input,
+    } = recorded;
+    if !made.new {
+        return Ok(made);
     }
-    Ok(out)
+    for (id, state) in &mut made.tasks {
+        let id = *id;
+        app.events.task(id, state);
+        match state.as_str() {
+            "awaiting_input" if empty_input => {
+                *state = inputs::complete(&app, &actor, id).await?;
+            }
+            "pending_approval" => app.events.approval(id),
+            "queued" => {
+                let terminal = interactive.then(|| Terminal::new(actor.session.clone()));
+                let (a, t) = (app.clone(), terminal.clone());
+                let sent = app.db.call(move |c| queue::send(&a, c, id, t, now()));
+                // Ошибка базы уже в логе, остальные задачи группы она не останавливает.
+                if let Ok(new) = sent.await {
+                    *state = new;
+                }
+                if let (Some(terminal), "sent") = (terminal, state.as_str()) {
+                    close_if_abandoned(app.clone(), id as u64, terminal);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(made)
+}
+
+/// Задачи, уже созданные по этому `request_id`.
+fn repeated(
+    c: &Connection,
+    owner: i64,
+    repeat: &Repeat,
+    at: i64,
+) -> rusqlite::Result<Option<Result<Made, ApiError>>> {
+    let found: Option<(Vec<u8>, String)> = c
+        .query_row(
+            "SELECT body, tasks FROM requests
+             WHERE token_id = ? AND request_id = ? AND created_at > ?",
+            params![owner, repeat.id, at - REPEAT_S],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((body, ids)) = found else {
+        return Ok(None);
+    };
+    if body != repeat.body {
+        return Ok(Some(Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "request_id_reused",
+            "с этим request_id уже был другой запрос",
+        ))));
+    }
+    let tasks = c
+        .prepare(
+            "SELECT id, state FROM tasks WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+        )?
+        .query_map([ids], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(Some(Ok(Made { new: false, tasks })))
+}
+
+struct Plan {
+    /// Кому уйдёт задача.
+    machine: i64,
+    args: Value,
+    timeout_ms: Option<u64>,
+    /// Спящая машина, если будим её через соседа.
+    wakes: Option<i64>,
+    state: &'static str,
 }
 
 /// Всё проверяется до первой вставки: внутренний `Err` транзакцию не отменяет.
 fn record(
     c: &Connection,
     who: &Actor,
-    spec: &Spec,
+    order: Order,
     target: Target,
     online: &std::collections::HashSet<i64>,
     limits: crate::storage::Limits,
-) -> rusqlite::Result<Result<Vec<Created>, ApiError>> {
-    let (group, machines) = match target {
-        Target::Machine(id) if machines::active(c, id)? => (false, vec![id]),
-        Target::Machine(_) => (false, vec![]),
-        Target::Group(name) => (true, machines::in_group(c, &name.unwrap_or_default())?),
+) -> rusqlite::Result<Result<Recorded, ApiError>> {
+    let at = now();
+    let owner = who.token.unwrap_or(0);
+    if let Some(repeat) = &order.repeat {
+        if let Some(found) = repeated(c, owner, repeat, at)? {
+            return Ok(found.map(|made| Recorded {
+                made,
+                interactive: false,
+                empty_input: false,
+            }));
+        }
+    }
+    let group = matches!(target, Target::Group(_));
+    let mut machines = match target {
+        Target::Machine(id) if machines::active(c, id)? => vec![id],
+        Target::Machine(_) => vec![],
+        Target::Group(name) => machines::in_group(c, &name)?,
     };
+    if let Some(token) = who.token {
+        let own = llm::machines_of(c, token)?;
+        machines.retain(|m| own.contains(m));
+    }
     if machines.is_empty() {
         return Ok(Err(ApiError::not_found()));
     }
+    let (spec, script) = match order.what {
+        What::Action(spec) => (spec, None),
+        What::Script { id, timeout_ms } => {
+            let Some(s) = scripts::load(c, id)? else {
+                return Ok(Err(ApiError::not_found()));
+            };
+            machines.retain(|m| s.machines.contains(m));
+            if machines.is_empty() {
+                return Ok(Err(ApiError::bad_request("сценарий не для этой машины")));
+            }
+            let spec = Spec {
+                module: s.module,
+                action: s.action,
+                args: Value::Object(s.args),
+                run_as: s.run_as,
+                timeout_ms,
+                input: None,
+            };
+            (spec, Some(id))
+        }
+    };
+    let ttl_s = order.ttl_s;
+    let run_as = run_as_name(spec.run_as);
     let wake = spec.module == "core" && spec.action == "wol";
+    let conflict = |code, text| Ok(Err(ApiError::new(StatusCode::CONFLICT, code, text)));
+    let asked = canonical(&spec.args);
     let mut plan = Vec::new();
+    let mut interactive = false;
     for machine in machines {
         let kind = modules::action(c, machine, &spec.module, &spec.action)?;
-        let how = match resolve(spec, kind, group) {
+        let how = match resolve(&spec, kind, group) {
             Ok(how) => how,
             Err(e) => return Ok(Err(e)),
         };
-        if !wake {
-            plan.push((machine, spec.args.clone(), how, None));
-            continue;
+        if how.interactive && ttl_s > 0 {
+            return Ok(Err(ApiError::bad_request(
+                "ttl_s: интерактивное действие в очередь не ставится",
+            )));
         }
-        let conflict = |code, text| Ok(Err(ApiError::new(StatusCode::CONFLICT, code, text)));
-        if online.contains(&machine) {
-            if group {
-                continue;
+        interactive |= how.interactive;
+        let mut state = "queued";
+        if let Some(token) = who.token {
+            let request = llm::Request {
+                token,
+                machine,
+                module: &spec.module,
+                action: &spec.action,
+                args: &asked,
+                run_as,
+                sha256: "",
+                script,
+            };
+            match llm::verdict(c, &request, at)? {
+                Verdict::Run => {}
+                Verdict::Ask => state = "pending_approval",
+                Verdict::Deny(why) => {
+                    let audit = Audit {
+                        machine: Some(machine),
+                        detail: json!({"module": spec.module, "action": spec.action,
+                                       "run_as": run_as, "reason": why}),
+                        ..who.audit("task.refused")
+                    };
+                    db::audit(c, at, audit)?;
+                    return Ok(Err(ApiError::new(StatusCode::FORBIDDEN, "denied", why)));
+                }
             }
-            return conflict("already_online", "машина уже на связи");
         }
-        match wol::plan(c, machine, online)? {
-            Some(p) => plan.push((p.helper, p.args, how, Some(machine))),
-            None if group => {}
-            None => {
-                return conflict(
-                    "no_neighbour",
-                    "будить некому: в той же сети никого на связи",
-                )
+        // Спрашивать о файле рано: его содержимое ещё неизвестно.
+        if spec.input.is_some() {
+            state = "awaiting_input";
+        }
+        let mut one = Plan {
+            machine,
+            args: spec.args.clone(),
+            timeout_ms: how.timeout_ms,
+            wakes: None,
+            state,
+        };
+        if wake {
+            if online.contains(&machine) {
+                if group {
+                    continue;
+                }
+                return conflict("already_online", "машина уже на связи");
             }
+            match wol::plan(c, machine, online)? {
+                Some(p) => {
+                    one.machine = p.helper;
+                    one.args = p.args;
+                    one.wakes = Some(machine);
+                }
+                None if group => continue,
+                None => {
+                    return conflict(
+                        "no_neighbour",
+                        "будить некому: в той же сети никого на связи",
+                    )
+                }
+            }
+        }
+        plan.push(one);
+    }
+    if let Some(token) = who.token {
+        let open: i64 = c.query_row(
+            &format!("SELECT count(*) FROM tasks WHERE token_id = ? AND state NOT IN {FINAL}"),
+            [token],
+            |r| r.get(0),
+        )?;
+        if open + plan.len() as i64 > llm::MAX_OPEN {
+            return Ok(Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_tasks",
+                "у токена слишком много незаконченных задач",
+            )));
         }
     }
     if let Some(input) = &spec.input {
@@ -326,30 +565,30 @@ fn record(
         }
     }
 
-    let at = now();
-    let run_as = run_as_name(spec.run_as);
-    let state = if spec.input.is_some() {
-        "awaiting_input"
-    } else {
-        "queued"
-    };
-    let mut out = Vec::new();
-    for (machine, args, how, wakes) in plan {
-        let text = args.to_string();
+    let mut tasks = Vec::new();
+    for p in plan {
+        let text = canonical(&p.args);
         c.execute(
-            "INSERT INTO tasks (machine_id, module, action, args, run_as, timeout_ms,
-                                state, created_by, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (machine_id, module, action, args, run_as, timeout_ms, state,
+                                created_by, created_at, token_id, script_id, ttl_s, expires_at,
+                                approval_until, wakes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
-                machine,
+                p.machine,
                 spec.module,
                 spec.action,
                 text,
                 run_as,
-                how.timeout_ms.map(|t| t as i64),
-                state,
+                p.timeout_ms.map(|t| t as i64),
+                p.state,
                 who.name,
-                at
+                at,
+                who.token,
+                script,
+                ttl_s,
+                at + ttl_s,
+                (p.state == "pending_approval").then_some(at + APPROVAL_S),
+                p.wakes,
             ],
         )?;
         let id = c.last_insert_rowid();
@@ -360,111 +599,41 @@ fn record(
             )?;
         }
         let audit = Audit {
-            machine: Some(machine),
+            machine: Some(p.machine),
             task: Some(id),
             detail: json!({"module": spec.module, "action": spec.action, "run_as": run_as,
-                           "args": db::audit_args(&text), "wakes": wakes}),
+                           "args": db::audit_args(&text), "wakes": p.wakes, "script": script,
+                           "state": p.state}),
             ..who.audit("task.create")
         };
         db::audit(c, at, audit)?;
-        out.push(Created {
-            id,
-            machine,
-            args,
-            how,
-        });
+        tasks.push((id, p.state.to_owned()));
     }
-    Ok(Ok(out))
-}
-
-async fn send(
-    app: &Shared,
-    machine: i64,
-    msg: TaskMsg,
-    input: Option<Input>,
-    terminal: Option<Arc<Terminal>>,
-) -> &'static str {
-    let id = msg.id as i64;
-    match app.hub.dispatch(machine, msg, input, terminal.clone()) {
-        Dispatch::Sent => {
-            // `accepted` и даже `done` могли успеть раньше, поэтому только из `queued`.
-            // Ошибка базы уже в логе: задача у агента, и её итог всё равно запишется.
-            let _ = app
-                .db
-                .call(move |c| {
-                    c.execute(
-                        "UPDATE tasks SET state = 'sent' WHERE id = ? AND state = 'queued'",
-                        [id],
-                    )
-                })
-                .await;
-            app.events.task(id, "sent");
-            if let Some(terminal) = terminal {
-                close_if_abandoned(app.clone(), id as u64, terminal);
-            }
-            "sent"
-        }
-        Dispatch::Offline => {
-            expire(app, id).await;
-            "expired"
-        }
-        Dispatch::Busy => {
-            fail(app, id, "too_many_tasks", "у машины слишком много задач").await;
-            "error"
-        }
+    if let Some(repeat) = &order.repeat {
+        let ids: Vec<i64> = tasks.iter().map(|(id, _)| *id).collect();
+        c.execute(
+            "INSERT OR REPLACE INTO requests (token_id, request_id, body, tasks, created_at)
+             VALUES (?, ?, ?, ?, ?)",
+            params![owner, repeat.id, repeat.body, json!(ids).to_string(), at],
+        )?;
     }
-}
-
-/// Входной файл готов: задача уходит вместе с его размером и хешем.
-pub async fn send_with_input(
-    app: &Shared,
-    id: i64,
-    input: Input,
-) -> Result<&'static str, ApiError> {
-    let (machine, mut msg) = app
-        .db
-        .call(move |c| {
-            c.query_row(
-                "SELECT machine_id, module, action, args, run_as, timeout_ms FROM tasks WHERE id = ?",
-                [id],
-                |r| {
-                    let run_as: String = r.get(4)?;
-                    Ok((
-                        r.get(0)?,
-                        TaskMsg {
-                            id: id as u64,
-                            module: r.get(1)?,
-                            action: r.get(2)?,
-                            args: stored_json(&r.get::<_, String>(3)?),
-                            run_as: if run_as == "system" {
-                                RunAsWire::System
-                            } else {
-                                RunAsWire::User
-                            },
-                            timeout_ms: r.get::<_, Option<i64>>(5)?.map(|t| t as u64),
-                        },
-                    ))
-                },
-            )
-        })
-        .await?;
-    if let Some(args) = msg.args.as_object_mut() {
-        args.insert("size".into(), input.size.into());
-        args.insert("sha256".into(), input.sha256.clone().into());
-    }
-    Ok(send(app, machine, msg, Some(input), None).await)
+    Ok(Ok(Recorded {
+        made: Made { new: true, tasks },
+        interactive,
+        empty_input: spec.input.is_some_and(|i| i.size == 0),
+    }))
 }
 
 #[derive(Clone)]
-struct Outcome {
-    state: &'static str,
+pub struct Outcome {
+    pub state: &'static str,
     exit_code: Option<i32>,
     result: Option<String>,
     error: Option<(String, String)>,
 }
 
 impl Outcome {
-    fn state(state: &'static str) -> Self {
+    pub fn state(state: &'static str) -> Self {
         Self {
             state,
             exit_code: None,
@@ -473,10 +642,14 @@ impl Outcome {
         }
     }
 
-    fn error(code: &str, message: &str) -> Self {
+    pub fn error(code: &str, message: &str) -> Self {
+        Self::refused("error", code, message)
+    }
+
+    pub fn refused(state: &'static str, code: &str, message: &str) -> Self {
         Self {
             error: Some((code.into(), message.into())),
-            ..Self::state("error")
+            ..Self::state(state)
         }
     }
 
@@ -562,14 +735,26 @@ async fn conclude(app: &App, id: u64, outcome: Outcome, output: Arc<Output>) {
     }
 }
 
-async fn fail(app: &App, id: i64, code: &str, message: &str) {
-    finish(app, id, Outcome::error(code, message), Arc::default()).await;
+/// Завершает задачу, которой у агента нет, и освобождает место её файла.
+pub fn close(
+    app: &App,
+    c: &Connection,
+    id: i64,
+    outcome: Outcome,
+    at: i64,
+) -> rusqlite::Result<()> {
+    store(c, id, &outcome, &Output::default(), at)?;
+    if c.execute("DELETE FROM inputs WHERE task_id = ?", [id])? > 0 {
+        storage::remove(&app.storage.input(id));
+    }
+    app.events.task(id, outcome.state);
+    Ok(())
 }
 
-/// Завершает задачу, которая ещё ждёт файл, и освобождает его место.
-/// `false`: она уже не ждёт.
-async fn end_waiting(app: &App, id: i64, outcome: Outcome) -> Result<bool, ApiError> {
-    let state = outcome.state;
+/// Завершает задачу, если она ещё ждёт файл. Если база не приняла и это, запись повторит
+/// `save_again`: новых кусков у задачи может уже не быть.
+async fn end_waiting(app: &Shared, id: i64, outcome: Outcome) {
+    let (a, copy) = (app.clone(), outcome.clone());
     let ended = app
         .db
         .call(move |c| {
@@ -578,35 +763,35 @@ async fn end_waiting(app: &App, id: i64, outcome: Outcome) -> Result<bool, ApiEr
                 [id],
                 |r| r.get(0),
             )?;
-            if waits {
-                store(c, id, &outcome, &Output::default(), now())?;
-                c.execute("DELETE FROM inputs WHERE task_id = ?", [id])?;
+            if waits && !a.hub.has(id as u64) {
+                close(&a, c, id, copy, now())?;
             }
-            Ok(waits)
+            Ok(())
         })
-        .await?;
-    if ended {
-        storage::remove(&app.storage.input(id));
-        app.events.task(id, state);
+        .await;
+    if ended.is_err() {
+        lock(&app.unsaved.0).push((id, outcome));
     }
-    Ok(ended)
 }
 
-pub async fn refuse_input(app: &App, id: i64, code: &str, message: &str) {
-    let _ = end_waiting(app, id, Outcome::error(code, message)).await;
+pub async fn refuse_input(app: &Shared, id: i64, code: &str, message: &str) {
+    end_waiting(app, id, Outcome::error(code, message)).await;
 }
 
-pub async fn expire_input(app: &App, id: i64) {
-    let _ = end_waiting(app, id, Outcome::state("expired")).await;
-}
-
-async fn expire(app: &App, id: i64) {
-    finish(app, id, Outcome::state("expired"), Arc::default()).await;
+pub async fn expire_input(app: &Shared, id: i64) {
+    let outcome = Outcome::refused("expired", "no_input", "файл так и не загрузили");
+    end_waiting(app, id, outcome).await;
 }
 
 /// Итоги, которые база не приняла: без них задача навсегда осталась бы выполняющейся.
 #[derive(Default)]
 pub struct Unsaved(Mutex<Vec<(i64, Outcome)>>);
+
+impl Unsaved {
+    pub fn has(&self, id: i64) -> bool {
+        lock(&self.0).iter().any(|(i, _)| *i == id)
+    }
+}
 
 async fn finish(app: &App, id: i64, outcome: Outcome, output: Arc<Output>) {
     let state = outcome.state;
@@ -639,14 +824,15 @@ async fn save_short(app: &App, id: i64, outcome: Outcome) -> bool {
         .is_ok()
 }
 
-pub async fn save_again(app: &App) {
-    let waiting = std::mem::take(&mut *lock(&app.unsaved.0));
+pub async fn save_again(app: &Shared) {
+    // До записи итог остаётся в списке: по нему видно, что отправлять задачу уже нельзя.
+    let waiting = lock(&app.unsaved.0).clone();
     for (id, outcome) in waiting {
-        if save_short(app, id, outcome.clone()).await {
+        let a = app.clone();
+        let saved = app.db.call(move |c| close(&a, c, id, outcome, now())).await;
+        if saved.is_ok() {
             log!("задача {id}: итог записан с повторной попытки");
-            app.events.task(id, outcome.state);
-        } else {
-            lock(&app.unsaved.0).push((id, outcome));
+            lock(&app.unsaved.0).retain(|(i, _)| *i != id);
         }
     }
 }
@@ -703,10 +889,13 @@ fn store(
     )
 }
 
+/// При запуске: у агентов прежнего процесса итог уже не узнать. Очередь и запросы подтверждения
+/// остаются.
 pub fn lose_all_unfinished(c: &Connection, at: i64) -> rusqlite::Result<()> {
     let ids: Vec<i64> = c
         .prepare(
-            "SELECT id FROM tasks WHERE state IN ('queued','sent','running')
+            "SELECT id FROM tasks WHERE state IN ('sent','running')
+             OR (state = 'queued' AND ttl_s = 0)
              OR (state = 'awaiting_input' AND id IN
                  (SELECT task_id FROM inputs WHERE received = size))",
         )?
@@ -720,14 +909,44 @@ pub fn lose_all_unfinished(c: &Connection, at: i64) -> rusqlite::Result<()> {
 
 pub fn purge(c: &Connection, at: i64) -> rusqlite::Result<()> {
     c.execute("DELETE FROM tasks WHERE finished_at < ?", [at - KEEP_S])?;
+    c.execute(
+        "DELETE FROM requests WHERE created_at <= ?",
+        [at - REPEAT_S],
+    )?;
     Ok(())
 }
 
-pub async fn show(State(app): State<Shared>, Path(id): IdPath) -> Result<Json, ApiError> {
+/// Чужая задача для токена не существует.
+pub async fn own(app: &App, actor: &Actor, id: i64) -> Result<(), ApiError> {
+    let Some(token) = actor.token else {
+        return Ok(());
+    };
+    let own: bool = app
+        .db
+        .call(move |c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ? AND token_id = ?)",
+                [id, token],
+                |r| r.get(0),
+            )
+        })
+        .await?;
+    own.then_some(()).ok_or_else(ApiError::not_found)
+}
+
+pub async fn show(
+    State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    Path(id): IdPath,
+) -> Result<Json, ApiError> {
     let id = parse_id(&id)?;
+    own(&app, &actor, id).await?;
     // Сначала живое: если задачи здесь уже нет, её итог точно в базе.
     let live = app.hub.peek(id as u64);
-    let found = app.db.call(move |c| load(c, id)).await?;
+    let found = app
+        .db
+        .call(move |c| load(c, id, actor.token.is_some()))
+        .await?;
     let (mut task, stored) = found.ok_or_else(ApiError::not_found)?;
     let out = live.unwrap_or_else(|| Arc::new(stored));
     task["stdout"] = String::from_utf8_lossy(&out.stdout.data).into();
@@ -736,19 +955,21 @@ pub async fn show(State(app): State<Shared>, Path(id): IdPath) -> Result<Json, A
     Ok(Json(StatusCode::OK, task))
 }
 
-fn load(c: &Connection, id: i64) -> rusqlite::Result<Option<(Value, Output)>> {
+/// `llm`: пробуждение показать на спящей машине, соседа токену знать незачем.
+fn load(c: &Connection, id: i64, llm: bool) -> rusqlite::Result<Option<(Value, Output)>> {
     let task = c
         .query_row(
-            "SELECT machine_id, module, action, args, run_as, state, created_at, exit_code,
-                    result, error_code, error_message
-             FROM tasks WHERE id = ?",
-            [id],
+            "SELECT iif(?2, coalesce(wakes, machine_id), machine_id), module, action, args, run_as,
+                    state, created_at, exit_code, result, error_code, error_message, created_by
+             FROM tasks WHERE id = ?1",
+            params![id, llm],
             |r| {
                 let error = r.get::<_, Option<String>>(9)?.map(
                     |code| json!({"code": code, "message": r.get::<_, String>(10).unwrap_or_default()}),
                 );
                 Ok(json!({
                     "id": id,
+                    "created_by": r.get::<_, String>(11)?,
                     "machine": r.get::<_, i64>(0)?,
                     "module": r.get::<_, String>(1)?,
                     "action": r.get::<_, String>(2)?,
@@ -797,6 +1018,7 @@ pub struct Filter {
 /// целиком они есть в `GET /tasks/{id}`.
 pub async fn list(
     State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
     filter: Result<Query<Filter>, QueryRejection>,
 ) -> Result<Json, ApiError> {
     let Query(f) =
@@ -805,10 +1027,12 @@ pub async fn list(
         .db
         .call(move |c| {
             c.prepare(
-                "SELECT id, machine_id, module, action, iif(length(args) <= 4096, args, 'null'),
-                        run_as, state, created_at, exit_code, error_code, error_message
+                "SELECT id, iif(?5 IS NULL, machine_id, coalesce(wakes, machine_id)) AS seen,
+                        module, action, iif(length(args) <= 4096, args, 'null'),
+                        run_as, state, created_at, exit_code, error_code, error_message, created_by
                  FROM tasks
-                 WHERE id < ?1 AND (?2 IS NULL OR machine_id = ?2) AND (?3 IS NULL OR state = ?3)
+                 WHERE id < ?1 AND (?2 IS NULL OR seen = ?2) AND (?3 IS NULL OR state = ?3)
+                   AND (?5 IS NULL OR token_id = ?5)
                  ORDER BY id DESC LIMIT ?4",
             )?
             .query_map(
@@ -816,7 +1040,8 @@ pub async fn list(
                     f.before.unwrap_or(i64::MAX),
                     f.machine,
                     f.state,
-                    f.limit.unwrap_or(50).clamp(1, 100)
+                    f.limit.unwrap_or(50).clamp(1, 100),
+                    actor.token
                 ],
                 |r| {
                     let error = r.get::<_, Option<String>>(9)?.map(
@@ -831,6 +1056,7 @@ pub async fn list(
                         "run_as": r.get::<_, String>(5)?,
                         "state": r.get::<_, String>(6)?,
                         "created_at": r.get::<_, i64>(7)?,
+                        "created_by": r.get::<_, String>(11)?,
                         "exit_code": r.get::<_, Option<i32>>(8)?,
                         "error": error,
                     }))
@@ -842,22 +1068,17 @@ pub async fn list(
     Ok(Json(StatusCode::OK, json!({"tasks": tasks})))
 }
 
-async fn state_of(app: &App, id: i64) -> Result<Option<(i64, String)>, ApiError> {
+pub async fn exists(app: &App, id: i64) -> Result<bool, ApiError> {
     Ok(app
         .db
         .call(move |c| {
             c.query_row(
-                "SELECT machine_id, state FROM tasks WHERE id = ?",
+                "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ?)",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
-            .optional()
         })
         .await?)
-}
-
-pub async fn exists(app: &App, id: i64) -> Result<bool, ApiError> {
-    Ok(state_of(app, id).await?.is_some())
 }
 
 pub async fn cancel(
@@ -866,46 +1087,21 @@ pub async fn cancel(
     Path(id): IdPath,
 ) -> Result<Json, ApiError> {
     let id = parse_id(&id)?;
-    detached(async move { cancel_now(&app, actor, id).await }).await
-}
-
-/// Отмена живой задачи только просит агента: итог придёт обычным `done`.
-async fn cancel_now(app: &App, actor: Actor, id: i64) -> Result<Json, ApiError> {
-    let answer = |status, state: &str| Ok(Json(status, json!({"id": id, "state": state})));
-    // Задача между «файл принят» и «у машины» неуловима доли секунды: повторяем.
-    for _ in 0..20 {
-        let asked = app.hub.cancel(id as u64);
-        let (machine, state) = state_of(app, id).await?.ok_or_else(ApiError::not_found)?;
-        let who = actor.clone();
-        let note = move |c: &Connection| {
-            let audit = Audit {
-                machine: Some(machine),
-                task: Some(id),
-                ..who.audit("task.cancel")
-            };
-            db::audit(c, now(), audit)
-        };
-        match (asked, state.as_str()) {
-            (Some(true), _) => {
-                app.db.call(move |c| note(c)).await?;
-                return answer(StatusCode::ACCEPTED, &state);
-            }
-            (Some(false), _) => break,
-            (None, "awaiting_input") => {
-                if end_waiting(app, id, Outcome::state("cancelled")).await? {
-                    app.db.call(move |c| note(c)).await?;
-                    return answer(StatusCode::OK, "cancelled");
-                }
-            }
-            (None, "queued") => tokio::time::sleep(Duration::from_millis(50)).await,
-            _ => return answer(StatusCode::OK, &state),
-        }
+    own(&app, &actor, id).await?;
+    let a = app.clone();
+    let answer = app
+        .db
+        .call(move |c| queue::cancel(&a, c, id, &actor, now()))
+        .await?;
+    let (status, state) = answer.ok_or_else(ApiError::not_found)?;
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return Err(ApiError::new(
+            status,
+            "busy",
+            "машина не принимает сообщения, повторите",
+        ));
     }
-    Err(ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "busy",
-        "машина не принимает сообщения, повторите",
-    ))
+    Ok(Json(status, json!({"id": id, "state": state})))
 }
 
 #[cfg(test)]
@@ -913,7 +1109,10 @@ mod tests {
     use super::*;
 
     fn body(v: Value) -> Result<Spec, ApiError> {
-        check(serde_json::from_value(v).unwrap())
+        match check(serde_json::from_value(v).unwrap())? {
+            What::Action(spec) => Ok(spec),
+            What::Script { .. } => panic!("это сценарий"),
+        }
     }
 
     #[test]
@@ -927,7 +1126,9 @@ mod tests {
             json!({"module": "core", "action": "wol", "args": {"mac": "x"}}),
             json!({"module": "exec", "action": "run", "timeout_ms": 0}),
             json!({"module": "exec", "action": "run", "timeout_ms": 86_400_001}),
-            json!({"module": "exec", "action": "run", "ttl_s": 5}),
+            json!({"module": "exec", "action": "run", "ttl_s": -1}),
+            json!({"module": "exec", "action": "run", "ttl_s": MAX_TTL_S + 1}),
+            json!({"module": "exec", "action": "run", "script_id": 1}),
             json!({"module": "exec", "action": "run", "args": {"x": "y".repeat(MAX_ARGS)}}),
         ] {
             assert!(
@@ -945,6 +1146,7 @@ mod tests {
             Some(modules::Kind {
                 file_input,
                 interactive,
+                dangerous: true,
             })
         };
         let timeout = |v: Value, k| resolve(&spec(v), k, false).ok().map(|r| r.timeout_ms);
@@ -971,7 +1173,7 @@ mod tests {
 
     #[test]
     fn biggest_task_fits_one_frame() {
-        let msg = homectl_proto::Control::Task(TaskMsg {
+        let msg = homectl_proto::Control::Task(homectl_proto::msg::TaskMsg {
             id: (1 << 52) - 1,
             module: "m".repeat(32),
             action: "\"".repeat(64),
@@ -1021,11 +1223,11 @@ mod tests {
         .unwrap();
         lose_all_unfinished(&c, 5).unwrap();
         store(&c, 1, &Outcome::state("ok"), &Output::default(), 6).unwrap();
-        let (task, _) = load(&c, 1).unwrap().unwrap();
+        let (task, _) = load(&c, 1, false).unwrap().unwrap();
         assert_eq!(task["state"], "lost");
         purge(&c, 5 + KEEP_S).unwrap();
-        assert!(load(&c, 1).unwrap().is_some());
+        assert!(load(&c, 1, false).unwrap().is_some());
         purge(&c, 6 + KEEP_S).unwrap();
-        assert!(load(&c, 1).unwrap().is_none());
+        assert!(load(&c, 1, false).unwrap().is_none());
     }
 }

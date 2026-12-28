@@ -2,7 +2,8 @@ mod common;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use common::*;
-use homectl_server::{enroll, init, Enrolled};
+use futures_util::StreamExt;
+use homectl_server::{enroll, init, reset_admin, Enrolled, KdfParams, Timing};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -392,4 +393,96 @@ async fn slow_headers_are_cut() {
             assert!(read.await.is_ok(), "соединение держится: {first:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn admin_reset() {
+    let s = Server::with(Timing {
+        ping_every: Duration::from_millis(50),
+        ..quick()
+    })
+    .await;
+    let (mut agent, _, machine) = s.machine("pc").await;
+    let (_, key) = s.new_token(&[machine], &["*"]).await;
+    let mut events = s.ws("/events").await.unwrap();
+    let dir = &s.dir.0;
+    let server_key = std::fs::read(dir.join("server.key")).unwrap();
+    assert!(reset_admin(dir, "короткий", weak_kdf()).is_err());
+    assert_eq!(s.machines().await.len(), 1, "отказ ничего не меняет");
+
+    let new = "совсем другой пароль";
+    let secret = reset_admin(dir, new, weak_kdf()).unwrap().totp_secret;
+    assert_ne!(secret, s.secret);
+    let r = s.api("GET", "/machines", Value::Null).await;
+    assert_eq!(r.status, 401);
+    let closed = async { while let Some(Ok(_)) = events.next().await {} };
+    tokio::time::timeout(Duration::from_secs(5), closed)
+        .await
+        .expect("открытая вкладка пережила сброс");
+    for (password, secret) in [(PASSWORD, &s.secret), (PASSWORD, &secret), (new, &s.secret)] {
+        let r = s.login(password, &totp(secret, 1), &[]).await;
+        assert_eq!(r.status, 401);
+    }
+
+    // Машина, токен LLM и ключ сервера остались.
+    agent.assert_alive().await;
+    let list = s.llm(&key, "GET", "/machines", Value::Null).await;
+    assert_eq!(list.body["machines"][0]["online"], true);
+    assert_eq!(std::fs::read(dir.join("server.key")).unwrap(), server_key);
+    assert!(
+        init(dir, new, weak_kdf()).is_err(),
+        "init не перезаписывает"
+    );
+
+    let r = s.login(new, &totp(&secret, 0), &[]).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (count, detail): (i64, Option<String>) = s
+        .db()
+        .query_row(
+            "SELECT count(*), max(detail) FROM audit WHERE action = 'admin.reset' AND actor = 'local'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((count, detail.as_deref()), (1, Some("null")));
+}
+
+#[tokio::test]
+async fn admin_reset_needs_init() {
+    let dir = TempDir::new();
+    assert!(reset_admin(&dir.0, PASSWORD, weak_kdf()).is_err());
+    assert!(!dir.0.exists());
+}
+
+/// Старый пароль проверяется долго, и сброс успевает раньше.
+#[tokio::test]
+async fn login_begun_before_reset_fails() {
+    let dir = TempDir::new();
+    let slow = KdfParams::new(64 * 1024, 40, 1, None).unwrap();
+    let secret = init(&dir.0, PASSWORD, slow).unwrap().totp_secret;
+    let s = Server {
+        run: run_in(&dir.0, quick()).await,
+        secret,
+        cookie: String::new(),
+        dir,
+    };
+    let reset = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let dir = s.dir.0.clone();
+        let work = move || reset_admin(&dir, "совсем другой пароль", weak_kdf()).is_ok();
+        assert!(tokio::task::spawn_blocking(work).await.unwrap());
+        Instant::now()
+    };
+    let login = async {
+        let r = s.login(PASSWORD, &totp(&s.secret, 0), &[]).await;
+        (r.status, Instant::now())
+    };
+    let ((status, answered), done) = tokio::join!(login, reset);
+    assert!(done < answered, "сброс не успел, проверка ничего не значит");
+    assert_eq!(status, 401);
+    let sessions: i64 = s
+        .db()
+        .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sessions, 0);
 }

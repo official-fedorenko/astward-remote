@@ -14,6 +14,7 @@ use homectl_proto::{
 };
 use homectl_server::{init, start, Config, KdfParams, Limits, Running, Timing};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -177,6 +178,79 @@ impl Server {
         headers.extend_from_slice(extra);
         let path = format!("/api/v1{path}");
         http_bytes(self.run.panel_addr, method, &path, &headers, body).await
+    }
+
+    /// Запрос токеном LLM, без cookie и `Origin`.
+    pub async fn llm(&self, token: &str, method: &str, path: &str, body: Value) -> Response {
+        let bearer = format!("Bearer {token}");
+        let body = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        let path = format!("/api/v1{path}");
+        let headers = [("Authorization", bearer.as_str())];
+        http(self.run.panel_addr, method, &path, &headers, &body).await
+    }
+
+    /// Новый токен LLM: номер и значение.
+    pub async fn new_token(&self, machines: &[i64], actions: &[&str]) -> (i64, String) {
+        let body = json!({"name": "claude", "machines": machines, "actions": actions});
+        let r = self.api("POST", "/tokens", body).await;
+        assert_eq!(r.status, 201, "{}", r.body);
+        let token = r.body["token"].as_str().unwrap().to_owned();
+        assert!(token.starts_with("hcl_") && token.len() == 47);
+        (r.body["id"].as_i64().unwrap(), token)
+    }
+
+    pub async fn mode(&self, token: i64, machine: i64, body: Value) {
+        let path = format!("/tokens/{token}/modes/{machine}");
+        let r = self.api("PUT", &path, body).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+
+    pub async fn restart(self, limits: Limits) -> Self {
+        let Self {
+            run,
+            dir,
+            secret,
+            cookie,
+        } = self;
+        run.stop().await;
+        Self {
+            run: run_limited(&dir.0, quick(), limits).await,
+            dir,
+            secret,
+            cookie,
+        }
+    }
+
+    pub async fn upload(
+        &self,
+        path: &str,
+        manifest: &str,
+        signature: Option<&str>,
+        binary: &[u8],
+    ) -> Response {
+        let mut body = Vec::new();
+        let mut part = |name: &str, bytes: &[u8]| {
+            body.extend_from_slice(
+                format!(
+                    "--XX\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"f\"\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        };
+        part("manifest", manifest.as_bytes());
+        if let Some(s) = signature {
+            part("signature", s.as_bytes());
+        }
+        part("binary", binary);
+        body.extend_from_slice(b"--XX--\r\n");
+        let kind = [("Content-Type", "multipart/form-data; boundary=XX")];
+        self.send("POST", path, &kind, &body).await
     }
 
     /// WebSocket панели; `None`: сервер отказал.
@@ -534,4 +608,55 @@ pub fn reject_code(msg: Control) -> String {
         Control::Reject(r) => r.code,
         other => panic!("ждали reject, пришло {other:?}"),
     }
+}
+
+pub fn sha(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn manifest(name: &str, version: &str, binary: &[u8]) -> String {
+    json!({"component": "module", "name": name, "version": version, "api": 1,
+    "target": "x86_64-unknown-linux-gnu", "size": binary.len(), "sha256": sha(binary),
+    "actions": [
+        {"name": "write", "input": "file", "dangerous": true},
+        {"name": "read", "dangerous": false},
+    ]})
+    .to_string()
+}
+
+/// Машина с модулем `files`, манифест которого сервер спросил у агента.
+pub async fn with_files(s: &Server, signed: bool) -> (Agent, i64) {
+    let (mut agent, _, machine) = s.machine("pc").await;
+    let text = manifest("files", "1.0.0", b"bin");
+    let own = json!({"name": "files", "version": "1.0.0", "sha256": sha(b"bin")});
+    agent.json(json!({"t": "modules", "modules": [own]})).await;
+    match agent.recv().await {
+        Some(Control::ModuleDescribe(m)) => assert_eq!(m.name, "files"),
+        other => panic!("{other:?}"),
+    }
+    let signature = signed.then(|| homectl_manifest::sign(&SECRET, text.as_bytes()));
+    agent
+        .json(
+            json!({"t": "module_manifest", "name": "files", "manifest": text,
+                     "signature": signature}),
+        )
+        .await;
+    agent.assert_alive().await;
+    (agent, machine)
+}
+
+pub async fn new_input(s: &Server, machine: i64, input: Value) -> Response {
+    let body = json!({"machine": machine, "module": "files", "action": "write",
+                      "args": {"path": "/tmp/x"}, "input": input});
+    s.api("POST", "/tasks", body).await
+}
+
+pub async fn put(s: &Server, id: i64, from: usize, part: &[u8], total: usize) -> Response {
+    let range = format!("bytes {from}-{}/{total}", from + part.len() - 1);
+    let headers = [("Content-Range", range.as_str())];
+    s.send("PUT", &format!("/tasks/{id}/input"), &headers, part)
+        .await
 }

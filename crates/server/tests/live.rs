@@ -49,6 +49,7 @@ async fn terminal_both_ways() {
     assert!(s.ws_from(&path, "https://evil.example").await.is_none());
     assert!(s.ws("/tasks/999/stream").await.is_none());
     let mut tab = s.ws(&path).await.unwrap();
+    assert_eq!(text(&mut tab).await["t"], "replayed");
     agent.data(id, 1, b"$ ").await;
     let first = from_server(&mut tab).await.unwrap();
     assert_eq!(first, Message::Binary(b"\x01$ ".to_vec().into()));
@@ -76,6 +77,7 @@ async fn terminal_both_ways() {
     let mut second = s.ws(&path).await.unwrap();
     let again = from_server(&mut second).await.unwrap();
     assert_eq!(again, Message::Binary(b"\x01$ ".to_vec().into()));
+    assert_eq!(text(&mut second).await["t"], "replayed");
     match from_server(&mut tab).await {
         Some(Message::Close(Some(c))) => assert_eq!(u16::from(c.code), 4001),
         other => panic!("{other:?}"),
@@ -153,6 +155,7 @@ async fn logout_closes_terminal_and_events() {
     let id = shell(&s, &mut agent, machine).await;
     let mut tab = s.ws(&format!("/tasks/{id}/stream")).await.unwrap();
     let mut events = s.ws("/events").await.unwrap();
+    assert_eq!(text(&mut tab).await["t"], "replayed");
     agent.assert_alive().await;
     assert_eq!(s.api("POST", "/logout", Value::Null).await.status, 200);
     assert!(matches!(agent.recv().await, Some(Control::Cancel(_))));
@@ -249,6 +252,24 @@ async fn wake_on_lan_goes_through_neighbour() {
         .hello_with(net("a8:00:00:00:00:02", "192.168.1.9"))
         .await;
     helper.assert_alive().await;
+    // Токену видна только спящая машина: сосед и его номер для него не существуют.
+    let (_, key) = s.new_token(&[sleeping], &["core.wol"]).await;
+    let r = s.llm(&key, "POST", "/tasks", wake.clone()).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert!(matches!(helper.recv().await, Some(Control::Task(_))));
+    let path = format!("/tasks/{}", r.body["id"]);
+    let shown = s.llm(&key, "GET", &path, Value::Null).await.body;
+    assert_eq!(shown["machine"], sleeping);
+    assert_eq!(s.api("GET", &path, Value::Null).await.body["machine"], 2);
+    let filter = format!("/tasks?machine={sleeping}");
+    let list = s.llm(&key, "GET", &filter, Value::Null).await.body;
+    assert_eq!(list["tasks"][0]["machine"], sleeping);
+    let hidden = s
+        .llm(&key, "GET", "/tasks?machine=2", Value::Null)
+        .await
+        .body;
+    assert_eq!(hidden["tasks"], json!([]));
+
     let r = s.api("POST", "/tasks", wake).await;
     assert_eq!(r.status, 201, "{}", r.body);
     let Some(Control::Task(task)) = helper.recv().await else {
@@ -283,4 +304,37 @@ async fn silent_agent_loses_the_task() {
     agent.expect_task(id).await;
     s.api("DELETE", &format!("/tasks/{id}"), Value::Null).await;
     s.wait_state(id, "lost").await;
+}
+
+#[tokio::test]
+async fn expired_session_closes_open_tabs() {
+    let s = Server::with(Timing {
+        ping_every: Duration::from_millis(50),
+        terminal_grace: Duration::from_millis(50),
+        ..quick()
+    })
+    .await;
+    let (mut agent, _, machine) = s.machine("pc").await;
+    let id = shell(&s, &mut agent, machine).await;
+    let mut tab = s.ws(&format!("/tasks/{id}/stream")).await.unwrap();
+    let mut events = s.ws("/events").await.unwrap();
+    assert_eq!(text(&mut tab).await["t"], "replayed");
+    // Проверка не продлевает срок.
+    let soon = "UPDATE sessions SET expires_at = strftime('%s') + 2";
+    s.db().execute(soon, []).unwrap();
+    let closed = async {
+        for ws in [&mut tab, &mut events] {
+            loop {
+                match from_server(ws).await {
+                    Some(Message::Text(_)) => {}
+                    Some(Message::Close(_)) | None => break,
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(8), closed)
+        .await
+        .expect("вкладки пережили сессию");
+    assert!(matches!(agent.recv().await, Some(Control::Cancel(_))));
 }

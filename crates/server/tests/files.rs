@@ -5,76 +5,10 @@ use common::*;
 use homectl_proto::{msg::Status, Control};
 use homectl_server::{Limits, Timing};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-fn sha(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn manifest(name: &str, version: &str, binary: &[u8]) -> String {
-    json!({"component": "module", "name": name, "version": version, "api": 1,
-    "target": "x86_64-unknown-linux-gnu", "size": binary.len(), "sha256": sha(binary),
-    "actions": [
-        {"name": "write", "input": "file", "dangerous": true},
-        {"name": "read", "dangerous": false},
-    ]})
-    .to_string()
-}
-
 async fn upload(s: &Server, manifest: &str, signature: Option<&str>, binary: &[u8]) -> Response {
-    let mut body = Vec::new();
-    let mut part = |name: &str, bytes: &[u8]| {
-        body.extend_from_slice(
-            format!(
-                "--XX\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"f\"\r\n\r\n"
-            )
-            .as_bytes(),
-        );
-        body.extend_from_slice(bytes);
-        body.extend_from_slice(b"\r\n");
-    };
-    part("manifest", manifest.as_bytes());
-    if let Some(s) = signature {
-        part("signature", s.as_bytes());
-    }
-    part("binary", binary);
-    body.extend_from_slice(b"--XX--\r\n");
-    let kind = [("Content-Type", "multipart/form-data; boundary=XX")];
-    s.send("POST", "/modules", &kind, &body).await
-}
-
-/// Машина с модулем `files`, манифест которого сервер спросил у агента.
-async fn with_files(s: &Server) -> (Agent, i64) {
-    let (mut agent, _, machine) = s.machine("pc").await;
-    let text = manifest("files", "1.0.0", b"bin");
-    let own = json!({"name": "files", "version": "1.0.0", "sha256": sha(b"bin")});
-    agent.json(json!({"t": "modules", "modules": [own]})).await;
-    match agent.recv().await {
-        Some(Control::ModuleDescribe(m)) => assert_eq!(m.name, "files"),
-        other => panic!("{other:?}"),
-    }
-    agent
-        .json(json!({"t": "module_manifest", "name": "files", "manifest": text}))
-        .await;
-    agent.assert_alive().await;
-    (agent, machine)
-}
-
-async fn new_input(s: &Server, machine: i64, input: Value) -> Response {
-    let body = json!({"machine": machine, "module": "files", "action": "write",
-                      "args": {"path": "/tmp/x"}, "input": input});
-    s.api("POST", "/tasks", body).await
-}
-
-async fn put(s: &Server, id: i64, from: usize, part: &[u8], total: usize) -> Response {
-    let range = format!("bytes {from}-{}/{total}", from + part.len() - 1);
-    let headers = [("Content-Range", range.as_str())];
-    s.send("PUT", &format!("/tasks/{id}/input"), &headers, part)
-        .await
+    s.upload("/modules", manifest, signature, binary).await
 }
 
 fn data(len: usize) -> Vec<u8> {
@@ -170,7 +104,7 @@ async fn module_from_upload_to_machine() {
 #[tokio::test]
 async fn input_with_resume() {
     let s = Server::new().await;
-    let (mut agent, machine) = with_files(&s).await;
+    let (mut agent, machine) = with_files(&s, false).await;
     let bytes = data(600_000);
     let r = new_input(
         &s,
@@ -220,7 +154,7 @@ async fn input_with_resume() {
 #[tokio::test]
 async fn foreign_beginning_is_reset() {
     let s = Server::new().await;
-    let (mut agent, machine) = with_files(&s).await;
+    let (mut agent, machine) = with_files(&s, false).await;
     for (offset, prefix) in [(3, sha(b"zzz")), (100, sha(b"hello"))] {
         let r = new_input(&s, machine, json!({"size": 5})).await;
         let id = r.body["id"].as_i64().unwrap();
@@ -252,7 +186,7 @@ async fn bad_inputs() {
     .await
     .signed_in()
     .await;
-    let (mut agent, machine) = with_files(&s).await;
+    let (mut agent, machine) = with_files(&s, false).await;
     for (input, status) in [
         (json!({"size": 1001}), 413),
         (json!({"size": 5, "sha256": "ABC"}), 400),
@@ -283,7 +217,11 @@ async fn bad_inputs() {
     let r = s.api("DELETE", &format!("/tasks/{id}"), Value::Null).await;
     assert_eq!((r.status, &r.body["state"]), (200, &json!("cancelled")));
     assert!(!s.dir.0.join("inputs").join(id.to_string()).exists());
-    assert_eq!(put(&s, id, 10, &data(10), 1000).await.status, 404);
+    let r = put(&s, id, 10, &data(10), 1000).await;
+    assert_eq!(
+        (r.status, &r.body["error"]["code"]),
+        (409, &json!("not_awaiting_input"))
+    );
 
     // Пустой файл отправляется сразу.
     let r = new_input(&s, machine, json!({"size": 0})).await;
@@ -300,7 +238,7 @@ async fn bad_inputs() {
 #[tokio::test]
 async fn part_survives_lost_client() {
     let s = Server::new().await;
-    let (mut agent, machine) = with_files(&s).await;
+    let (mut agent, machine) = with_files(&s, false).await;
     let r = new_input(&s, machine, json!({"size": 5})).await;
     let id = r.body["id"].as_i64().unwrap();
     s.slow_down("UPDATE OF received ON inputs");
@@ -403,7 +341,7 @@ async fn old_files_are_swept_on_start() {
         ..Limits::default()
     };
     let s = Server::limited(quick(), limits).await.signed_in().await;
-    let (mut agent, machine) = with_files(&s).await;
+    let (mut agent, machine) = with_files(&s, false).await;
     let r = new_input(&s, machine, json!({"size": 5})).await;
     let waiting = r.body["id"].as_i64().unwrap();
     put(&s, waiting, 0, b"he", 5).await;
@@ -415,19 +353,7 @@ async fn old_files_are_swept_on_start() {
     s.db()
         .execute_batch("UPDATE inputs SET touched_at = 1; UPDATE artifacts SET created_at = 1")
         .unwrap();
-    let Server {
-        run,
-        dir,
-        secret,
-        cookie,
-    } = s;
-    run.stop().await;
-    let s = Server {
-        run: run_limited(&dir.0, quick(), limits).await,
-        dir,
-        secret,
-        cookie,
-    };
+    let s = s.restart(limits).await;
     s.wait_state(waiting, "expired").await;
     for _ in 0..200 {
         let left: usize = ["inputs", "artifacts"]
@@ -499,4 +425,84 @@ async fn unmarked_sent_does_not_stop_group() {
     assert_eq!(r.status, 201);
     a.expect_task(r.body["tasks"][0].as_i64().unwrap()).await;
     b.expect_task(r.body["tasks"][1].as_i64().unwrap()).await;
+}
+
+#[tokio::test]
+async fn same_binary_with_new_manifest_version() {
+    let s = Server::new().await;
+    for version in ["1.0.0", "1.1.0"] {
+        let text = manifest("files", version, b"bin");
+        assert_eq!(upload(&s, &text, None, b"bin").await.status, 201);
+    }
+    let (mut agent, _, machine) = s.machine("pc").await;
+    let path = format!("/machines/{machine}/modules");
+    let install = |version| json!({"name": "files", "version": version});
+    let r = s.api("POST", &path, install("1.0.0")).await;
+    assert_eq!(r.body["error"]["code"], "no_build");
+    let r = s.api("POST", &path, install("1.1.0")).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let Some(Control::Task(task)) = agent.recv().await else {
+        panic!("нет задачи");
+    };
+    assert!(task.args["manifest"].as_str().unwrap().contains("1.1.0"));
+}
+
+#[tokio::test]
+async fn refused_packages_do_not_stay() {
+    let s = Server::new().await;
+    let good = manifest("files", "1.0.0", b"bin");
+    assert_eq!(upload(&s, &good, None, b"bin").await.status, 201);
+    for binary in [b"b1", b"b2", b"b3"] {
+        let text = manifest("files", "1.0.0", binary);
+        assert_eq!(upload(&s, &text, None, binary).await.status, 409);
+    }
+    let packages = s.dir.0.join("packages");
+    let left = || -> Vec<String> {
+        std::fs::read_dir(&packages)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    assert_eq!(left(), [sha(b"bin")]);
+    // Одновременные загрузки и уборка: принятое остаётся.
+    let texts: Vec<(String, Vec<u8>)> = (0..12)
+        .map(|i| {
+            let binary = vec![i; 1000];
+            let version = if i % 2 == 0 {
+                format!("2.0.{i}")
+            } else {
+                "1.0.0".into()
+            };
+            (manifest("files", &version, &binary), binary)
+        })
+        .collect();
+    let all = texts.iter().map(|(t, b)| upload(&s, t, None, b));
+    let ok = futures_util::future::join_all(all).await;
+    assert_eq!(ok.iter().filter(|r| r.status == 201).count(), 6);
+    assert_eq!(left().len(), 7);
+}
+
+#[tokio::test]
+async fn failure_after_upload_does_not_hang_the_task() {
+    let s = Server::with(Timing {
+        task_grace: Duration::from_millis(500),
+        ..quick()
+    })
+    .await;
+    let (_agent, machine) = with_files(&s, false).await;
+    let r = new_input(&s, machine, json!({"size": 5})).await;
+    let id = r.body["id"].as_i64().unwrap();
+    let db = s.db();
+    db.execute_batch(
+        "CREATE TRIGGER no_state BEFORE UPDATE ON tasks
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .unwrap();
+    assert_eq!(put(&s, id, 0, b"hello", 5).await.status, 500);
+    db.execute_batch("DROP TRIGGER no_state").unwrap();
+    s.wait_state(id, "error").await;
+    let left: i64 = db
+        .query_row("SELECT count(*) FROM inputs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0, "квота освобождена");
 }
