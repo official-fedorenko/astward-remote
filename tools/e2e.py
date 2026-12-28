@@ -79,17 +79,21 @@ def setup():
     install(ids)
     return ids
 
+def upload(path, d, binary):
+    """Манифест, подпись и программа из каталога сборки. Возвращает манифест."""
+    b = "homectl-e2e-boundary"; body = b""
+    for part, f in (("manifest", "manifest.json"), ("signature", "manifest.sig"), ("binary", binary)):
+        body += f'--{b}\r\nContent-Disposition: form-data; name="{part}"; filename="{part}"\r\n\r\n'.encode() + open(os.path.join(d, f), "rb").read() + b"\r\n"
+    code, raw, _ = api.raw("POST", path, body + f"--{b}--\r\n".encode(), {"Content-Type": f"multipart/form-data; boundary={b}"})
+    assert code < 300, (d, code, raw[:300])
+    return json.load(open(os.path.join(d, "manifest.json"), encoding="utf-8"))
+
 def install(ids):
     """Модули загружаются на сервер и ставятся на машины как в жизни, с проверкой подписи агентом."""
     for name, osname, ext in (("win", "windows", ".exe"), ("lin", "linux", "")):
         root = os.path.join(DIST, osname, "modules")
         for m in sorted(os.listdir(root)):
-            d = os.path.join(root, m); b = "homectl-e2e-boundary"; body = b""
-            for part, f in (("manifest", "manifest.json"), ("signature", "manifest.sig"), ("binary", m + ext)):
-                body += f'--{b}\r\nContent-Disposition: form-data; name="{part}"; filename="{part}"\r\n\r\n'.encode() + open(os.path.join(d, f), "rb").read() + b"\r\n"
-            code, raw, _ = api.raw("POST", "/modules", body + f"--{b}--\r\n".encode(), {"Content-Type": f"multipart/form-data; boundary={b}"})
-            assert code < 300, (m, code, raw[:300])
-            v = json.load(open(os.path.join(d, "manifest.json"), encoding="utf-8"))["version"]
+            v = upload("/modules", os.path.join(root, m), m + ext)["version"]
             code, t = api("POST", f"/machines/{ids[name]}/modules", {"name": m, "version": v}); assert code < 300, (m, code, t)
             t = wait(t["id"]); assert t["state"] == "ok", (m, t)
 
@@ -180,6 +184,14 @@ def test_module_reinstall_and_remove(ids):
         code, t = api("DELETE", f"/machines/{m}/modules/processes"); assert code < 300 and wait(t["id"])["state"] == "ok", (n, t)
         t = wait(create(m, "processes", "list", {})); assert t["state"] == "error", (n, t)
     install(ids)
+def test_agent_builds(ids):
+    for name, osname, ext in (("win", "windows", ".exe"), ("lin", "linux", "")):
+        code, r = api("POST", f"/machines/{ids[name]}/update"); assert code == 404 and r["error"]["code"] == "no_build", (name, code, r)
+        d = os.path.join(DIST, osname, "agent"); b = "homectl-agent" + ext; m = upload("/agent-updates", d, b); good = open(os.path.join(d, b), "rb").read()
+        assert good == open(os.path.join(DIST, osname, b), "rb").read(), osname
+        code, raw, h = api.raw("GET", f"/agent-updates/{m['target']}/download"); assert code == 200 and raw == good and b in h["Content-Disposition"], (name, code, len(raw), dict(h))
+        assert any(u["target"] == m["target"] and u["version"] == m["version"] and u["sha256"] == m["sha256"] for u in api("GET", "/agent-updates")[1]["updates"]), m
+        code, r = api("POST", f"/machines/{ids[name]}/update"); assert code == 409 and r["error"]["code"] == "up_to_date", (name, code, r)
 def cli(*args, stdin=b"", cfg="client.json", check=None):
     """Настоящий homectl.exe с токеном LLM: так машинами управляет Claude."""
     r = subprocess.run([os.path.join(DIST, "windows", "homectl.exe"), "--config", os.path.join(TMP, cfg), *args], input=stdin, capture_output=True, timeout=60)
@@ -212,6 +224,8 @@ def test_llm_modes(ids):
     i = int(re.search(r"\d+", cli("--no-wait", "run", "win", "ping -n 60 127.0.0.1 >nul", check=0))[0])
     until("задача идёт", lambda: api("GET", f"/tasks/{i}")[1]["state"] == "running")
     code, r = api("POST", "/llm/stop"); assert code < 300, r; assert wait(i)["state"] == "cancelled"
+    cli("run", "win", "exit 0", check=254); assert not api("GET", "/approvals")[1]["approvals"], "после «Стоп» возвращается прежний режим: off"
+    mode("ask"); mode("full", ttl_s=60); assert api("POST", "/llm/stop")[0] < 300
     assert decide("deny", "run", "win", "exit 0")[0] == 254, "после «Стоп» нужен вопрос"
     code, r = api("DELETE", f"/tokens/{tok['id']}"); assert code < 300, r; cli("machines", check=255)
 def test_offline_queue(ids):

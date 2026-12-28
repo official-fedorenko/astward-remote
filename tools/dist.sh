@@ -1,9 +1,10 @@
 #!/bin/bash
-# Сборка выпуска из коммита (не из рабочей копии) и подпись модулей ТЕСТОВЫМ ключом.
+# Сборка выпуска из коммита (не из рабочей копии) и подпись агента и модулей ТЕСТОВЫМ ключом.
 #   wsl -d Ubuntu -- bash /mnt/e/claude/homectl/tools/dist.sh КАТАЛОГ_WINDOWS [КОММИТ]
 # Настоящим ключом подписывает release.sh: он задаёт HOMECTL_DIST_KEY и передаёт пароль первой строкой stdin.
-# Итог: КАТАЛОГ/{linux,windows}/: сервер, агент, modules/<имя>/{бинарник,manifest.json,manifest.sig}
-# и файлы COMMIT (появляется последним: нет его, выпуск неполный) и KEY (чьим ключом подписано).
+# Итог: КАТАЛОГ/{linux,windows}/: сервер, агент, клиент; agent/ и modules/<имя>/ с подписью
+# (бинарник, manifest.json, manifest.sig) для загрузки на сервер;
+# файлы COMMIT (появляется последним: нет его, выпуск неполный) и KEY (чьим ключом подписано).
 set -euo pipefail
 out=$1; rev=${2:-HEAD}; cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH" CARGO_TERM_COLOR=never CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
@@ -16,7 +17,10 @@ if [ -z "${HOMECTL_DIST_KEY:-}" ] && grep -qsF настоящий "$out/KEY"; th
   echo "в $out лежит выпуск с настоящим ключом, тестовым он не заменяется: укажите другой каталог" >&2; exit 1
 fi
 commit=$(git -c safe.directory='*' rev-parse --short "$rev^{commit}")
-src="$base/src"; mkdir -p "$base/tmp" "$HOME/.homectl"; rm -rf "$src"; mkdir "$src"
+src="$base/src"; mkdir -p "$base/tmp" "$HOME/.homectl"
+# Вторая сборка стёрла бы исходники первой.
+exec 7>"$base/lock"; flock -n 7 || { echo "идёт другая сборка, ждём" >&2; flock 7; }
+rm -rf "$src"; mkdir "$src"
 # /tmp в WSL лежит в памяти, и нескольким сборкам сразу его не хватает.
 export TMPDIR="$base/tmp"
 # -m: со временем коммита cargo счёл бы старый код уже собранным и оставил программы из нового.
@@ -36,18 +40,24 @@ if [ -n "${HOMECTL_DIST_KEY:-}" ]; then
 fi
 build() { CARGO_TARGET_DIR="$base/$1" cargo build -q --release --workspace --target "$1"; }
 build x86_64-unknown-linux-musl </dev/null & a=$!; build x86_64-pc-windows-gnu </dev/null & b=$!; wait $a; wait $b
+version() { sed -n 's/^version = "\(.*\)"/\1/p' "$1/Cargo.toml" | head -1; }
+# pack agent|module ИМЯ ПРОГРАММА ШАБЛОН ВЕРСИЯ КАТАЛОГ: рядом с программой манифест и подпись.
+pack() {
+  mkdir -p "$6"; cp "$3" "$6/"
+  with_key sign --key "$key" --binary "$3" --template "$4" --version "$5" --target "$t" --out "$6" >/dev/null
+  "$sign" verify --manifest "$6/manifest.json" --signature "$6/manifest.sig" --binary "$6/${3##*/}" \
+    --component "$1" --name "$2" --pubkey "$HOMECTL_SIGN_PUBKEY" >/dev/null
+}
+echo '{"component":"agent","name":"agent"}' > "$base/agent.template.json"
 new="$out/.new"; rm -rf "$new"; mkdir -p "$new"
 for os in linux windows; do
   if [ $os = linux ]; then t=x86_64-unknown-linux-musl; e=; else t=x86_64-pc-windows-gnu; e=.exe; fi
   r="$base/$t/$t/release"; d="$new/$os"; mkdir "$d"
   for b in homectl-server homectl-agent homectl; do [ -e "$r/$b$e" ] && cp "$r/$b$e" "$d/"; done
+  pack agent agent "$r/homectl-agent$e" "$base/agent.template.json" "$(version crates/agent)" "$d/agent"
   for m in exec files processes screenshot; do
     [ -e "modules/$m/manifest.template.json" ] || continue
-    mkdir -p "$d/modules/$m"; cp "$r/$m$e" "$d/modules/$m/"
-    with_key sign --key "$key" --binary "$r/$m$e" --template "modules/$m/manifest.template.json" \
-      --version "$(sed -n 's/^version = "\(.*\)"/\1/p' modules/$m/Cargo.toml | head -1)" --target $t --out "$d/modules/$m" >/dev/null
-    "$sign" verify --manifest "$d/modules/$m/manifest.json" --signature "$d/modules/$m/manifest.sig" \
-      --binary "$d/modules/$m/$m$e" --component module --name "$m" --pubkey "$HOMECTL_SIGN_PUBKEY" >/dev/null
+    pack module "$m" "$r/$m$e" "modules/$m/manifest.template.json" "$(version "modules/$m")" "$d/modules/$m"
   done
 done
 printf '%s\n' "$kind" "$HOMECTL_SIGN_PUBKEY" > "$new/KEY"; echo "$commit" > "$new/COMMIT"
