@@ -1,7 +1,7 @@
 """Сквозная проверка настоящих программ: сервер в WSL, агенты на Windows и в WSL.
 Запуск: python tools/e2e.py КАТАЛОГ_ИЗ_dist.sh [часть_имени_теста]"""
-import base64, hashlib, hmac, http.cookiejar, json, os, re, shutil, struct, subprocess, sys, tempfile, time
-import urllib.error, urllib.request
+import base64, hashlib, hmac, http.cookiejar, json, os, re, shutil, socket, struct, subprocess, sys, tempfile, time
+import urllib.error, urllib.parse, urllib.request
 sys.stdout.reconfigure(encoding="utf-8")
 DIST = os.path.abspath(sys.argv[1]); ONLY = sys.argv[2] if len(sys.argv) > 2 else ""
 PANEL, AGENTS = 17080, 17081
@@ -21,7 +21,13 @@ def totp(secret):
 
 class Api:
     def __init__(self):
-        self.http = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.jar = http.cookiejar.CookieJar()
+        self.http = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+    def raw(self, method, path, body=None, headers={}):
+        r = urllib.request.Request(f"{ORIGIN}/api/v1{path}", method=method, data=body, headers={"Origin": ORIGIN, **headers})
+        try:
+            with self.http.open(r, timeout=30) as a: return a.status, a.read(), a.headers
+        except urllib.error.HTTPError as e: return e.code, e.read(), e.headers
     def __call__(self, method, path, body=None, origin=ORIGIN):
         r = urllib.request.Request(f"{ORIGIN}/api/v1{path}", method=method,
             data=None if body is None else json.dumps(body).encode(),
@@ -65,12 +71,43 @@ def setup():
         d = os.path.join(TMP, name); os.makedirs(d)
         open(os.path.join(d, "c.txt"), "w").write(line)
         if name == "win":
-            shutil.copytree(os.path.join(DIST, "windows", "modules"), os.path.join(d, "data", "modules"))
+            pass
         else:
-            in_wsl(f"mkdir -p {W}/agent && cp -r {W}/bin/modules {W}/agent/ && cp {wsl(d)}/c.txt {W}/c.txt")
+            in_wsl(f"mkdir -p {W}/agent && cp {wsl(d)}/c.txt {W}/c.txt")
         start_agent(name, first=True)
         ids[name] = until(f"{name} в сети", lambda: next((m["id"] for m in machines() if m["name"] == name and m["online"]), 0))
+    install(ids)
     return ids
+
+def install(ids):
+    """Модули загружаются на сервер и ставятся на машины как в жизни, с проверкой подписи агентом."""
+    for name, osname, ext in (("win", "windows", ".exe"), ("lin", "linux", "")):
+        root = os.path.join(DIST, osname, "modules")
+        for m in sorted(os.listdir(root)):
+            d = os.path.join(root, m); b = "homectl-e2e-boundary"; body = b""
+            for part, f in (("manifest", "manifest.json"), ("signature", "manifest.sig"), ("binary", m + ext)):
+                body += f'--{b}\r\nContent-Disposition: form-data; name="{part}"; filename="{part}"\r\n\r\n'.encode() + open(os.path.join(d, f), "rb").read() + b"\r\n"
+            code, raw, _ = api.raw("POST", "/modules", body + f"--{b}--\r\n".encode(), {"Content-Type": f"multipart/form-data; boundary={b}"})
+            assert code < 300, (m, code, raw[:300])
+            v = json.load(open(os.path.join(d, "manifest.json"), encoding="utf-8"))["version"]
+            code, t = api("POST", f"/machines/{ids[name]}/modules", {"name": m, "version": v}); assert code < 300, (m, code, t)
+            t = wait(t["id"]); assert t["state"] == "ok", (m, t)
+
+class Ws:
+    """Минимальный клиент WebSocket: только то, что нужно терминалу."""
+    def __init__(self, path, origin=ORIGIN):
+        self.s = socket.create_connection(("127.0.0.1", PANEL), 10); cookie = "; ".join(f"{c.name}={c.value}" for c in api.jar)
+        self.s.sendall((f"GET /api/v1{path} HTTP/1.1\r\nHost: 127.0.0.1:{PANEL}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\nSec-WebSocket-Version: 13\r\nOrigin: {origin}\r\nCookie: {cookie}\r\n\r\n").encode())
+        self.f = self.s.makefile("rb"); self.status = int(self.f.readline().split()[1])
+        while self.f.readline().strip(): pass
+    def send(self, op, data):
+        m = os.urandom(4); n = len(data); assert n < 65536
+        self.s.sendall(bytes([0x80 | op]) + (bytes([0x80 | n]) if n < 126 else b"\xfe" + struct.pack(">H", n)) + m + bytes(c ^ m[i % 4] for i, c in enumerate(data)))
+    def recv(self):
+        a, n = self.f.read(2); n &= 127
+        if n > 125: n = int.from_bytes(self.f.read(2 if n == 126 else 8), "big")
+        return a & 15, self.f.read(n)
 
 def machines():
     r = api("GET", "/machines")[1]; return r["machines"] if isinstance(r, dict) else r
@@ -110,6 +147,39 @@ def test_processes_and_files(ids):
         t = wait(create(m, "processes", "list", {})); assert t["state"] == "ok" and t["result"] and "homectl-agent" in json.dumps(t["result"]), (n, str(t)[:400])
         path = "C:\\Windows" if n == "win" else "/etc"
         t = wait(create(m, "files", "list", {"path": path})); assert t["state"] == "ok" and t["result"], (n, str(t)[:400])
+def test_file_roundtrip(ids):
+    data = os.urandom(3_000_000); sha = hashlib.sha256(data).hexdigest()
+    for n, m in ids.items():
+        path = os.path.join(TMP, "win", "файл с пробелом.bin") if n == "win" else f"{W}/файл с пробелом.bin"
+        i = create(m, "files", "write", {"path": path}, input={"size": len(data), "sha256": sha})
+        for a in range(0, len(data), 1 << 20):
+            part = data[a:a + (1 << 20)]
+            code, raw, _ = api.raw("PUT", f"/tasks/{i}/input", part, {"Content-Range": f"bytes {a}-{a+len(part)-1}/{len(data)}"}); assert code < 300, (n, code, raw)
+        t = wait(i); assert t["state"] == "ok", (n, t)
+        t = wait(create(m, "files", "read", {"path": path})); assert t["state"] == "ok" and t["artifacts"], (n, t)
+        code, raw, h = api.raw("GET", f"/tasks/{t['id']}/artifacts/{urllib.parse.quote(t['artifacts'][0]['name'])}")
+        assert raw == data and h["Content-Disposition"].startswith("attachment") and h["X-Content-Type-Options"] == "nosniff", (n, code, len(raw), dict(h))
+def test_screenshot(ids):
+    # Снимок проверяется в памяти по заголовку: на экране личное, на диск он не пишется.
+    t = wait(create(ids["win"], "screenshot", "capture", {})); assert t["state"] == "ok", t
+    code, raw, _ = api.raw("GET", f"/tasks/{t['id']}/artifacts/{urllib.parse.quote(t['artifacts'][0]['name'])}")
+    w, h = struct.unpack(">II", raw[16:24]); assert raw[:8] == b"\x89PNG\r\n\x1a\n" and w >= 640 and h >= 480, (code, raw[:24]); print(f"   снимок {w}x{h}, {len(raw)} байт")
+def test_terminal(ids):
+    for n, m in ids.items():
+        i = create(m, "exec", "shell", {"cols": 100, "rows": 30}, timeout_ms=None)
+        assert Ws(f"/tasks/{i}/stream", "https://evil.example").status == 403
+        w = Ws(f"/tasks/{i}/stream"); assert w.status == 101, w.status; w.s.settimeout(20)
+        w.send(1, json.dumps({"t": "resize", "cols": 120, "rows": 40}).encode())
+        w.send(2, b"\0" + ("echo при''вет\r" if n == "win" else "echo при''вет\n").encode()); out = b""
+        while "привет".encode() not in out:
+            op, d = w.recv(); assert op != 8, (n, d)
+            if op == 2: out += d[1:]
+        w.send(2, b"\0exit\r" if n == "win" else b"\0exit\n"); assert wait(i)["state"] == "ok", n
+def test_module_reinstall_and_remove(ids):
+    for n, m in ids.items():
+        code, t = api("DELETE", f"/machines/{m}/modules/processes"); assert code < 300 and wait(t["id"])["state"] == "ok", (n, t)
+        t = wait(create(m, "processes", "list", {})); assert t["state"] == "error", (n, t)
+    install(ids)
 def test_origin(ids):
     code, _ = api("POST", "/tasks", {"machine": ids["lin"], "module": "exec", "action": "run", "args": {"cmd": "id"}}, origin="https://evil.example"); assert code == 403, code
 def test_tampered_module(ids):
