@@ -123,7 +123,7 @@ def start_agent(name, first=False):
     if name == "win":
         a = [os.path.join(DIST, "windows", "homectl-agent.exe"), "-run", "--data", os.path.join(d, "data")] + (["--connect-file", os.path.join(d, "c.txt")] if first else [])
     else:
-        a = ["wsl.exe", "-d", "Ubuntu", "--", f"{W}/bin/homectl-agent", "-run", "--data", f"{W}/agent"] + (["--connect-file", f"{W}/c.txt"] if first else [])
+        a = ["wsl.exe", "-d", "Ubuntu", "--", "env", "HISTFILE=/dev/null", f"{W}/bin/homectl-agent", "-run", "--data", f"{W}/agent"] + (["--connect-file", f"{W}/c.txt"] if first else [])
     return spawn(a, os.path.join(d, "log.txt"))
 def online(name): return any(m["name"] == name and m["online"] for m in machines())
 
