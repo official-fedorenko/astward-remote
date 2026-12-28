@@ -2162,7 +2162,7 @@ function approvalsView({ signal }) {
     for (const [id, el] of shown) if (!live.has(id)) { el.remove(); shown.delete(id); }
     if (!shown.size) fill(list);
     for (const a of S.approvals) if (!shown.has(a.id)) { const el = card(a); shown.set(a.id, el); list.append(el); }
-    for (const a of S.approvals) drawWait(shown.get(a.id).querySelector('.wait'), a);
+    for (const a of S.approvals) { const el = shown.get(a.id); el.querySelector('.who').textContent = tokenName(a.token); drawWait(el.querySelector('.wait'), a); }
     if (!shown.size) fill(list, h('li', null, h('p', { class: 'muted' }, 'Сейчас ассистент ничего не просит.')));
     fill(rules, arr(S.rules).length > 0 && [h('h2', null, 'Разрешено всегда'), h('ul', { class: 'list' }, S.rules.filter(isObj).map((r) => h('li', null, h('div', { class: 'row' },
       h('span', { class: 'grow' }, tokenName(r.token), ', ', machineName(r.machine), ': ', h('code', null, `${clean(r.module)}.${clean(r.action)}`), r.run_as === 'system' && ' от имени системы'),
@@ -2184,13 +2184,13 @@ function approvalsView({ signal }) {
     };
     const sure = (title, text, ok, decision, done) => async () => { if (await confirmBox(title, h('p', null, text), ok)) await say(decision, done)(); };
     const where = machineName(a.machine);
-    return h('li', { class: 'card' }, h('div', { class: 'row' }, h('strong', { class: 'grow' }, tokenName(a.token), ' просит на машине ', where), left),
+    return h('li', { class: 'card' }, h('div', { class: 'row' }, h('strong', { class: 'grow' }, h('span', { class: 'who' }), ' просит на машине ', where), left),
       h('p', null, h('code', null, `${clean(a.module)}.${clean(a.action)}`), a.run_as === 'system' && h('strong', null, ', от имени системы')), argList(a.args),
       isObj(a.input) && h('p', { class: 'muted wrap' }, `Файл ${bytes(a.input.size)}, SHA-256 ${clean(a.input.sha256)}`),
       h('p', { class: 'wait', hidden: true }),
       h('div', { class: 'row' }, button('Разрешить один раз', say('once', 'Разрешено один раз'), 'primary'), button('Отклонить', say('deny', 'Отклонено')),
         button('Эту команду всегда', sure('Разрешать всегда?', `Точно такая же команда на машине ${where} больше не будет спрашивать. Отозвать можно на этой странице.`, 'Разрешать всегда', 'always', 'Разрешено всегда')),
-        button('Всё на 15 минут', sure('Разрешить всё на 15 минут?', `${tokenName(a.token)} сможет выполнять на машине ${where} любые команды без вопросов. Прервать можно кнопкой «Стоп».`, 'Разрешить', '15m', 'Разрешено на 15 минут'))));
+        button('Всё на 15 минут', sure('Разрешить всё на 15 минут?', `Ассистент сможет выполнять на машине ${where} любые команды без вопросов. Прервать можно кнопкой «Стоп».`, 'Разрешить', '15m', 'Разрешено на 15 минут'))));
   };
   on('approvals', draw, signal);
   on('tokens', draw, signal);
