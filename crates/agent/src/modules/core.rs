@@ -1,7 +1,10 @@
 //! Встроенный модуль `core` (docs/protocol.md, раздел 8).
 
-use super::{fail, spawn, store, wol, Shared};
-use crate::log;
+use super::{fail, spawn, store, wol, After, Shared};
+use crate::{
+    endpoint::{self, Endpoint},
+    log,
+};
 use homectl_proto::{Module, ModuleEvent, Task, TaskError, TaskHandle};
 use serde_json::Value;
 use std::{
@@ -69,6 +72,8 @@ impl Module for Core {
             "module_install" => store::install,
             "module_remove" => store::remove,
             "wol" => wol::wake,
+            "uninstall" => uninstall,
+            "reconfigure" => reconfigure,
             other => {
                 let name = log::clean(other, 64);
                 return Err(fail("unknown_action", format!("core.{name}")));
@@ -87,4 +92,32 @@ impl Module for Core {
         .map_err(|e| fail("internal", e.to_string()))?;
         Ok(Box::new(Handle(cancelled)))
     }
+}
+
+fn uninstall(s: &Shared, _: &Value, _: &Cancelled) -> Result<Value, TaskError> {
+    if !s.is_installed.load(Ordering::Relaxed) {
+        return Err(fail("internal", "агент запущен вручную, а не установлен"));
+    }
+    then(s, After::Uninstall);
+    Ok(Value::Null)
+}
+
+/// Проверяет и сохраняет адреса; испытывает их и при неудаче возвращает прежние `runner`.
+fn reconfigure(s: &Shared, args: &Value, _: &Cancelled) -> Result<Value, TaskError> {
+    let bad = |e: String| fail("bad_args", e);
+    let list: Vec<Endpoint> = serde_json::from_value(args["endpoints"].clone())
+        .map_err(|_| bad("нужны endpoints: url, key и priority".into()))?;
+    endpoint::check(&list).map_err(|e| bad(e.to_string()))?;
+    let save = || {
+        let mut c = s.data.config()?;
+        c.previous_endpoints = Some(std::mem::replace(&mut c.endpoints, list));
+        s.data.save_config(&c)
+    };
+    save().map_err(|e| fail("internal", e.to_string()))?;
+    then(s, After::Reconfigure);
+    Ok(Value::Null)
+}
+
+fn then(s: &Shared, a: After) {
+    *s.after.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
 }

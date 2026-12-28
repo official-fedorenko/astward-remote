@@ -29,6 +29,8 @@ pub fn shell(task: &Task, inputs: Inputs, out: &Out) -> Result<Done, Fail> {
     let (cols, rows) = size(&task.args)?;
     let place = Place::parse(&task.args)?;
     let (pty, mut reader, mut writer, child) = Pty::open(cols, rows, &place)?;
+    #[cfg(unix)]
+    out.session(pty.session())?;
     let pty = Arc::new(pty);
     let (tx, rx) = channel();
 

@@ -14,6 +14,8 @@ struct Stat {
     state: char,
     session: i32,
     tty: i32,
+    /// Время запуска: отличает процесс от нового с тем же номером.
+    started: u64,
 }
 
 fn stat(pid: i32) -> Option<Stat> {
@@ -24,7 +26,33 @@ fn stat(pid: i32) -> Option<Stat> {
         state: f.next()?.chars().next()?,
         session: f.nth(2)?.parse().ok()?,
         tty: f.next()?.parse().ok()?,
+        started: f.nth(14)?.parse().ok()?,
     })
+}
+
+/// Сессия, которую можно завершить и после смерти её лидера.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Session {
+    id: i32,
+    started: u64,
+}
+
+impl Session {
+    /// Открыта ли она процессом `pid`: чужую по просьбе модуля убивать нельзя.
+    pub fn opened_by(pid: i32, id: i32) -> Option<Self> {
+        let started = stat(id)?.started;
+        terminals_of(pid)
+            .contains(&id)
+            .then_some(Self { id, started })
+    }
+
+    pub fn destroy(&self) {
+        // Пока жив хоть один её процесс, номер занят. Другой процесс с ним значит, что
+        // сессии давно нет.
+        if stat(self.id).is_none_or(|s| s.started == self.started) {
+            destroy(self.id);
+        }
+    }
 }
 
 /// Сессии терминалов, открытых процессом `pid`. Отсоединённые процессы (`exec.spawn`)

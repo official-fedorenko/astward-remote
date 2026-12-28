@@ -7,7 +7,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub struct Installed {
@@ -86,13 +85,20 @@ impl Installed {
         Ok(installed)
     }
 
+    /// Каталог переименован после проверки.
+    pub fn moved(mut self, dir: PathBuf) -> Self {
+        self.binary = dir.join(binary_name(&self.manifest.name));
+        self.dir = dir;
+        self
+    }
+
     pub fn check(&self) -> io::Result<()> {
         self.verified().map(drop)
     }
 
     /// Сверяет бинарник и отдаёт открытый файл. На Windows, пока он открыт, файл нельзя
     /// ни изменить, ни удалить, ни переименовать.
-    fn verified(&self) -> io::Result<File> {
+    pub fn verified(&self) -> io::Result<File> {
         let mut open = OpenOptions::new();
         open.read(true);
         #[cfg(windows)]
@@ -105,21 +111,25 @@ impl Installed {
         Ok(file)
     }
 
-    /// Команда запуска именно проверенного файла. Файл держать открытым до `spawn`.
-    pub fn command(&self) -> io::Result<(Command, File)> {
-        let file = self.verified()?;
-        #[cfg(windows)]
-        let mut cmd = Command::new(&self.binary);
-        // Через дескриптор: подменённый по тому же пути файл не запустится.
-        #[cfg(unix)]
-        let mut cmd = {
-            use std::os::{fd::AsRawFd, unix::process::CommandExt};
-            let mut c = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
-            c.arg0(&self.binary);
-            c
-        };
-        cmd.current_dir(&self.dir);
-        Ok((cmd, file))
+    #[cfg(windows)]
+    pub fn binary(&self) -> &Path {
+        &self.binary
+    }
+
+    #[cfg(windows)]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Запуск через дескриптор: подменённый по тому же пути файл не запустится.
+    /// `file` держать открытым до `spawn`.
+    #[cfg(unix)]
+    pub fn command(&self, file: &File) -> std::process::Command {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let mut c = std::process::Command::new(path);
+        c.arg0(&self.binary).current_dir(&self.dir);
+        c
     }
 }
 
@@ -182,7 +192,11 @@ mod tests {
     fn swapped_binary_does_not_run() {
         let dir = module("swap");
         let m = Installed::open(&dir.0, "m").unwrap();
-        let (mut cmd, file) = m.command().unwrap();
+        let file = m.verified().unwrap();
+        #[cfg(unix)]
+        let mut cmd = m.command(&file);
+        #[cfg(windows)]
+        let mut cmd = std::process::Command::new(m.binary());
         let other = dir.0.join("other");
         fs::write(&other, "не программа").unwrap();
         let swapped = fs::rename(&other, &m.binary);
@@ -193,5 +207,26 @@ mod tests {
         let status = cmd.arg("--list").stdout(Stdio::null()).status().unwrap();
         assert!(status.success());
         drop(file);
+    }
+
+    /// Модуль здесь сам тест: протокола не знает, но печатает справку и выходит.
+    #[test]
+    fn launched_process_talks_through_pipes() {
+        use crate::modules::{launch::launch, user::User};
+        use std::io::Read;
+        let dir = module("launch");
+        let m = Installed::open(&dir.0, "m").unwrap();
+        #[cfg(windows)]
+        let users = [None, Some(User::myself())];
+        #[cfg(unix)]
+        let users: [Option<User>; 1] = [None];
+        for user in users {
+            let mut s = launch(&m, user.as_ref()).unwrap();
+            // Без аргументов это весь набор тестов, до конца его ждать незачем.
+            let mut buf = [0; 1];
+            s.stdout.read_exact(&mut buf).unwrap();
+            s.tree.kill();
+            s.tree.wait(&mut s.child);
+        }
     }
 }

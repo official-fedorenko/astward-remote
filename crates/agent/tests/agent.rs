@@ -14,7 +14,8 @@ use std::{
 };
 
 const ACTIONS: &[&str] = &[
-    "echo", "flood", "tree", "deaf", "crash", "garbage", "stderr", "missing",
+    "echo", "flood", "tree", "deaf", "crash", "garbage", "stderr", "missing", "orphan", "events",
+    "busy",
 ];
 
 fn testmod() -> PathBuf {
@@ -468,6 +469,19 @@ fn modules_are_installed_replaced_and_removed_without_restart() {
         assert_eq!(p.finish(id).done().status, Status::Error);
     }
     assert_eq!(entries(&dir), ["test"]);
+
+    // Удаление не открывает дорогу старой версии, пока запрет не снят на самой машине.
+    let old = common::manifest("extra", "1.0.0", &bytes, ACTIONS);
+    install(&mut p, 11, &old);
+    assert_eq!(p.finish(11).error(), "bad_args");
+    std::fs::write(dir.0.join("versions.json"), "мусор").unwrap();
+    install(&mut p, 12, &old);
+    assert_eq!(p.finish(12).error(), "internal");
+    std::fs::write(dir.0.join("versions.json"), "{}").unwrap();
+    install(&mut p, 13, &old);
+    serve(&mut p, &bytes);
+    assert_eq!(versions(&mut p)[0], pair("extra", "1.0.0"));
+    assert_eq!(p.finish(13).done().status, Status::Ok);
 }
 
 fn entries(dir: &TempDir) -> Vec<String> {
@@ -606,7 +620,7 @@ fn wol_checks_arguments() {
 fn silent_interactive_task_is_closed() {
     let server = Server::new();
     let dir = dir(&server);
-    let _agent = TestAgent::with_idle(&dir, Duration::from_millis(1500));
+    let _agent = TestAgent::with(&dir, |a| a.idle_limit = Duration::from_millis(1500));
     let (mut p, _) = server.welcome();
     p.task(1, "test", "echo", Value::Null, None);
     let start = Instant::now();
@@ -618,4 +632,167 @@ fn silent_interactive_task_is_closed() {
     }
     assert_eq!(p.finish(1).done().status, Status::Timeout);
     assert!(start.elapsed() > Duration::from_secs(3));
+}
+
+#[test]
+fn crash_is_reported_while_a_descendant_holds_stdout() {
+    let (_s, _d, _a, mut p) = setup();
+    let start = Instant::now();
+    p.task(1, "test", "orphan", Value::Null, None);
+    let pid = pids(&mut p)[0];
+    let f = p.finish(1);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(f.error(), "module_crashed");
+    assert!(alive(pid));
+    kill(pid);
+}
+
+#[test]
+fn oversized_module_event_is_dropped() {
+    let (_s, _d, _a, mut p) = setup();
+    p.task(1, "test", "events", Value::Null, Some(60_000));
+    assert_eq!(p.finish(1).events, [("small".into(), json!(1))]);
+}
+
+#[test]
+fn busy_module_hears_cancel_behind_unread_input() {
+    let (_s, _d, _a, mut p) = setup();
+    p.task(1, "test", "busy", Value::Null, Some(60_000));
+    for i in 0..100 {
+        p.data(1, &[i; 100]);
+        p.send(Control::Event(homectl_proto::msg::Event {
+            id: 1,
+            name: "x".into(),
+            data: json!(i),
+        }));
+    }
+    for _ in 0..1000 {
+        p.eof(1);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    p.cancel(1);
+    let f = p.finish(1);
+    assert_eq!(f.events, [("cleaned".into(), json!(1))]);
+    assert_eq!(f.done().status, Status::Cancelled);
+}
+
+/// Владелец правит конфиг, пока агент ждёт сервера.
+#[test]
+fn welcome_keeps_manual_config_changes() {
+    let server = Server::new();
+    let dir = dir(&server);
+    let path = dir.0.join("config.json");
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+    let mut c = read();
+    c["enroll_token"] = json!("tok");
+    dir.config(c.clone());
+    let _agent = TestAgent::start(&dir);
+    let (mut p, hello) = server.accept();
+    assert_eq!(hello.enroll_token.as_deref(), Some("tok"));
+    c["disabled_modules"] = json!(["exec"]);
+    dir.config(c);
+    p.send(Control::Welcome(homectl_proto::msg::Welcome {
+        proto: 1,
+        server_time: 0,
+    }));
+    p.task(1, "test", "flood", json!({"bytes": 1}), Some(60_000));
+    p.finish(1);
+    let c = read();
+    assert_eq!(c["disabled_modules"], json!(["exec"]));
+    assert_eq!(c.get("enroll_token"), None);
+}
+
+fn reconfigure(p: &mut Peer, id: u64, to: Value) {
+    p.task(
+        id,
+        "core",
+        "reconfigure",
+        json!({"endpoints": to}),
+        Some(60_000),
+    );
+}
+
+#[test]
+fn new_addresses_are_kept_after_welcome() {
+    let (_s, dir, _a, mut p) = setup();
+    for (id, bad) in [
+        (1, json!([])),
+        (2, json!([{"url": "http://x", "key": "x"}])),
+    ] {
+        reconfigure(&mut p, id, bad);
+        assert_eq!(p.finish(id).error(), "bad_args");
+    }
+    let other = Server::new();
+    reconfigure(&mut p, 3, json!([other.endpoint(0)]));
+    assert_eq!(p.finish(3).done().status, Status::Ok);
+    let (mut p, _) = other.welcome();
+    p.task(4, "test", "flood", json!({"bytes": 1}), Some(60_000));
+    p.finish(4);
+    let c: Value =
+        serde_json::from_slice(&std::fs::read(dir.0.join("config.json")).unwrap()).unwrap();
+    assert_eq!(c["endpoints"][0]["url"], json!(other.url()));
+    assert_eq!(c.get("previous_endpoints"), None);
+}
+
+/// Срок испытания пережил перезапуск агента, а отказ нового сервера не усыпляет на час.
+#[test]
+fn old_addresses_return_without_welcome() {
+    let (server, dir, agent, mut p) = setup();
+    let other = Server::new();
+    reconfigure(&mut p, 1, json!([other.endpoint(0)]));
+    assert_eq!(p.finish(1).done().status, Status::Ok);
+    drop(other.accept());
+    drop(agent);
+    let _agent = TestAgent::with(&dir, |a| a.trial_limit = Duration::from_secs(2));
+    let start = Instant::now();
+    other.accept().0.reject("unknown_device", 3600);
+    server.welcome();
+    assert!(start.elapsed() > Duration::from_millis(1500));
+    let c = std::fs::read_to_string(dir.0.join("config.json")).unwrap();
+    assert!(
+        c.contains(&server.url()) && !c.contains(&other.url()),
+        "{c}"
+    );
+}
+
+#[test]
+fn agent_started_by_hand_is_not_uninstalled() {
+    let (_s, dir, _a, mut p) = setup();
+    p.task(1, "core", "uninstall", Value::Null, Some(60_000));
+    assert_eq!(p.finish(1).error(), "internal");
+    assert!(dir.0.join("config.json").exists());
+}
+
+#[test]
+fn parallel_installs_keep_each_other() {
+    let (_s, _d, _a, mut p) = setup();
+    let bytes = [b"xa".as_slice(), b"xb"];
+    for round in 0..40u64 {
+        let version = format!("1.0.{round}");
+        for (i, name) in ["xa", "xb"].into_iter().enumerate() {
+            let text = common::manifest(name, &version, bytes[i], ACTIONS);
+            let args = json!({"manifest": text, "signature": null});
+            let id = round * 2 + i as u64 + 1;
+            p.start(id, "core", "module_install", args, Some(60_000));
+        }
+        let (mut done, mut last) = (0, Vec::new());
+        while done < 2 {
+            match p.recv() {
+                Msg::Control(Control::UpdateGet(g)) => {
+                    let ours = |b: &&&[u8]| homectl_manifest::sha256_hex(b) == g.sha256;
+                    p.file(g.id, bytes.iter().find(ours).unwrap());
+                    p.update_end(g.id);
+                }
+                Msg::Control(Control::Modules(m)) => last = m.modules,
+                Msg::Control(Control::Done(d)) => {
+                    assert_eq!(d.status, Status::Ok, "{d:?}");
+                    done += 1;
+                }
+                Msg::Control(Control::Accepted(_)) => {}
+                m => panic!("{m:?}"),
+            }
+        }
+        let got: Vec<_> = last.iter().map(|m| (&*m.name, &*m.version)).collect();
+        assert_eq!(got, [("test", "0.1.0"), ("xa", &version), ("xb", &version)]);
+    }
 }

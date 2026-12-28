@@ -188,8 +188,15 @@ struct Screen<'a> {
 }
 
 impl Screen<'_> {
-    fn open(p: &mut Peer) -> Screen<'_> {
-        let args = json!({"cols": 90, "rows": 30, "env": {"HC_TEST": "знач"}});
+    /// Команды теста не должны попасть в историю оболочки того, кто его запустил:
+    /// bash слушает HISTFILE, а PSReadLine ищет свой файл через USERPROFILE.
+    fn open<'a>(p: &'a mut Peer, dir: &TempDir) -> Screen<'a> {
+        let mut env = json!({"HC_TEST": "знач", "HISTFILE": "/dev/null"});
+        if cfg!(windows) {
+            std::fs::create_dir_all(dir.0.join("AppData/Roaming")).unwrap();
+            env["USERPROFILE"] = json!(dir.0);
+        }
+        let args = json!({"cols": 90, "rows": 30, "env": env});
         p.task(1, "exec", "shell", args, None);
         Screen {
             p,
@@ -236,8 +243,8 @@ fn joined(a: &str, b: &str) -> String {
 
 #[test]
 fn shell_is_interactive() {
-    let (_s, _d, _a, mut p) = setup();
-    let mut t = Screen::open(&mut p);
+    let (_s, dir, _a, mut p) = setup();
+    let mut t = Screen::open(&mut p, &dir);
     t.enter(&joined("при", "вет €"));
     t.wait("привет €");
     let (env, size) = if cfg!(windows) {
@@ -298,19 +305,19 @@ fn background(t: &mut Screen) -> u32 {
 
 #[test]
 fn closing_the_terminal_ends_the_whole_session() {
-    let (s, _d, _a, mut p) = setup();
-    let pid = background(&mut Screen::open(&mut p));
+    let (s, dir, _a, mut p) = setup();
+    let pid = background(&mut Screen::open(&mut p, &dir));
     assert!(alive(pid));
     p.cancel(1);
     assert_eq!(p.finish(1).done().status, Status::Cancelled);
     assert_dies(pid);
 
-    let pid = background(&mut Screen::open(&mut p));
+    let pid = background(&mut Screen::open(&mut p, &dir));
     p.drop_connection();
     assert_dies(pid);
 
     let (mut p, _) = s.welcome();
-    let mut t = Screen::open(&mut p);
+    let mut t = Screen::open(&mut p, &dir);
     let pid = background(&mut t);
     t.enter("exit");
     assert_eq!(p.finish(1).done().status, Status::Ok);
@@ -325,12 +332,26 @@ fn closing_the_terminal_ends_the_whole_session() {
 #[cfg(unix)]
 #[test]
 fn agent_kills_the_terminal_of_a_hung_module() {
-    let (_s, _d, _a, mut p) = setup();
-    let mut t = Screen::open(&mut p);
+    let (_s, dir, _a, mut p) = setup();
+    let mut t = Screen::open(&mut p, &dir);
     let pid = background(&mut t);
     t.enter(&format!("kill -STOP $PPID; {}", joined("сто", "ит")));
     std::thread::sleep(Duration::from_millis(500));
     p.cancel(1);
     assert_eq!(p.finish(1).done().status, Status::Cancelled);
     assert_dies(pid);
+}
+
+/// Модуль убит, а не остановлен: оболочку к этому времени усыновил init.
+#[cfg(unix)]
+#[test]
+fn terminal_of_a_killed_module_is_closed() {
+    let (_s, dir, _a, mut p) = setup();
+    for _ in 0..10 {
+        let mut t = Screen::open(&mut p, &dir);
+        let pid = background(&mut t);
+        t.enter("kill -9 $PPID");
+        assert_eq!(p.finish(1).error(), "module_crashed");
+        assert_dies(pid);
+    }
 }

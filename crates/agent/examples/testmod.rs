@@ -47,6 +47,38 @@ fn main() {
             Ok(Done::code(0))
         }
         "crash" => std::process::exit(7),
+        // Модуль упал, а его stdout держит процесс, вышедший из дерева.
+        "orphan" => {
+            let mut c = Command::new(std::env::current_exe()?);
+            c.arg("sleep").stdin(Stdio::null()).stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+                // Своя консоль: общую с модулем убило бы вместе с ним.
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                std::os::windows::process::CommandExt::creation_flags(
+                    &mut c,
+                    CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW,
+                );
+            }
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut c, 0);
+            out.event("pids", json!([c.spawn()?.id()]))?;
+            std::process::exit(7)
+        }
+        "events" => {
+            out.event("big", "x".repeat(40_000).into())?;
+            out.event("small", 1.into())?;
+            Ok(Done::code(0))
+        }
+        // Вход не разбирается, проверяется только признак отмены.
+        "busy" => {
+            while !inputs.cancelled() {
+                sleep(Duration::from_millis(5));
+            }
+            out.event("cleaned", 1.into())?;
+            Ok(Done::code(0))
+        }
         "garbage" => {
             println!("не json");
             sleep(LIFE);

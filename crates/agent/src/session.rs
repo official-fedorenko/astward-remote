@@ -32,6 +32,10 @@ const MAX_TASKS: usize = 64;
 const QUEUE: usize = 16;
 /// Вход кредитуется кусками: `credit` на каждое нажатие клавиши не нужен.
 const CREDIT_STEP: u64 = INITIAL_WINDOW / 4;
+/// `data` события модуля.
+const MAX_EVENT: usize = 32 * 1024;
+/// Запас, чтобы `done` дошёл до сервера раньше разрыва.
+const FAREWELL: Duration = Duration::from_millis(500);
 const KILL_AFTER: Duration = Duration::from_secs(2);
 const MAX_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -141,6 +145,7 @@ impl Run<'_> {
         let mut last_rx = Instant::now();
         let mut ping_at = Instant::now() + heartbeat();
         let mut seq = 0;
+        let mut leave_at = None;
         while !stop.load(Ordering::Relaxed) {
             let mut busy = false;
             // По одному событию между чтениями сокета: отмена не ждёт конца вывода.
@@ -152,6 +157,9 @@ impl Run<'_> {
             if let Ok(ev) = ev {
                 self.module_event(ev)?;
                 busy = true;
+                if leave_at.is_none() && self.registry.after().is_some() {
+                    leave_at = Some(Instant::now() + FAREWELL);
+                }
             }
             self.timers()?;
             let now = Instant::now();
@@ -167,7 +175,10 @@ impl Run<'_> {
                     "сервер молчит 70 с",
                 ));
             }
-            let mut wake_at = ping_at.min(dead_at);
+            if leave_at.is_some_and(|t| now >= t) {
+                return Ok(());
+            }
+            let mut wake_at = ping_at.min(dead_at).min(leave_at.unwrap_or(dead_at));
             for t in self.tasks.values() {
                 wake_at = t
                     .next_deadline(self.idle_limit)
@@ -221,8 +232,9 @@ impl Run<'_> {
             }
             Control::Eof(Eof { id, stream }) => {
                 if let Some(t) = self.tasks.get_mut(&id).filter(|_| stream == STREAM_STDIN) {
-                    t.input_closed = true;
-                    t.handle.close_input();
+                    if !std::mem::replace(&mut t.input_closed, true) {
+                        t.handle.close_input();
+                    }
                 }
             }
             Control::Event(e) => {
@@ -402,6 +414,10 @@ impl Run<'_> {
                 name, data_json, ..
             } => {
                 t.touch();
+                if data_json.len() > MAX_EVENT {
+                    log!("задача {id}: событие модуля больше 32 КиБ отброшено");
+                    return Ok(());
+                }
                 let data = serde_json::from_str(&data_json).unwrap_or(Value::Null);
                 match self.link.control(&Control::Event(Event { id, name, data })) {
                     Err(e) if e.kind() == io::ErrorKind::InvalidInput => {

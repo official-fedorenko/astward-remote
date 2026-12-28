@@ -1,23 +1,30 @@
 //! Файлы агента: ключ, конфиг, состояние для `-status`.
 
 use crate::{
+    access::{self, Access},
     endpoint::{self, Endpoint},
     invalid,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use homectl_manifest::sha256_hex;
+use homectl_manifest::{sha256_hex, Version};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 const KEY: &str = "agent.key";
 const CONFIG: &str = "config.json";
 const STATUS: &str = "status.json";
 const LOCK: &str = "agent.lock";
+const VERSIONS: &str = "versions.json";
+
+/// Модули ставятся параллельно, а файл версий один.
+static VERSIONS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -27,6 +34,12 @@ pub struct Config {
     pub disabled_modules: Vec<String>,
     #[serde(default)]
     pub allow_unsigned_modules: bool,
+    /// Пользователь Linux для `run_as=user` у службы.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_user: Option<String>,
+    /// Прежние адреса, пока новые из `core.reconfigure` не дали `welcome`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_endpoints: Option<Vec<Endpoint>>,
     /// Живёт только до первого `welcome`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enroll_token: Option<String>,
@@ -50,31 +63,76 @@ pub struct Status {
 
 /// Каталог данных агента.
 #[derive(Clone)]
-pub struct Data(PathBuf);
+pub struct Data {
+    dir: PathBuf,
+    modules: PathBuf,
+}
 
 impl Data {
+    /// Всё в одном каталоге.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
-        create_private_dir(&dir)?;
-        Ok(Self(dir))
+        Self::open_at(&dir, Access::Private, &dir, Access::Private)
+    }
+
+    pub fn open_at(
+        dir: &Path,
+        access: Access,
+        program: &Path,
+        program_access: Access,
+    ) -> io::Result<Self> {
+        access::create_dir(dir, access)?;
+        let d = Self::peek(dir, program);
+        // Подложенное, пока каталог был открыт, закрытие каталога не обезвредит.
+        for (path, access) in [
+            (dir.join(KEY), access),
+            (dir.join(CONFIG), access),
+            (d.modules(), program_access),
+        ] {
+            if path.exists() {
+                access::check(&path, access)?;
+            }
+        }
+        Ok(d)
+    }
+
+    /// Только читать: ничего не создаёт и не проверяет.
+    pub fn peek(dir: &Path, program: &Path) -> Self {
+        Self {
+            dir: dir.into(),
+            modules: program.join("modules"),
+        }
     }
 
     /// Каталог для запуска от пользователя.
-    pub fn default_dir() -> io::Result<PathBuf> {
+    pub fn user_dir(name: &str) -> io::Result<PathBuf> {
         #[cfg(windows)]
         let dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         #[cfg(not(windows))]
         let dir = std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share"));
         dir.filter(|d| d.is_absolute())
-            .map(|d| d.join("homectl"))
+            .map(|d| d.join(name))
             .ok_or_else(|| invalid("каталог данных неизвестен, задайте --data"))
     }
 
+    pub fn log_path(dir: &Path) -> PathBuf {
+        dir.join("agent.log")
+    }
+
+    /// Всё, что агент создаёт в каталоге данных: удаление не трогает чужого.
+    pub fn files(dir: &Path) -> Vec<PathBuf> {
+        let names = [KEY, CONFIG, STATUS, VERSIONS];
+        let tmp = names.iter().map(|n| dir.join(format!("{n}.tmp")));
+        let logs = [Self::log_path(dir), dir.join("agent.old")];
+        let names = names.iter().chain(&[LOCK]).map(|n| dir.join(n));
+        names.chain(tmp).chain(logs).collect()
+    }
+
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.dir
     }
 
     pub fn modules(&self) -> PathBuf {
-        self.0.join("modules")
+        self.modules.clone()
     }
 
     /// Второй агент с тем же ключом отбирал бы соединение у первого. `None`: уже запущен.
@@ -83,7 +141,7 @@ impl Data {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.0.join(LOCK))?;
+            .open(self.dir.join(LOCK))?;
         match f.try_lock() {
             Ok(()) => Ok(Some(f)),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -91,9 +149,22 @@ impl Data {
         }
     }
 
+    /// Как `lock`, но ничего не создаёт.
+    pub fn is_running(&self) -> io::Result<bool> {
+        match File::open(self.dir.join(LOCK)) {
+            Ok(f) => match f.try_lock_shared() {
+                Ok(()) => Ok(false),
+                Err(fs::TryLockError::WouldBlock) => Ok(true),
+                Err(fs::TryLockError::Error(e)) => Err(e),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Ключ машины; создаётся при первом запуске. Испорченный не заменяется молча.
     pub fn key(&self) -> io::Result<[u8; 32]> {
-        match read_small(&self.0.join(KEY)) {
+        match read_small(&self.dir.join(KEY)) {
             Ok(text) => {
                 endpoint::decode_key(&text).ok_or_else(|| invalid("файл agent.key испорчен"))
             }
@@ -109,7 +180,7 @@ impl Data {
     }
 
     pub fn config(&self) -> io::Result<Config> {
-        match read_small(&self.0.join(CONFIG)) {
+        match read_small(&self.dir.join(CONFIG)) {
             Ok(text) => serde_json::from_str(&text)
                 .map_err(|e| invalid(format!("config.json: строка {}", e.line()))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
@@ -121,8 +192,16 @@ impl Data {
         self.write(CONFIG, &serde_json::to_vec_pretty(c)?)
     }
 
+    /// Стирает использованный токен. Конфиг читается заново: пока агент ждал связи,
+    /// владелец мог его поправить.
+    pub fn forget_token(&self) -> io::Result<()> {
+        let mut c = self.config()?;
+        c.enroll_token = None;
+        self.save_config(&c)
+    }
+
     pub fn config_sha256(&self) -> String {
-        fs::read(self.0.join(CONFIG)).map_or(String::new(), |b| sha256_hex(&b))
+        fs::read(self.dir.join(CONFIG)).map_or(String::new(), |b| sha256_hex(&b))
     }
 
     /// Новая регистрация: новый ключ, адреса и токен. Локальные запреты сохраняются.
@@ -136,48 +215,76 @@ impl Data {
         }
         self.new_key()?;
         config.endpoints = endpoints;
+        config.previous_endpoints = None;
         config.enroll_token = Some(token);
         config.enrolled_with = mark;
         self.save_config(&config)?;
         Ok(true)
     }
 
+    /// Наибольшие ставившиеся версии модулей. Испорченный файл это отказ, а не «ограничений нет».
+    fn versions(&self) -> io::Result<BTreeMap<String, String>> {
+        match read_small(&self.dir.join(VERSIONS)) {
+            Ok(text) => Ok(serde_json::from_str(&text)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn top_version(&self, module: &str) -> io::Result<Option<Version>> {
+        let v = self.versions()?;
+        let parse = |t: &String| t.parse().map_err(|_| invalid(format!("версия {module}")));
+        v.get(module).map(parse).transpose()
+    }
+
+    pub fn raise_version(&self, module: &str, version: &Version) -> io::Result<()> {
+        let _one = VERSIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if self.top_version(module)?.is_some_and(|top| top >= *version) {
+            return Ok(());
+        }
+        let mut v = self.versions()?;
+        v.insert(module.into(), version.to_string());
+        self.write(VERSIONS, &serde_json::to_vec_pretty(&v)?)
+    }
+
     pub fn status(&self) -> Option<Status> {
-        serde_json::from_str(&read_small(&self.0.join(STATUS)).ok()?).ok()
+        serde_json::from_str(&read_small(&self.dir.join(STATUS)).ok()?).ok()
     }
 
     pub fn save_status(&self, s: &Status) -> io::Result<()> {
-        self.write(STATUS, &serde_json::to_vec(s)?)
+        // Без fsync: пишется при каждом обрыве, а потерять его не жалко.
+        write_file(&self.dir, STATUS, &serde_json::to_vec(s)?, false)
+    }
+
+    pub fn forget_status(&self) {
+        let _ = fs::remove_file(self.dir.join(STATUS));
     }
 
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        let tmp = self.0.join(format!("{name}.tmp"));
-        let _ = fs::remove_file(&tmp);
-        let mut open = OpenOptions::new();
-        open.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-        let mut f = open.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, self.0.join(name))?;
-        #[cfg(unix)]
-        File::open(&self.0)?.sync_all()?;
-        Ok(())
+        write_file(&self.dir, name, bytes, true)
     }
 }
 
-/// На Windows доступ даёт родитель: `%LOCALAPPDATA%` закрыт от других пользователей.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    if dir.is_dir() {
-        return Ok(());
-    }
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut b = fs::DirBuilder::new();
+/// Доступен только владельцу. На диске всегда либо старое содержимое, либо новое целиком.
+pub fn write_file(dir: &Path, name: &str, bytes: &[u8], sync: bool) -> io::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let _ = fs::remove_file(&tmp);
+    let mut open = OpenOptions::new();
+    open.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.recursive(true).create(dir)
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let mut f = open.open(&tmp)?;
+    f.write_all(bytes)?;
+    if sync {
+        f.sync_all()?;
+    }
+    drop(f);
+    fs::rename(&tmp, dir.join(name))?;
+    #[cfg(unix)]
+    if sync {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub fn read_small(path: &Path) -> io::Result<String> {

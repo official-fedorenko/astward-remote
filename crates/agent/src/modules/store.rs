@@ -103,21 +103,37 @@ pub fn install(s: &Shared, args: &Value, cancelled: &Cancelled) -> Result<Value,
             return Ok(json!({"name": name, "version": version, "changed": false}));
         }
     }
+    // Иначе старую версию с дырой ставили бы, сначала удалив новую.
+    if let Some(top) = s
+        .data
+        .top_version(&name)
+        .map_err(internal("versions.json"))?
+    {
+        if m.version < top {
+            let text = format!("уже ставилась версия {top}; разрешить старую можно только на самой машине, в versions.json");
+            return Err(bad(text));
+        }
+    }
 
     let new = s.dir.join(format!("{NEW}{name}"));
     let result = fetch(s, &m, text, signature.as_deref(), &new, cancelled).and_then(|()| {
         // Последняя проверка тем же кодом, что и при запуске агента.
-        Installed::open(&new, &name).map_err(internal("проверка"))?;
+        let checked = Installed::open(&new, &name).map_err(internal("проверка"))?;
         if cancelled.is_set() {
             return Err(fail("internal", "отменено"));
         }
-        replace(&s.dir, &name, Some(&new))
+        replace(&s.dir, &name, Some(&new))?;
+        Ok(checked.moved(s.dir.join(&name)))
     });
-    if let Err(e) = result {
+    let installed = result.inspect_err(|_| {
         let _ = fs::remove_dir_all(&new);
-        return Err(e);
+    })?;
+    s.set(&name, Some(installed));
+    s.transfers.ask(Ask::Modules);
+    // Не вышло сейчас: удаление модуля запишет версию или откажет.
+    if let Err(e) = s.data.raise_version(&name, &m.version) {
+        log!("версия модуля {name} не записана: {e}");
     }
-    announce(s);
     log!("модуль {name} {version} установлен");
     Ok(json!({"name": name, "version": version, "changed": true}))
 }
@@ -176,8 +192,13 @@ pub fn remove(s: &Shared, args: &Value, _: &Cancelled) -> Result<Value, TaskErro
     if !s.dir.join(name).is_dir() {
         return Err(fail("unknown_module", name));
     }
+    if let Some(m) = s.installed().get(name).cloned() {
+        let saved = s.data.raise_version(name, &m.manifest.version);
+        saved.map_err(internal("versions.json"))?;
+    }
     replace(&s.dir, name, None)?;
-    announce(s);
+    s.set(name, None);
+    s.transfers.ask(Ask::Modules);
     log!("модуль {name} удалён");
     Ok(Value::Null)
 }
@@ -227,9 +248,4 @@ fn rename(from: &Path, to: &Path) -> Result<(), TaskError> {
             Err(e) => return Err(internal("замена модуля")(e)),
         }
     }
-}
-
-fn announce(s: &Shared) {
-    s.rescan();
-    s.transfers.ask(Ask::Modules);
 }

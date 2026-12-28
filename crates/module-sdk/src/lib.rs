@@ -24,13 +24,13 @@ pub use serde_json::{json, Value};
 use line::{bad, data_line, decode_data, read_line};
 use serde::Deserialize;
 use std::{
+    collections::VecDeque,
     io::{self, BufRead, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
-        Arc, Mutex,
+        Arc, Condvar, Mutex, MutexGuard,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Версия протокола модулей.
@@ -79,6 +79,9 @@ enum Wire {
 }
 
 /// Признак отмены; дешёвый, можно проверять в цикле и раздавать потокам.
+///
+/// Отмену читает отдельный поток из общего входа. Если модуль получает входные данные и не
+/// разбирает их, накопив 256 КиБ, поток встанет и отмену не увидит.
 #[derive(Clone, Default)]
 pub struct CancelFlag(Arc<AtomicBool>);
 
@@ -93,23 +96,19 @@ impl CancelFlag {
 
 /// Вход модуля. Если его не читать, агент перестанет присылать данные.
 pub struct Inputs {
-    rx: Receiver<Input>,
+    queue: Arc<Queue>,
     cancel: CancelFlag,
 }
 
 impl Inputs {
     /// Ждёт следующее сообщение. После отмены всегда `Cancel`.
     pub fn recv(&self) -> Input {
-        self.rx.recv().unwrap_or(Input::Cancel)
+        self.queue.pop(None).unwrap_or(Input::Cancel)
     }
 
     /// `None`: за это время ничего не пришло.
     pub fn recv_timeout(&self, wait: Duration) -> Option<Input> {
-        match self.rx.recv_timeout(wait) {
-            Ok(i) => Some(i),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => Some(Input::Cancel),
-        }
+        self.queue.pop(Some(Instant::now() + wait))
     }
 
     pub fn cancelled(&self) -> bool {
@@ -118,6 +117,91 @@ impl Inputs {
 
     pub fn cancel_flag(&self) -> CancelFlag {
         self.cancel.clone()
+    }
+}
+
+impl Drop for Inputs {
+    fn drop(&mut self) {
+        // Читать больше некому: поток чтения идёт дальше ради отмены.
+        let mut s = self.queue.lock();
+        s.abandoned = true;
+        s.items.clear();
+        self.queue.changed.notify_all();
+    }
+}
+
+/// Столько же, сколько окно сервера: лишнее остаётся в канале, и агент это видит.
+const MAX_QUEUE: usize = 256 * 1024;
+
+#[derive(Default)]
+struct Queue {
+    state: Mutex<QueueState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct QueueState {
+    items: VecDeque<Input>,
+    bytes: usize,
+    cancelled: bool,
+    abandoned: bool,
+}
+
+fn weight(i: &Input) -> usize {
+    // Запас на саму запись: пустые события тоже занимают место.
+    64 + match i {
+        Input::Data(d) => d.len(),
+        Input::Event { name, data } => name.len() + data.to_string().len(),
+        Input::Eof | Input::Cancel => 0,
+    }
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push(&self, item: Input) {
+        let mut s = self.lock();
+        while s.bytes >= MAX_QUEUE && !s.abandoned && item != Input::Cancel {
+            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        if s.abandoned {
+            return;
+        }
+        if item == Input::Cancel {
+            s.cancelled = true;
+        } else {
+            s.bytes += weight(&item);
+            s.items.push_back(item);
+        }
+        self.changed.notify_all();
+    }
+
+    /// `None`: срок вышел.
+    fn pop(&self, until: Option<Instant>) -> Option<Input> {
+        let mut s = self.lock();
+        loop {
+            if let Some(i) = s.items.pop_front() {
+                s.bytes -= weight(&i);
+                self.changed.notify_all();
+                return Some(i);
+            }
+            if s.cancelled {
+                return Some(Input::Cancel);
+            }
+            s = match until {
+                None => self.changed.wait(s).unwrap_or_else(|e| e.into_inner()),
+                Some(t) => {
+                    let left = t.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    let r = self.changed.wait_timeout(s, left);
+                    r.unwrap_or_else(|e| e.into_inner()).0
+                }
+            };
+        }
     }
 }
 
@@ -202,6 +286,13 @@ impl Out {
         self.json(&json!({"t": "event", "name": name, "data": data}))
     }
 
+    /// Сообщает агенту о сессии открытого терминала: её процессы вне группы модуля, и если
+    /// модуль погибнет, завершит их агент. Звать сразу после запуска оболочки.
+    #[cfg(target_os = "linux")]
+    pub fn session(&self, id: i32) -> io::Result<()> {
+        self.json(&json!({"t": "session", "id": id}))
+    }
+
     fn done(&self, d: &Done) -> io::Result<()> {
         if serde_json::to_vec(&d.result)?.len() > MAX_RESULT {
             return self.fail(&Fail::internal("result больше 32 КиБ"));
@@ -241,6 +332,7 @@ fn check_stream(stream: u8) -> io::Result<()> {
 /// Точка входа модуля: читает `start`, вызывает `f`, шлёт `done`/`fail` и завершает процесс.
 pub fn run(f: impl FnOnce(Task, Inputs, &Out) -> Result<Done, Fail>) -> ! {
     keep_stdio_private();
+    only_system_dlls();
     let out = Out::new(io::stdout());
     let ok = serve(io::BufReader::new(io::stdin()), &out, f);
     std::process::exit(if ok { 0 } else { 1 })
@@ -265,11 +357,10 @@ pub fn serve(
         }
     };
     let cancel = CancelFlag::default();
-    // Небольшая очередь: лишнее остаётся в канале, и агент это видит.
-    let (tx, rx) = sync_channel(4);
-    let flag = cancel.clone();
-    std::thread::spawn(move || read_inputs(input, buf, tx, flag));
-    match f(task, Inputs { rx, cancel }, out) {
+    let queue = Arc::new(Queue::default());
+    let (to, flag) = (queue.clone(), cancel.clone());
+    std::thread::spawn(move || read_inputs(input, buf, &to, flag));
+    match f(task, Inputs { queue, cancel }, out) {
         Ok(done) => out.done(&done),
         Err(fail) => out.fail(&fail),
     }
@@ -283,7 +374,7 @@ fn next(r: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<Option<Wire>> {
     Ok(Some(serde_json::from_slice(buf)?))
 }
 
-fn read_inputs(mut r: impl BufRead, mut buf: Vec<u8>, tx: SyncSender<Input>, cancel: CancelFlag) {
+fn read_inputs(mut r: impl BufRead, mut buf: Vec<u8>, to: &Queue, cancel: CancelFlag) {
     loop {
         let item = match next(&mut r, &mut buf) {
             Ok(Some(Wire::Data { b64 })) => match decode_data(&b64) {
@@ -299,8 +390,7 @@ fn read_inputs(mut r: impl BufRead, mut buf: Vec<u8>, tx: SyncSender<Input>, can
         if last {
             cancel.set();
         }
-        // Приёмника может уже не быть, но признак отмены ещё нужен.
-        let _ = tx.send(item);
+        to.push(item);
         if last {
             return;
         }
@@ -309,7 +399,7 @@ fn read_inputs(mut r: impl BufRead, mut buf: Vec<u8>, tx: SyncSender<Input>, can
 
 /// Иначе процессы, запущенные модулем, унаследуют каналы агента и будут держать их открытыми.
 #[cfg(windows)]
-fn keep_stdio_private() {
+pub fn keep_stdio_private() {
     use std::os::windows::io::AsRawHandle;
     #[link(name = "kernel32")]
     extern "system" {
@@ -327,7 +417,24 @@ fn keep_stdio_private() {
 }
 
 #[cfg(not(windows))]
-fn keep_stdio_private() {}
+pub fn keep_stdio_private() {}
+
+/// Библиотеки, которые грузятся по ходу работы, искать только в system32, а не рядом с
+/// модулем и не в текущем каталоге. Те, что нужны при запуске, система ищет раньше: от
+/// подмены там защищают права на каталог.
+#[cfg(windows)]
+pub fn only_system_dlls() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetDefaultDllDirectories(flags: u32) -> i32;
+    }
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    // SAFETY: без указателей; ошибка оставляет обычный поиск.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
+
+#[cfg(not(windows))]
+pub fn only_system_dlls() {}
 
 #[cfg(test)]
 mod tests {

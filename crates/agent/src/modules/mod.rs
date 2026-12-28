@@ -3,17 +3,29 @@
 mod core;
 mod external;
 mod installed;
+mod launch;
+mod pipe;
 mod store;
 mod tree;
+mod user;
 mod wol;
 
-use crate::{log, net::Notifier, state::Config, transfer::Transfers};
+use crate::{
+    log,
+    net::Notifier,
+    state::{Config, Data},
+    transfer::Transfers,
+};
 use homectl_proto::{msg::ModuleInfo, Module, ModuleEvent, Task, TaskError, TaskHandle};
 use installed::Installed;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{mpsc::SyncSender, Arc, RwLock, RwLockReadGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::SyncSender,
+        Arc, Mutex, RwLock, RwLockReadGuard,
+    },
     thread,
 };
 
@@ -30,11 +42,24 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     b.stack_size(256 * 1024).spawn(f).map(drop)
 }
 
+/// Что сделать агенту, когда ответ на задачу уйдёт.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum After {
+    Uninstall,
+    /// Новые адреса уже в конфиге.
+    Reconfigure,
+}
+
 /// Общее для реестра и `core`: установленные модули и локальные запреты.
 struct Shared {
     dir: PathBuf,
+    data: Data,
+    /// Запущен службой или автозапуском, а не `-run`.
+    is_installed: AtomicBool,
+    after: Mutex<Option<After>>,
     disabled: Vec<String>,
     allow_unsigned: bool,
+    run_user: Option<String>,
     notifier: Arc<Notifier>,
     transfers: Arc<Transfers>,
     installed: RwLock<BTreeMap<String, Arc<Installed>>>,
@@ -49,17 +74,13 @@ impl Shared {
         self.installed.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn rescan(&self) {
-        let mut found = BTreeMap::new();
-        for name in installed::names(&self.dir) {
-            match Installed::open(&self.dir.join(&name), &name) {
-                Ok(m) => {
-                    found.insert(name, Arc::new(m));
-                }
-                Err(e) => log!("модуль {name} пропущен: {e}"),
-            }
-        }
-        *self.installed.write().unwrap_or_else(|e| e.into_inner()) = found;
+    /// Меняет запись только одного модуля: остальные могут ставиться в это же время.
+    fn set(&self, name: &str, m: Option<Installed>) {
+        let mut list = self.installed.write().unwrap_or_else(|e| e.into_inner());
+        match m {
+            Some(m) => list.insert(name.into(), Arc::new(m)),
+            None => list.remove(name),
+        };
     }
 
     /// Локальный запрет сервер переопределить не может.
@@ -82,23 +103,45 @@ pub struct Registry {
 
 impl Registry {
     pub fn load(
-        dir: PathBuf,
+        data: &Data,
         config: &Config,
         notifier: &Arc<Notifier>,
         transfers: &Arc<Transfers>,
     ) -> Self {
         let shared = Arc::new(Shared {
-            dir,
+            dir: data.modules(),
+            data: data.clone(),
+            is_installed: AtomicBool::new(false),
+            after: Mutex::default(),
             disabled: config.disabled_modules.clone(),
             allow_unsigned: config.allow_unsigned_modules,
+            run_user: config.run_user.clone(),
             notifier: notifier.clone(),
             transfers: transfers.clone(),
             installed: RwLock::default(),
         });
         store::recover(&shared.dir);
-        shared.rescan();
+        for name in installed::names(&shared.dir) {
+            match Installed::open(&shared.dir.join(&name), &name) {
+                Ok(m) => shared.set(&name, Some(m)),
+                Err(e) => log!("модуль {name} пропущен: {e}"),
+            }
+        }
         let core = core::Core::new(shared.clone());
         Self { shared, core }
+    }
+
+    pub fn set_installed(&self) {
+        self.shared.is_installed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn after(&self) -> Option<After> {
+        *self.shared.after.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn take_after(&self) -> Option<After> {
+        let mut a = self.shared.after.lock().unwrap_or_else(|e| e.into_inner());
+        a.take()
     }
 
     pub fn infos(&self) -> Vec<ModuleInfo> {
@@ -116,6 +159,12 @@ impl Registry {
         let installed = self.shared.installed();
         let m = installed.get(name)?;
         Some((m.text.clone(), m.signature.clone()))
+    }
+
+    /// Есть ли от чьего имени выполнять `run_as=user`.
+    pub fn has_user(&self) -> bool {
+        let find = || user::User::find(self.shared.run_user.as_deref());
+        !crate::sysinfo::privileged() || find().is_ok_and(|u| u.is_some())
     }
 
     pub fn start(
@@ -137,6 +186,6 @@ impl Registry {
             return Err(fail("unknown_module", log::clean(module, 64)));
         };
         s.check_policy(module, m.signed)?;
-        external::External::new(m, s.notifier.clone()).start(task, out)
+        external::External::new(m, s.notifier.clone(), s.run_user.clone()).start(task, out)
     }
 }

@@ -4,7 +4,7 @@ use crate::{
     endpoint::{self, Endpoint},
     link::{Greeting, Link},
     log,
-    modules::Registry,
+    modules::{After, Registry},
     net::{self, Notifier},
     session::{self, random_up_to},
     state::{Config, Data, Status},
@@ -27,6 +27,8 @@ use std::{
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Сколько ждать `welcome` по новым адресам.
+const TRIAL: Duration = Duration::from_secs(120);
 const HOUR: Duration = Duration::from_secs(3600);
 /// Соединение короче этого не сбрасывает паузу: сервер может рвать сразу после `welcome`.
 const STABLE: Duration = Duration::from_secs(10);
@@ -39,10 +41,21 @@ pub struct Agent {
     notifier: Arc<Notifier>,
     transfers: Arc<Transfers>,
     stop: Arc<AtomicBool>,
+    last_state: String,
+    /// Новые адреса на испытании до этого срока.
+    trial: Option<Instant>,
     /// Первая пауза переподключения; тесты её уменьшают.
     pub backoff_min: Duration,
     /// Интерактивная задача без ввода и вывода; тесты уменьшают.
     pub idle_limit: Duration,
+    pub trial_limit: Duration,
+}
+
+/// Почему агент закончил работу.
+#[derive(Debug, PartialEq)]
+pub enum Exit {
+    Stopped,
+    Uninstall,
 }
 
 /// Останавливает агента из другого потока.
@@ -71,7 +84,7 @@ impl Agent {
         let key = data.key()?;
         let notifier = Arc::new(Notifier::new()?);
         let transfers = Arc::new(Transfers::new(notifier.clone()));
-        let registry = Registry::load(data.modules(), &config, &notifier, &transfers);
+        let registry = Registry::load(&data, &config, &notifier, &transfers);
         Ok(Self {
             data,
             config,
@@ -80,9 +93,16 @@ impl Agent {
             notifier,
             transfers,
             stop: Arc::default(),
+            last_state: String::new(),
+            trial: None,
             backoff_min: Duration::from_secs(1),
             idle_limit: Duration::from_secs(30 * 60),
+            trial_limit: TRIAL,
         })
+    }
+
+    pub fn set_installed(&self) {
+        self.registry.set_installed();
     }
 
     pub fn stopper(&self) -> Stopper {
@@ -94,10 +114,28 @@ impl Agent {
     }
 
     /// Работает, пока не остановят.
-    pub fn run(&mut self) {
+    pub fn run(&mut self) -> Exit {
         let mut backoff = self.backoff_min;
+        if self.config.previous_endpoints.is_some() {
+            self.trial = Some(Instant::now() + self.trial_limit);
+        }
         while !self.stopped() {
-            let pause = match self.round() {
+            if self.trial.is_some_and(|t| Instant::now() >= t) {
+                self.end_trial(false);
+                backoff = self.backoff_min;
+            }
+            let attempt = self.round();
+            match self.registry.take_after() {
+                Some(After::Uninstall) => return Exit::Uninstall,
+                Some(After::Reconfigure) => {
+                    self.reload();
+                    self.trial = Some(Instant::now() + self.trial_limit);
+                    backoff = self.backoff_min;
+                    continue;
+                }
+                None => {}
+            }
+            let pause = match attempt {
                 Some(Attempt::Closed(lasted, _)) if lasted >= STABLE => {
                     backoff = self.backoff_min;
                     None
@@ -110,8 +148,40 @@ impl Agent {
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 p
             });
-            self.sleep(pause);
+            let left = self
+                .trial
+                .map(|t| t.saturating_duration_since(Instant::now()));
+            self.sleep(left.map_or(pause, |l| pause.min(l)));
         }
+        Exit::Stopped
+    }
+
+    fn reload(&mut self) {
+        match self.data.config() {
+            Ok(mut c) => {
+                c.endpoints.sort_by_key(|e| e.priority);
+                self.config.endpoints = c.endpoints;
+            }
+            Err(e) => log!("новые адреса не прочитаны: {e}"),
+        }
+    }
+
+    /// Прежние адреса забываются или, если новые не подошли, возвращаются.
+    fn end_trial(&mut self, ok: bool) {
+        self.trial = None;
+        let r = self.data.config().and_then(|mut c| {
+            let previous = c.previous_endpoints.take();
+            if let Some(list) = previous.filter(|_| !ok) {
+                c.endpoints = list;
+            }
+            self.data.save_config(&c)
+        });
+        match r {
+            Ok(()) if ok => log!("новые адреса сервера приняты"),
+            Ok(()) => log!("по новым адресам связи нет, возвращены прежние"),
+            Err(e) => log!("адреса не сохранены: {e}"),
+        }
+        self.reload();
     }
 
     fn sleep(&self, pause: Duration) {
@@ -129,10 +199,14 @@ impl Agent {
     /// поэтому после отказа остальные не пробуются.
     fn round(&mut self) -> Option<Attempt> {
         for ep in self.config.endpoints.clone() {
-            if self.stopped() {
+            let late = self.trial.is_some_and(|t| Instant::now() >= t);
+            if self.stopped() || late {
                 return None;
             }
-            self.status("connecting", &ep, String::new());
+            // Без связи `connecting` чередовался бы с `offline` в каждом круге.
+            if self.last_state != "offline" {
+                self.status("connecting", &ep, String::new());
+            }
             let attempt = self.attempt(&ep);
             match &attempt {
                 Attempt::Closed(_, e) => {
@@ -177,9 +251,12 @@ impl Agent {
             Err(e) => return Attempt::Failed(e),
         }
         if self.config.enroll_token.take().is_some() {
-            if let Err(e) = self.data.save_config(&self.config) {
+            if let Err(e) = self.data.forget_token() {
                 log!("токен регистрации не стёрт: {e}");
             }
+        }
+        if self.trial.is_some() {
+            self.end_trial(true);
         }
         log!("{}: на связи", ep.url);
         self.status("online", ep, String::new());
@@ -212,8 +289,7 @@ impl Agent {
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
             privileged: sysinfo::privileged(),
-            // В консольном режиме агент сам работает в сессии пользователя.
-            user_session: true,
+            user_session: self.registry.has_user(),
             net: sysinfo::net(),
             modules: self.registry.infos(),
             meta: sysinfo::meta(self.data.config_sha256()),
@@ -221,7 +297,8 @@ impl Agent {
         }
     }
 
-    fn status(&self, state: &str, ep: &Endpoint, detail: String) {
+    fn status(&mut self, state: &str, ep: &Endpoint, detail: String) {
+        self.last_state = state.into();
         let since = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());

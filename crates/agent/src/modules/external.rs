@@ -1,6 +1,14 @@
 //! Запуск внешнего модуля: процесс, протокол stdin/stdout и окна (docs/plugins.md).
 
-use super::{fail, installed::Installed, spawn, tree::Tree};
+use super::{
+    fail,
+    installed::Installed,
+    launch::launch,
+    pipe::{Gate, Output},
+    spawn,
+    tree::Tree,
+    user::User,
+};
 use crate::{log, net::Notifier};
 use homectl_module_sdk::{
     line::{data_line, decode_data, read_line},
@@ -13,10 +21,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
+    fs::File,
     io::{self, BufRead, BufReader, Read, Write},
-    process::{ChildStderr, ChildStdin, ChildStdout, Stdio},
     sync::{
-        mpsc::{sync_channel, SyncSender},
+        mpsc::{channel, sync_channel, RecvTimeoutError, SyncSender},
         Arc, Condvar, Mutex, MutexGuard,
     },
     time::Duration,
@@ -24,19 +32,27 @@ use std::{
 
 const MAX_WINDOW: u64 = 16 * 1024 * 1024;
 const MAX_STDERR: usize = 64 * 1024;
-/// Событий без данных в очереди к модулю; объём данных ограничен окном.
-const MAX_EVENTS: usize = 256;
+/// Событий в очереди к модулю, в байтах; объём данных ограничен окном.
+const MAX_EVENTS: usize = 256 * 1024;
+/// Модуль вышел, а его вывод держит открытым потомок: сколько ждать остаток.
+const DRAIN: Duration = Duration::from_secs(1);
 
 pub struct External {
     installed: Arc<Installed>,
     notifier: Arc<Notifier>,
+    run_user: Option<String>,
 }
 
 impl External {
-    pub fn new(installed: Arc<Installed>, notifier: Arc<Notifier>) -> Self {
+    pub fn new(
+        installed: Arc<Installed>,
+        notifier: Arc<Notifier>,
+        run_user: Option<String>,
+    ) -> Self {
         Self {
             installed,
             notifier,
+            run_user,
         }
     }
 }
@@ -45,6 +61,8 @@ enum Item {
     Data(Vec<u8>),
     /// Готовая строка без `\n`.
     Line(Vec<u8>),
+    /// Тоже строка, но сервер может прислать таких сколько угодно.
+    Event(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -52,6 +70,7 @@ struct State {
     /// Остаток окна по потокам; потока нет в таблице, пока он не начат.
     windows: HashMap<u8, u64>,
     input: VecDeque<Item>,
+    /// Байт в `Item::Event`.
     events: usize,
     /// Модуль больше не читает stdin.
     input_dead: bool,
@@ -169,12 +188,14 @@ impl TaskHandle for Handle {
         let data: Value = serde_json::from_str(data)?;
         let line = serde_json::to_vec(&json!({"t": "event", "name": name, "data": data}))?;
         let mut s = self.0.lock();
-        if line.len() > MAX_LINE || s.events >= MAX_EVENTS {
+        if line.len() > MAX_LINE || s.events + line.len() > MAX_EVENTS {
             return Err(io::ErrorKind::QuotaExceeded.into());
         }
-        s.events += 1;
-        drop(s);
-        self.0.push_line(line, false);
+        if !s.closed && !s.input_dead {
+            s.events += line.len();
+            s.input.push_back(Item::Event(line));
+            self.0.changed.notify_all();
+        }
         Ok(())
     }
 
@@ -226,10 +247,15 @@ impl Module for External {
             state: Mutex::default(),
             changed: Condvar::new(),
         });
+        // Свои повышенные права под видом `user` не выдаются: такая задача могла пройти
+        // без подтверждения.
+        let switch = matches!(task.run_as, RunAs::User) && crate::sysinfo::privileged();
+        let run_user = self.run_user.clone();
         // Сверка хеша и запуск процесса занимают десятки миллисекунд: не в потоке соединения.
         let (installed, worker) = (self.installed.clone(), shared.clone());
         spawn("module", move || {
-            let result = execute(&installed, &worker, start);
+            let result = find_user(switch, run_user.as_deref())
+                .and_then(|user| execute(&installed, &worker, start, user));
             worker.close();
             let id = worker.id;
             worker.emit(ModuleEvent::Done { id, result });
@@ -241,51 +267,60 @@ impl Module for External {
 
 type Outcome = Result<(i32, Option<String>), TaskError>;
 
+fn find_user(switch: bool, name: Option<&str>) -> Result<Option<User>, TaskError> {
+    if !switch {
+        return Ok(None);
+    }
+    match User::find(name) {
+        Ok(Some(u)) => Ok(Some(u)),
+        Ok(None) => Err(fail("no_user_session", "нет пользователя для run_as=user")),
+        Err(e) => Err(fail("no_user_session", e.to_string())),
+    }
+}
+
 /// Поток читателя stdout: живёт всю задачу.
-fn execute(m: &Installed, shared: &Arc<Shared>, start: Vec<u8>) -> Outcome {
+fn execute(m: &Installed, shared: &Arc<Shared>, start: Vec<u8>, user: Option<User>) -> Outcome {
     let internal = |what: &str, e: io::Error| fail("internal", format!("{what}: {e}"));
-    let (mut cmd, verified) = m.command().map_err(|e| internal("модуль", e))?;
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    Tree::prepare(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| internal("запуск модуля", e))?;
-    drop(verified);
-    let tree = match Tree::attach(&child) {
-        Ok(t) => Arc::new(t),
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(internal("задание Windows", e));
-        }
-    };
-    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let gate = Arc::new(Gate::new().map_err(|e| internal("канал", e))?);
+    let mut s = launch(m, user.as_ref()).map_err(|e| internal("запуск модуля", e))?;
+    let tree = Arc::new(s.tree);
     {
-        let mut s = shared.lock();
-        if s.closed {
+        let mut state = shared.lock();
+        if state.closed {
             tree.kill();
         } else {
-            s.tree = Some(tree.clone());
+            state.tree = Some(tree.clone());
         }
     }
     let (code_tx, code_rx) = sync_channel(1);
+    // Отправителя держат читатели: их конец виден как обрыв.
+    let (reading, readers) = channel::<()>();
+    let (stdout, stderr) = (Output::new(s.stdout, &gate), Output::new(s.stderr, &gate));
     let waiter = tree.clone();
     if let Err(e) = spawn("module-wait", move || {
-        let _ = code_tx.send(waiter.wait(&mut child));
+        let _ = code_tx.send(waiter.wait(&mut s.child));
+        if readers.recv_timeout(DRAIN) == Err(RecvTimeoutError::Timeout) {
+            gate.close();
+        }
     }) {
         tree.kill();
         return Err(internal("поток", e));
     }
-    let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
-        return Err(fail("internal", "нет каналов модуля"));
-    };
-    let writer = shared.clone();
+    let (writer, stdin) = (shared.clone(), s.stdin);
     let label = format!("{} #{}", m.manifest.name, shared.id);
+    let logging = reading.clone();
     spawn("module-in", move || write_input(&writer, stdin, start))
-        .and_then(|()| spawn("module-err", move || log_stderr(&label, stderr)))
+        .and_then(|()| {
+            spawn("module-err", move || {
+                log_stderr(&label, stderr);
+                drop(logging);
+            })
+        })
         .map_err(|e| internal("поток", e))?;
 
-    read_output(shared, stdout).unwrap_or_else(|reason| {
+    let result = read_output(shared, stdout);
+    drop(reading);
+    result.unwrap_or_else(|reason| {
         let code = code_rx.recv_timeout(Duration::from_millis(500)).ok();
         let code = code
             .flatten()
@@ -309,6 +344,9 @@ enum Line {
         #[serde(default)]
         data: Value,
     },
+    Session {
+        id: i32,
+    },
     Done {
         #[serde(default)]
         exit_code: i32,
@@ -323,7 +361,7 @@ enum Line {
 }
 
 /// `Err`: модуль нарушил протокол или вышел без `done`/`fail`.
-fn read_output(shared: &Shared, stdout: ChildStdout) -> Result<Outcome, String> {
+fn read_output(shared: &Shared, stdout: Output) -> Result<Outcome, String> {
     let mut r = BufReader::with_capacity(MAX_LINE, stdout);
     let mut buf = Vec::new();
     let id = shared.id;
@@ -347,6 +385,11 @@ fn read_output(shared: &Shared, stdout: ChildStdout) -> Result<Outcome, String> 
                 name,
                 data_json: data.to_string(),
             }),
+            Line::Session { id } => {
+                let tree = shared.lock().tree.clone();
+                tree.iter().for_each(|t| t.add_session(id));
+                tree.is_some()
+            }
             Line::Done { exit_code, result } => {
                 let json = (!result.is_null()).then(|| result.to_string());
                 if json.as_ref().is_some_and(|j| j.len() > MAX_RESULT) {
@@ -368,7 +411,7 @@ fn clip(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-fn write_input(shared: &Shared, mut stdin: ChildStdin, start: Vec<u8>) {
+fn write_input(shared: &Shared, mut stdin: File, start: Vec<u8>) {
     let id = shared.id;
     // Мимо очереди: отмена могла прийти раньше, чем процесс запустился.
     let mut first = Some(Item::Line(start));
@@ -393,11 +436,12 @@ fn write_input(shared: &Shared, mut stdin: ChildStdin, start: Vec<u8>) {
                 l.push(b'\n');
                 (l, 0)
             }
+            Item::Event(mut l) => {
+                shared.lock().events -= l.len();
+                l.push(b'\n');
+                (l, 0)
+            }
         };
-        if bytes == 0 {
-            let mut s = shared.lock();
-            s.events = s.events.saturating_sub(1);
-        }
         let ok = stdin.write_all(&line).is_ok();
         line.clear();
         if !ok {
@@ -419,7 +463,7 @@ fn write_input(shared: &Shared, mut stdin: ChildStdin, start: Vec<u8>) {
     }
 }
 
-fn log_stderr(label: &str, stderr: ChildStderr) {
+fn log_stderr(label: &str, stderr: Output) {
     let mut r = BufReader::new(stderr);
     let mut left = MAX_STDERR;
     let mut buf = Vec::new();

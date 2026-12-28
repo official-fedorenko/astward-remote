@@ -203,13 +203,25 @@ impl Peer {
         args: Value,
         timeout_ms: Option<u64>,
     ) {
+        self.start_as(RunAsWire::User, id, module, action, args, timeout_ms);
+    }
+
+    pub fn start_as(
+        &mut self,
+        run_as: RunAsWire,
+        id: u64,
+        module: &str,
+        action: &str,
+        args: Value,
+        timeout_ms: Option<u64>,
+    ) {
         self.send(Control::Task(TaskMsg {
             id,
             module: module.into(),
             action: action.into(),
             args,
             timeout_ms,
-            run_as: RunAsWire::User,
+            run_as,
         }));
     }
 
@@ -235,6 +247,7 @@ impl Peer {
                     self.credit(id, stream, bytes.len() as u64);
                     f.streams.entry(stream).or_default().extend(bytes);
                 }
+                Msg::Control(Control::Accepted(a)) if a.id == id => {}
                 Msg::Control(Control::Eof(e)) if e.id == id => f.eofs.push(e.stream),
                 Msg::Control(Control::Event(e)) if e.id == id => f.events.push((e.name, e.data)),
                 Msg::Control(Control::Credit(c)) if c.id == id => f.credit += c.bytes,
@@ -297,7 +310,7 @@ impl TempDir {
         let n = N.fetch_add(1, Ordering::Relaxed);
         let name = format!("homectl-test-{}-{n}", std::process::id());
         let dir = std::env::temp_dir().join(name);
-        fs::create_dir_all(&dir).unwrap();
+        homectl_agent::access::create_dir(&dir, homectl_agent::access::Access::Private).unwrap();
         Self(dir)
     }
 
@@ -349,15 +362,17 @@ pub struct TestAgent {
 
 impl TestAgent {
     pub fn start(dir: &TempDir) -> Self {
-        Self::with_idle(dir, Duration::from_secs(1800))
+        Self::with(dir, |_| {})
     }
 
-    pub fn with_idle(dir: &TempDir, idle: Duration) -> Self {
+    pub fn with(dir: &TempDir, tune: impl FnOnce(&mut Agent)) -> Self {
         let mut agent = Agent::new(Data::open(dir.0.clone()).unwrap()).unwrap();
         agent.backoff_min = Duration::from_millis(20);
-        agent.idle_limit = idle;
+        tune(&mut agent);
         let stopper = agent.stopper();
-        let thread = Some(std::thread::spawn(move || agent.run()));
+        let thread = Some(std::thread::spawn(move || {
+            agent.run();
+        }));
         Self { stopper, thread }
     }
 }
@@ -396,6 +411,21 @@ pub fn alive(pid: u32) -> bool {
         CloseHandle(h);
         r == WAIT_TIMEOUT
     }
+}
+
+/// Только для процессов, которые запустил сам тест.
+pub fn kill(pid: u32) {
+    let pid = pid.to_string();
+    let mut c = if cfg!(windows) {
+        let mut c = std::process::Command::new("taskkill");
+        c.args(["/F", "/T", "/PID", &pid]);
+        c
+    } else {
+        let mut c = std::process::Command::new("kill");
+        c.args(["-9", &pid]);
+        c
+    };
+    assert!(c.output().unwrap().status.success());
 }
 
 pub fn assert_dies(pid: u32) {

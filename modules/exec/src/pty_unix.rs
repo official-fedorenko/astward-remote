@@ -79,6 +79,10 @@ impl Pty {
         Ok((Self { master, session }, reader, writer, child))
     }
 
+    pub fn session(&self) -> i32 {
+        self.session
+    }
+
     pub fn wait(&self, mut child: Child) -> i32 {
         child.wait().map_or(-1, platform::exit_code)
     }
