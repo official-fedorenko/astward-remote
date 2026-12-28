@@ -3,6 +3,11 @@ name = "homectl-server"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["xterm"]
+# Настоящий терминал в панели; без него остаётся простое поле.
+xterm = []
+
 [dependencies]
 homectl-proto.workspace = true
 homectl-noise.workspace = true
@@ -12,8 +17,11 @@ serde_json.workspace = true
 base64.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
-axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio", "ws"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "multipart", "query", "tokio", "ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
+# Оба уже есть внутри axum; напрямую нужны ради срока на чтение заголовков.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
@@ -26,4 +34,4 @@ snow = "0.10"
 [dev-dependencies]
 # Уже есть в дереве через axum; тестам нужен клиент.
 tokio-tungstenite = "0.28"
-tokio = { version = "1", features = ["io-util"] }
+homectl-manifest = { workspace = true, features = ["sign"] }

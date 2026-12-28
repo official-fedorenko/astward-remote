@@ -1,5 +1,11 @@
 use homectl_server::{enroll, init, start, Config, Enrolled, KdfParams, Res};
-use std::{collections::HashMap, io::BufRead, path::Path, process::ExitCode, time::Duration};
+use std::{
+    collections::HashMap,
+    io::{BufRead, Write},
+    path::Path,
+    process::ExitCode,
+    time::Duration,
+};
 
 const USAGE: &str = "\
 homectl-server init --data DIR
@@ -7,7 +13,8 @@ homectl-server init --data DIR
 homectl-server enroll --data DIR --name ИМЯ [--ttl-h 1..24] [--token-file ФАЙЛ]
     зарегистрировать машину; без --ttl-h токен живёт 15 минут
 homectl-server --data DIR [--panel 127.0.0.1:7080] [--agents 127.0.0.1:7081]
-    [--public-node-url wss://node.example.com/agent] [--public-panel-url https://panel.example.com]";
+    [--public-node-url wss://node.example.com/agent] [--public-panel-url https://panel.example.com]
+    [--max-file-gb 2] [--quota-gb 8]    предел одного файла и всех входных файлов (столько же на артефакты)";
 
 fn main() -> ExitCode {
     match run() {
@@ -75,6 +82,8 @@ fn run() -> Res<()> {
                 "--agents",
                 "--public-node-url",
                 "--public-panel-url",
+                "--max-file-gb",
+                "--quota-gb",
             ],
         )?),
     }
@@ -99,7 +108,16 @@ fn cmd_enroll(flags: &Flags) -> Res<()> {
         ttl,
         token,
     )? {
-        Enrolled::Connect(line) => println!("{line}"),
+        Enrolled::Connect { line, loopback } => {
+            if loopback {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "внимание: адрес в строке локальный, она подойдёт только этому компьютеру; \
+                     перезапустите сервер с --public-node-url"
+                );
+            }
+            println!("{line}")
+        }
         Enrolled::OwnToken { server_key } => {
             println!("Токен принят. Ключ сервера: {server_key}")
         }
@@ -115,6 +133,17 @@ fn serve(flags: &Flags) -> Res<()> {
     if let Some(v) = flags.0.get("--agents") {
         config.agents = v.parse().map_err(|e| format!("--agents: {e}"))?;
     }
+    for (flag, limit) in [
+        ("--max-file-gb", &mut config.limits.file),
+        ("--quota-gb", &mut config.limits.total),
+    ] {
+        if let Some(v) = flags.0.get(flag) {
+            *limit = match v.parse::<u64>() {
+                Ok(gb @ 1..=65536) => gb << 30,
+                _ => return Err(format!("{flag}: целое число от 1").into()),
+            };
+        }
+    }
     config.public_node_url = flags.0.get("--public-node-url").cloned();
     config.public_panel_url = flags.0.get("--public-panel-url").cloned();
     tokio::runtime::Builder::new_multi_thread()
@@ -122,9 +151,11 @@ fn serve(flags: &Flags) -> Res<()> {
         .build()?
         .block_on(async {
             let server = start(config).await?;
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "панель {}, агенты {}",
-                server.panel_addr, server.agents_addr
+                server.panel_addr,
+                server.agents_addr
             );
             stop_signal().await;
             server.stop().await;

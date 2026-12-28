@@ -840,6 +840,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "homectl-cli"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "native-tls",
+ "rustls",
+ "serde_json",
+ "sha2 0.11.3",
+ "webpki-roots",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "homectl-manifest"
 version = "0.1.0"
 dependencies = [

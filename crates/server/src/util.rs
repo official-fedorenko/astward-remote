@@ -7,7 +7,11 @@ use std::{
 };
 
 macro_rules! log {
-    ($($arg:tt)*) => { eprintln!("{}", format_args!($($arg)*)) };
+    ($($arg:tt)*) => {{
+        // Не `eprintln!`: он паникует, если читатель stderr ушёл, и уронил бы весь сервер.
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
 }
 pub(crate) use log;
 

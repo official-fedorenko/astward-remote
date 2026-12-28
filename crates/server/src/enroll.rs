@@ -2,7 +2,7 @@
 
 use crate::{
     db::{self, Audit},
-    init,
+    init, net,
     util::{now, random_token, sha256, valid_label},
     Res,
 };
@@ -20,7 +20,11 @@ const NODE_URL: &str = "node_url";
 /// Локальная регистрация с самого сервера, в том числе рядом с работающим процессом.
 pub enum Enrolled {
     /// Токен случайный: он есть только в этой строке.
-    Connect(String),
+    Connect {
+        line: String,
+        /// Адрес в строке ведёт на саму машину, где её откроют.
+        loopback: bool,
+    },
     /// Токен принёс вызывающий, повторять его в выводе нельзя.
     OwnToken { server_key: String },
 }
@@ -56,7 +60,14 @@ pub fn enroll(data: &Path, name: &str, ttl: Duration, token: Option<&str>) -> Re
             )?;
             let t = random_token()?;
             let connect = connect_string(&url, &key.public, &t);
-            (t, Enrolled::Connect(connect))
+            let loopback = net::is_loopback_url(&url);
+            (
+                t,
+                Enrolled::Connect {
+                    line: connect,
+                    loopback,
+                },
+            )
         }
     };
     let new = db::with_tx(&mut conn, |c| {

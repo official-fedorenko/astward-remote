@@ -155,7 +155,11 @@ async fn local_enroll_next_to_running_server() {
     let s = Server::new().await;
     let dir = &s.dir.0;
     let ttl = Duration::from_secs(3600);
-    let Ok(Enrolled::Connect(line)) = enroll(dir, "Ноутбук", ttl, None) else {
+    let Ok(Enrolled::Connect {
+        line,
+        loopback: true,
+    }) = enroll(dir, "Ноутбук", ttl, None)
+    else {
         panic!("нет строки подключения");
     };
     let line = decode_connect(&line);
@@ -207,5 +211,185 @@ async fn data_dir_and_restart() {
         let run = run_in(&dir.0, quick()).await;
         assert_eq!(run.server_key, STANDARD.encode(key.public));
         run.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn revoke_survives_lost_client() {
+    let s = Server::new().await;
+    let (mut agent, _, id) = s.machine("pc").await;
+    s.slow_down("UPDATE OF revoked_at ON machines");
+    s.abandoned("DELETE", &format!("/machines/{id}"), &[], b"")
+        .await;
+    agent.assert_closed().await;
+}
+
+#[tokio::test]
+async fn repeated_revoke_still_disconnects() {
+    let s = Server::new().await;
+    let (mut agent, _, id) = s.machine("pc").await;
+    s.db()
+        .execute("UPDATE machines SET revoked_at = 1", [])
+        .unwrap();
+    let r = s
+        .api("DELETE", &format!("/machines/{id}"), Value::Null)
+        .await;
+    assert_eq!(r.status, 404);
+    agent.assert_closed().await;
+}
+
+#[tokio::test]
+async fn flood_does_not_lock_owner_out() {
+    let dir = TempDir::new();
+    let slow = homectl_server::KdfParams::new(8 * 1024, 2, 1, None).unwrap();
+    let secret = init(&dir.0, PASSWORD, slow).unwrap().totp_secret;
+    let s = Server {
+        run: run_in(
+            &dir.0,
+            homectl_server::Timing {
+                login_delay: Duration::ZERO,
+                ..quick()
+            },
+        )
+        .await,
+        dir,
+        secret,
+        cookie: String::new(),
+    };
+    let home = [("X-Forwarded-For", "8.8.8.8")];
+    let r = s.login(PASSWORD, &totp(&s.secret, 0), &home).await;
+    assert_eq!(r.status, 200);
+    let flood = futures_util::future::join_all((0..60).map(|i| {
+        let s = &s;
+        async move {
+            let mut refused = 0;
+            for n in 0.. {
+                let ip = format!("10.{}.{}.{i}", n / 250, n % 250);
+                let from = [("X-Forwarded-For", ip.as_str())];
+                let r = s.login("неверный пароль", "000000", &from).await;
+                assert!(matches!(r.status, 401 | 429));
+                refused += u32::from(r.status == 429);
+                assert!(
+                    refused < 2000,
+                    "очередь не ограничена или владелец не вошёл"
+                );
+            }
+        }
+    }));
+    let owner = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Поток не прекращается, а для незнакомых адресов мест в очереди нет.
+        let stranger = [("X-Forwarded-For", "9.9.9.9")];
+        let mut refused = 0;
+        for _ in 0..5 {
+            let r = s.login("неверный пароль", "000000", &stranger).await;
+            refused += u32::from(r.status == 429);
+        }
+        assert!(refused > 0);
+        s.login(PASSWORD, &totp(&s.secret, 1), &home).await.status
+    };
+    tokio::select! {
+        _ = flood => unreachable!(),
+        status = owner => assert_eq!(status, 200),
+    }
+}
+
+#[tokio::test]
+async fn enroll_warns_about_loopback() {
+    let s = Server::new().await;
+    let r = s.api("POST", "/enroll", json!({"name": "pc"})).await;
+    assert!(r.body["warning"].is_string());
+}
+
+#[tokio::test]
+async fn closed_stderr_does_not_kill_server() {
+    use std::process::{Command, Stdio};
+    let dir = TempDir::new();
+    init(&dir.0, PASSWORD, weak_kdf()).unwrap();
+    let free = |_| {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let (panel, agents) = (free(0), free(1));
+    // Не CARGO_BIN_EXE: при сборке в WSL для Windows там путь Linux.
+    let name = format!("homectl-server{}", std::env::consts::EXE_SUFFIX);
+    let test = std::env::current_exe().unwrap();
+    let mut places = test.ancestors().map(|dir| dir.join(&name));
+    let bin = places.find(|p| p.is_file()).unwrap();
+    let mut child = Command::new(bin)
+        .arg("--data")
+        .arg(&dir.0)
+        .args([
+            "--panel",
+            &panel.to_string(),
+            "--agents",
+            &agents.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    let mut up = false;
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(panel).await.is_ok() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let exited = child.try_wait().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(up && exited.is_none(), "{exited:?}");
+}
+
+#[tokio::test]
+async fn panel_files() {
+    let s = Server::bare(quick()).await;
+    let addr = s.run.panel_addr;
+    for (path, kind) in [
+        ("/", "text/html; charset=utf-8"),
+        ("/assets/app.js", "text/javascript; charset=utf-8"),
+        ("/assets/vendor/xterm.css", "text/css; charset=utf-8"),
+        ("/assets/icon.svg", "image/svg+xml"),
+        ("/assets/manifest.webmanifest", "application/manifest+json"),
+        ("/manifest.webmanifest", "application/manifest+json"),
+    ] {
+        let r = http(addr, "GET", path, &[], "").await;
+        assert_eq!((r.status, r.header("content-type")), (200, Some(kind)));
+        assert!(!r.raw.is_empty());
+        assert_eq!(r.header("cache-control"), Some("no-cache"));
+        assert!(r.header("content-security-policy").is_some());
+        let tag = r.header("etag").unwrap();
+        let again = http(addr, "GET", path, &[("If-None-Match", tag)], "").await;
+        assert_eq!((again.status, again.raw.len()), (304, 0));
+    }
+    for path in ["/assets/../server.key", "/assets/README.md", "/index.html"] {
+        assert_eq!(http(addr, "GET", path, &[], "").await.status, 404, "{path}");
+    }
+    let r = http(addr, "GET", "/api/v1/machines", &[], "").await;
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+}
+
+#[tokio::test]
+async fn slow_headers_are_cut() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let s = Server::bare(homectl_server::Timing {
+        headers: Duration::from_millis(400),
+        handshake: Duration::from_millis(400),
+        ..quick()
+    })
+    .await;
+    for addr in [s.run.panel_addr, s.run.agents_addr] {
+        // Ничего, половина запроса и простой после ответа.
+        for first in ["", "GET / HT", "GET / HTTP/1.1\r\nHost: x\r\n\r\n"] {
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(first.as_bytes()).await.unwrap();
+            let mut all = Vec::new();
+            let read = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut all));
+            assert!(read.await.is_ok(), "соединение держится: {first:?}");
+        }
     }
 }

@@ -2,18 +2,27 @@
 
 mod agent_conn;
 mod api;
+mod artifacts;
 mod auth;
 mod db;
 mod enroll;
+mod events;
+mod flow;
+mod http;
 mod hub;
 mod init;
+mod inputs;
 mod machines;
+mod modules;
 mod net;
+mod panel;
+mod storage;
 mod tasks;
+mod terminal;
 mod totp;
 mod util;
+mod wol;
 
-use axum::serve::ListenerExt;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use homectl_noise::Keypair;
 use std::{
@@ -21,13 +30,14 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use util::{log, now};
 
 pub use enroll::{enroll, Enrolled};
 pub use init::{init, Admin, KdfParams, MIN_PASSWORD};
+pub use storage::Limits;
 
 pub type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -42,6 +52,13 @@ pub struct Timing {
     pub dead_after: Duration,
     /// Задержка ответа на вход, когда общее число неудач выше порога.
     pub login_delay: Duration,
+    /// На чтение заголовков HTTP у панели. Столько же живёт простаивающее соединение, поэтому
+    /// срок больше, чем у прокси (Caddy 120 с): иначе тот писал бы в уже закрытое.
+    pub headers: Duration,
+    /// Сколько сервер ждёт `done` после срока задачи или после отмены.
+    pub task_grace: Duration,
+    /// Сколько терминал живёт без открытой вкладки.
+    pub terminal_grace: Duration,
 }
 
 impl Default for Timing {
@@ -50,6 +67,9 @@ impl Default for Timing {
             handshake: Duration::from_secs(10),
             dead_after: Duration::from_secs(homectl_proto::DEAD_AFTER_S),
             login_delay: Duration::from_secs(2),
+            headers: Duration::from_secs(150),
+            task_grace: Duration::from_secs(60),
+            terminal_grace: Duration::from_secs(60),
         }
     }
 }
@@ -63,6 +83,9 @@ pub struct Config {
     /// С ним сравнивается `Origin`. По умолчанию адрес порта панели.
     pub public_panel_url: Option<String>,
     pub timing: Timing,
+    pub limits: Limits,
+    /// Открытый ключ подписи модулей. По умолчанию вшитый при сборке.
+    pub sign_key: Option<[u8; 32]>,
 }
 
 impl Config {
@@ -75,6 +98,8 @@ impl Config {
             public_node_url: None,
             public_panel_url: None,
             timing: Timing::default(),
+            limits: Limits::default(),
+            sign_key: homectl_manifest::embedded_key(),
         }
     }
 }
@@ -88,6 +113,12 @@ pub(crate) struct App {
     timing: Timing,
     node_url: Option<String>,
     origin: net::Origin,
+    events: events::Events,
+    storage: storage::Storage,
+    limits: Limits,
+    uploads: inputs::Uploads,
+    sign_key: Option<[u8; 32]>,
+    unsaved: tasks::Unsaved,
 }
 
 pub(crate) type Shared = Arc<App>;
@@ -126,20 +157,29 @@ pub async fn start(config: Config) -> Res<Running> {
     }
 
     let app = Arc::new(App {
-        db: db::Db::spawn(conn)?,
         key,
-        hub: hub::Hub::default(),
-        logins: auth::Logins::default(),
+        hub: hub::Hub::new(config.timing.task_grace),
+        logins: auth::Logins::new(auth::known_addresses(&conn, now())?),
         pending: net::PendingLimit::default(),
         timing: config.timing,
         node_url: node_url.clone(),
         origin,
+        events: events::Events::default(),
+        storage: storage::Storage::open(&config.data)?,
+        limits: config.limits,
+        uploads: inputs::Uploads::default(),
+        sign_key: config.sign_key,
+        unsaved: tasks::Unsaved::default(),
+        db: db::Db::spawn(conn)?,
     });
+    let sign_key = config.sign_key;
     app.db
         .call(move |c| {
             if let Some(url) = &node_url {
                 enroll::remember_url(c, url)?;
             }
+            modules::recheck_signatures(c, sign_key)?;
+            c.execute("DELETE FROM artifacts WHERE complete = 0", [])?;
             // Процесс, который вёл эти задачи, уже не существует.
             tasks::lose_all_unfinished(c, now())
         })
@@ -147,9 +187,20 @@ pub async fn start(config: Config) -> Res<Running> {
 
     let (stop, stopped) = watch::channel(false);
     let serving = vec![
-        serve(panel, api::router(app.clone()), stopped.clone()),
-        serve(agents, agent_conn::router(app.clone()), stopped.clone()),
-        tokio::spawn(housekeeping(app.clone(), stopped)),
+        http::serve(
+            panel,
+            api::router(app.clone()),
+            config.timing.headers,
+            stopped.clone(),
+        ),
+        http::serve(
+            agents,
+            agent_conn::router(app.clone()),
+            config.timing.handshake,
+            stopped.clone(),
+        ),
+        tokio::spawn(housekeeping(app.clone(), stopped.clone())),
+        tokio::spawn(watchdog(app.clone(), stopped)),
     ];
     Ok(Running {
         panel_addr,
@@ -166,6 +217,7 @@ impl Running {
     pub async fn stop(self) {
         let _ = self.stop.send(true);
         self.app.hub.close();
+        self.app.events.stop();
         let work = async {
             for handle in self.serving {
                 let _ = handle.await;
@@ -189,25 +241,6 @@ async fn bind(addr: SocketAddr) -> Res<TcpListener> {
         .map_err(|e| format!("{addr}: {e}"))?)
 }
 
-fn serve(
-    listener: TcpListener,
-    router: axum::Router,
-    stopped: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    let listener = listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-    });
-    let service = router.into_make_service_with_connect_info::<SocketAddr>();
-    tokio::spawn(async move {
-        let result = axum::serve(listener, service)
-            .with_graceful_shutdown(wait_stop(stopped))
-            .await;
-        if let Err(e) = result {
-            log!("листенер остановился: {e}");
-        }
-    })
-}
-
 async fn wait_stop(mut stopped: watch::Receiver<bool>) {
     let _ = stopped.wait_for(|s| *s).await;
 }
@@ -229,9 +262,26 @@ async fn housekeeping(app: Shared, stopped: watch::Receiver<bool>) {
                 tasks::purge(c, at)
             })
             .await;
+        inputs::expire_stale(&app, now()).await;
+        storage::sweep(&app, now()).await;
         tokio::select! {
             _ = &mut stop => return,
             _ = tokio::time::sleep(HOUR) => {}
         }
+    }
+}
+
+/// Задачи, о которых агент молчит, и итоги, которые не удалось записать.
+async fn watchdog(app: Shared, stopped: watch::Receiver<bool>) {
+    let every = (app.timing.task_grace / 10).clamp(Duration::from_millis(20), HOUR);
+    let stop = wait_stop(stopped);
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            _ = &mut stop => return,
+            _ = tokio::time::sleep(every) => {}
+        }
+        tasks::lose(&app, app.hub.overdue(Instant::now())).await;
+        tasks::save_again(&app).await;
     }
 }

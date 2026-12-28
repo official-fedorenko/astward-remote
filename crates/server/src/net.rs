@@ -57,15 +57,9 @@ impl Origin {
         if host.is_empty() || host.contains(['@', ' ']) {
             return Err(bad().into());
         }
-        let name = match host.strip_prefix('[') {
-            Some(v6) => v6.split(']').next().unwrap_or(""),
-            None => host.split(':').next().unwrap_or(""),
-        };
-        let loopback =
-            name == "localhost" || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
         Ok(Self {
             text: format!("{scheme}://{host}"),
-            secure_cookie: !(scheme == "http" && loopback),
+            secure_cookie: !(scheme == "http" && is_loopback_host(host)),
         })
     }
 
@@ -85,6 +79,20 @@ pub fn check_node_url(url: &str) -> Res<()> {
         Some((host, "agent")) if !host.is_empty() => Ok(()),
         _ => Err(format!("адрес для агентов {url}: ожидается ws(s)://узел[:порт]/agent").into()),
     }
+}
+
+/// Адрес, который на другой машине привёл бы её к самой себе.
+pub fn is_loopback_url(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    is_loopback_host(rest.split('/').next().unwrap_or(""))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    name == "localhost" || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 struct Waiting {
@@ -207,6 +215,9 @@ mod tests {
         for bad in ["https://x/agent", "wss://node.example.com", "wss:///agent"] {
             assert!(check_node_url(bad).is_err(), "{bad}");
         }
+        assert!(is_loopback_url("ws://127.0.0.1:7081/agent"));
+        assert!(is_loopback_url("ws://[::1]:7081/agent"));
+        assert!(!is_loopback_url("wss://node.example.com/agent"));
     }
 
     #[test]

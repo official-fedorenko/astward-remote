@@ -12,7 +12,7 @@ use homectl_proto::{
     msg::{Done, Status},
     Control, Frame,
 };
-use homectl_server::{init, start, Config, KdfParams, Running, Timing};
+use homectl_server::{init, start, Config, KdfParams, Limits, Running, Timing};
 use serde_json::{json, Value};
 use std::{
     net::SocketAddr,
@@ -24,9 +24,15 @@ use tokio::{
     net::TcpStream,
     time::timeout,
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message},
+    MaybeTlsStream, WebSocketStream,
+};
 
 pub const PASSWORD: &str = "правильный пароль";
+/// Ключ подписи модулей в тестах.
+pub const SECRET: [u8; 32] = [7; 32];
 const WAIT: Duration = Duration::from_secs(10);
 
 pub struct TempDir(pub PathBuf);
@@ -72,11 +78,17 @@ pub fn quick() -> Timing {
 }
 
 pub async fn run_in(dir: &Path, timing: Timing) -> Running {
+    run_limited(dir, timing, Limits::default()).await
+}
+
+pub async fn run_limited(dir: &Path, timing: Timing, limits: Limits) -> Running {
     let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
     start(Config {
         panel: any,
         agents: any,
         timing,
+        limits,
+        sign_key: Some(homectl_manifest::public_key(&SECRET)),
         ..Config::new(dir)
     })
     .await
@@ -86,10 +98,14 @@ pub async fn run_in(dir: &Path, timing: Timing) -> Running {
 impl Server {
     /// Без входа в панель.
     pub async fn bare(timing: Timing) -> Self {
+        Self::limited(timing, Limits::default()).await
+    }
+
+    pub async fn limited(timing: Timing, limits: Limits) -> Self {
         let dir = TempDir::new();
         let secret = init(&dir.0, PASSWORD, weak_kdf()).unwrap().totp_secret;
         Self {
-            run: run_in(&dir.0, timing).await,
+            run: run_limited(&dir.0, timing, limits).await,
             secret,
             cookie: String::new(),
             dir,
@@ -97,7 +113,11 @@ impl Server {
     }
 
     pub async fn with(timing: Timing) -> Self {
-        let mut s = Self::bare(timing).await;
+        Self::bare(timing).await.signed_in().await
+    }
+
+    pub async fn signed_in(self) -> Self {
+        let mut s = self;
         let r = s.login(PASSWORD, &totp(&s.secret, 0), &[]).await;
         assert_eq!(r.status, 200, "{}", r.body);
         s.cookie = r.session();
@@ -142,6 +162,64 @@ impl Server {
             &body,
         )
         .await
+    }
+
+    /// Запрос с телом как есть.
+    pub async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+        body: &[u8],
+    ) -> Response {
+        let (origin, cookie) = (self.origin(), format!("hc_session={}", self.cookie));
+        let mut headers = vec![("Origin", origin.as_str()), ("Cookie", cookie.as_str())];
+        headers.extend_from_slice(extra);
+        let path = format!("/api/v1{path}");
+        http_bytes(self.run.panel_addr, method, &path, &headers, body).await
+    }
+
+    /// WebSocket панели; `None`: сервер отказал.
+    pub async fn ws(&self, path: &str) -> Option<Ws> {
+        self.ws_from(path, &self.origin()).await
+    }
+
+    pub async fn ws_from(&self, path: &str, origin: &str) -> Option<Ws> {
+        let url = format!("ws://{}/api/v1{path}", self.run.panel_addr);
+        let mut request = url.into_client_request().unwrap();
+        let headers = request.headers_mut();
+        headers.insert("Origin", origin.parse().unwrap());
+        headers.insert(
+            "Cookie",
+            format!("hc_session={}", self.cookie).parse().unwrap(),
+        );
+        connect_async(request).await.ok().map(|(ws, _)| ws)
+    }
+
+    /// Прямой доступ к базе мимо сервера.
+    pub fn db(&self) -> rusqlite::Connection {
+        let c = rusqlite::Connection::open(self.dir.0.join("homectl.db")).unwrap();
+        c.busy_timeout(WAIT).unwrap();
+        c
+    }
+
+    /// Изменение `on` в базе занимает заметное время: за него клиент успевает уйти.
+    pub fn slow_down(&self, on: &str) {
+        self.db()
+            .execute_batch(&format!(
+                "CREATE TABLE numbers AS WITH RECURSIVE n(x) AS
+                   (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 2500) SELECT x FROM n;
+                 CREATE TRIGGER slow BEFORE {on} BEGIN
+                   SELECT count(*) FROM numbers a, numbers b WHERE a.x + b.x < 0; END"
+            ))
+            .unwrap();
+    }
+
+    /// Клиент отправил запрос и ушёл, не дождавшись ответа.
+    pub async fn abandoned(&self, method: &str, path: &str, extra: &[(&str, &str)], body: &[u8]) {
+        let request = self.send(method, path, extra, body);
+        let early = timeout(Duration::from_millis(150), request).await;
+        assert!(early.is_err(), "сервер ответил раньше, чем клиент ушёл");
     }
 
     /// Токен регистрации из строки подключения.
@@ -244,6 +322,7 @@ pub struct Response {
     pub status: u16,
     pub head: String,
     pub body: Value,
+    pub raw: Vec<u8>,
 }
 
 impl Response {
@@ -268,22 +347,34 @@ pub async fn http(
     headers: &[(&str, &str)],
     body: &str,
 ) -> Response {
+    http_bytes(addr, method, path, headers, body.as_bytes()).await
+}
+
+pub async fn http_bytes(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Response {
     let mut tcp = TcpStream::connect(addr).await.unwrap();
     let mut text = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     for (k, v) in headers {
         text += &format!("{k}: {v}\r\n");
     }
-    text += &format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    text += &format!("Content-Length: {}\r\n\r\n", body.len());
     // На слишком большое тело сервер отвечает, не дочитав, и запись может сорваться.
-    let _ = tcp.write_all(text.as_bytes()).await;
+    let _ = tcp.write_all(&[text.as_bytes(), body].concat()).await;
     let mut raw = Vec::new();
     let _ = timeout(WAIT, tcp.read_to_end(&mut raw)).await.unwrap();
-    let raw = String::from_utf8(raw).unwrap();
-    let (head, body) = raw.split_once("\r\n\r\n").expect("нет ответа");
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let body = raw.split_off(end.expect("нет ответа") + 4);
+    let head = String::from_utf8(raw).unwrap();
     Response {
         status: head.split(' ').nth(1).unwrap().parse().unwrap(),
-        head: head.to_owned(),
-        body: serde_json::from_str(body).unwrap_or(Value::Null),
+        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+        raw: body,
+        head,
     }
 }
 
@@ -327,12 +418,19 @@ impl Agent {
     }
 
     pub async fn hello_proto(&mut self, token: Option<&str>, proto: u32) -> Control {
-        self.json(json!({
-            "t": "hello", "proto_min": proto, "proto_max": proto, "agent_version": "0.1.0",
-            "hostname": "test", "os": "linux", "arch": "x86_64", "enroll_token": token,
+        self.hello_with(json!({"proto_min": proto, "proto_max": proto, "enroll_token": token}))
+            .await
+    }
+
+    pub async fn hello_with(&mut self, extra: Value) -> Control {
+        let mut hello = json!({
+            "t": "hello", "proto_min": 1, "proto_max": 1, "agent_version": "0.1.0",
+            "hostname": "test", "os": "linux", "arch": "x86_64",
             "meta": {"user": "anna"},
-        }))
-        .await;
+        });
+        let fields = hello.as_object_mut().unwrap();
+        fields.extend(extra.as_object().unwrap().clone());
+        self.json(hello).await;
         self.recv().await.expect("нет ответа на hello")
     }
 
@@ -358,11 +456,35 @@ impl Agent {
     }
 
     pub async fn recv(&mut self) -> Option<Control> {
+        match self.next().await? {
+            In::Control(msg) => Some(msg),
+            In::Data(..) => panic!("данных от сервера не ждали"),
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<In> {
         let wire = next_wire(&mut self.ws).await?;
         let plain = self.session.decrypt(&wire).unwrap();
-        match Frame::decode(&plain).unwrap() {
-            Frame::Control(json) => Some(Control::parse(json).unwrap()),
-            Frame::Data { .. } => panic!("данных от сервера не ждали"),
+        Some(match Frame::decode(&plain).unwrap() {
+            Frame::Control(json) => In::Control(Control::parse(json).unwrap()),
+            Frame::Data { id, stream, bytes } => In::Data(id, stream, bytes.to_vec()),
+        })
+    }
+
+    /// Собирает поток, возвращая окно, до управляющего сообщения.
+    pub async fn stream(&mut self, id: u64, stream: u8) -> (Vec<u8>, Control) {
+        let mut out = Vec::new();
+        loop {
+            match self.next().await.expect("соединение закрыто") {
+                In::Data(i, s, bytes) => {
+                    assert_eq!((i, s), (id, stream));
+                    out.extend_from_slice(&bytes);
+                    let n = bytes.len();
+                    self.json(json!({"t": "credit", "id": id, "stream": stream, "bytes": n}))
+                        .await;
+                }
+                In::Control(msg) => return (out, msg),
+            }
         }
     }
 
@@ -399,6 +521,12 @@ impl Agent {
             panic!("ждали разрыва, пришло {msg:?}");
         }
     }
+}
+
+#[derive(Debug)]
+pub enum In {
+    Control(Control),
+    Data(u64, u8, Vec<u8>),
 }
 
 pub fn reject_code(msg: Control) -> String {

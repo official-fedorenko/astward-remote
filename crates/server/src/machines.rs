@@ -1,7 +1,7 @@
 //! Машины: приём `hello`, список, переименование, отзыв.
 
 use crate::{
-    api::{parse_id, stored_json, ApiError, IdPath, Json, Parsed},
+    api::{detached, parse_id, stored_json, ApiError, IdPath, Json, Parsed},
     auth::Actor,
     db::{self, Audit},
     enroll,
@@ -256,6 +256,7 @@ pub async fn update(
         })
         .await?;
     if found {
+        app.events.machine(id);
         Ok(Json(StatusCode::OK, json!({"ok": true})))
     } else {
         Err(ApiError::not_found())
@@ -268,32 +269,36 @@ pub async fn revoke(
     Path(id): IdPath,
 ) -> Result<Json, ApiError> {
     let id = parse_id(&id)?;
-    let found = app
-        .db
-        .call(move |c| {
-            let changed = c.execute(
-                "UPDATE machines SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-                [now(), id],
-            )?;
-            if changed == 1 {
-                db::audit(
-                    c,
-                    now(),
-                    Audit {
+    let found = detached(async move {
+        let found = app
+            .db
+            .call(move |c| {
+                let changed = c.execute(
+                    "UPDATE machines SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+                    [now(), id],
+                )?;
+                if changed == 1 {
+                    let audit = Audit {
                         machine: Some(id),
                         ..actor.audit("machine.revoke")
-                    },
-                )?;
-            }
-            Ok(changed == 1)
-        })
-        .await?;
-    if !found {
-        return Err(ApiError::not_found());
+                    };
+                    db::audit(c, now(), audit)?;
+                }
+                Ok(changed == 1)
+            })
+            .await?;
+        // Сначала база, потом разрыв: переподключиться отозванный ключ уже не сможет.
+        // Рвём и при повторном отзыве, чтобы он всегда был надёжным способом отключить машину.
+        app.hub.kick(id);
+        app.events.machine(id);
+        Ok(found)
+    })
+    .await?;
+    if found {
+        Ok(Json(StatusCode::OK, json!({"ok": true})))
+    } else {
+        Err(ApiError::not_found())
     }
-    // Сначала база, потом разрыв: переподключиться отозванный ключ уже не сможет.
-    app.hub.kick(id);
-    Ok(Json(StatusCode::OK, json!({"ok": true})))
 }
 
 #[cfg(test)]

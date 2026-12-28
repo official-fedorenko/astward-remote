@@ -1,13 +1,13 @@
 //! Вход в панель: пароль и TOTP, сессии в cookie, ограничение попыток.
 
 use crate::{
-    api::{ApiError, Json, Parsed},
+    api::{detached, ApiError, Json, Parsed},
     db::{self, Audit},
     init::MAX_PASSWORD,
     net::{client_ip, rate_key},
     totp,
     util::{lock, now, random_token, sha256},
-    Shared,
+    App, Shared,
 };
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -41,7 +41,7 @@ const SLOW_AFTER: usize = 20;
 pub struct Actor {
     pub name: String,
     pub ip: String,
-    session: Vec<u8>,
+    pub session: Vec<u8>,
 }
 
 impl Actor {
@@ -55,19 +55,69 @@ impl Actor {
     }
 }
 
+/// argon2 занимает память и ядро, поэтому сразу идёт не больше двух проверок: одна для адресов,
+/// с которых уже входили, и одна для всех остальных. Поток чужих попыток не вытеснит владельца.
 pub struct Logins {
     failures: Mutex<Attempts>,
-    /// argon2 занимает память и ядро: не больше двух проверок сразу.
-    kdf: Semaphore,
+    known: Mutex<Vec<IpAddr>>,
+    for_known: Arc<Semaphore>,
+    for_others: Arc<Semaphore>,
+    /// Места в очереди остальных; сверх них сразу `429`.
+    queue: Semaphore,
 }
 
-impl Default for Logins {
-    fn default() -> Self {
+const MAX_QUEUE: usize = 16;
+const MAX_KNOWN: usize = 16;
+
+impl Logins {
+    /// `known`: адреса недавних удачных входов.
+    pub fn new(known: Vec<String>) -> Self {
+        let known = known.iter().filter_map(|ip| ip.parse().ok());
         Self {
             failures: Mutex::default(),
-            kdf: Semaphore::new(2),
+            known: Mutex::new(known.map(rate_key).collect()),
+            for_known: Arc::new(Semaphore::new(1)),
+            for_others: Arc::new(Semaphore::new(1)),
+            queue: Semaphore::new(MAX_QUEUE),
         }
     }
+
+    fn is_known(&self, ip: IpAddr) -> bool {
+        lock(&self.known).contains(&rate_key(ip))
+    }
+
+    fn succeeded(&self, ip: IpAddr) {
+        lock(&self.failures).succeeded(ip);
+        let key = rate_key(ip);
+        let mut known = lock(&self.known);
+        known.retain(|k| *k != key);
+        known.insert(0, key);
+        known.truncate(MAX_KNOWN);
+    }
+}
+
+/// Последние адреса, с которых входили: после перезапуска они тоже считаются знакомыми.
+pub fn known_addresses(c: &rusqlite::Connection, at: i64) -> rusqlite::Result<Vec<String>> {
+    c.prepare(
+        "SELECT ip FROM audit WHERE action = 'login' AND at > ? AND ip IS NOT NULL
+         GROUP BY ip ORDER BY max(id) DESC LIMIT 16",
+    )?
+    .query_map([at - SESSION_S], |r| r.get(0))?
+    .collect()
+}
+
+/// Тяжёлая работа вне потоков tokio. Разрешение уходит вместе с ней: если клиент отключится,
+/// обработчик исчезнет, а она продолжится и должна оставаться посчитанной.
+async fn heavy<T: Send + 'static>(
+    permits: &Arc<Semaphore>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let permit = permits.clone().acquire_owned().await.ok()?;
+    let done = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    });
+    done.await.ok()
 }
 
 #[derive(Default)]
@@ -98,6 +148,10 @@ pub struct Login {
     totp: String,
 }
 
+fn too_many(message: &str) -> ApiError {
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", message)
+}
+
 pub async fn login(
     State(app): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -108,16 +162,13 @@ pub async fn login(
         return Err(ApiError::bad_origin());
     }
     let ip = client_ip(peer, &headers);
+    let known = app.logins.is_known(ip);
     let Some(total) = lock(&app.logins.failures).reserve(Instant::now(), ip) else {
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_attempts",
-            "слишком много попыток, подождите 15 минут",
-        ));
+        return Err(too_many("слишком много попыток, подождите 15 минут"));
     };
     // Чужие неудачи только замедляют вход: запереть ими владельца нельзя.
     let flood = total > SLOW_AFTER;
-    if flood {
+    if flood && !known {
         tokio::time::sleep(app.timing.login_delay).await;
     }
 
@@ -131,20 +182,28 @@ pub async fn login(
         })
         .await?;
     let (hash, secret) = admin.ok_or_else(ApiError::internal)?;
-    let password_ok = body.password.len() <= MAX_PASSWORD && {
-        let permit = app.logins.kdf.acquire().await;
-        let password = body.password;
-        let checked = tokio::task::spawn_blocking(move || {
+    let _place = if known {
+        None
+    } else {
+        let place = app.logins.queue.try_acquire();
+        Some(place.map_err(|_| too_many("сервер занят проверкой входа, повторите позже"))?)
+    };
+    let permits = if known {
+        &app.logins.for_known
+    } else {
+        &app.logins.for_others
+    };
+    let password = body.password;
+    let password_ok = password.len() <= MAX_PASSWORD
+        && heavy(permits, move || {
             PasswordHash::new(&hash).is_ok_and(|h| {
                 Argon2::default()
                     .verify_password(password.as_bytes(), &h)
                     .is_ok()
             })
         })
-        .await;
-        drop(permit);
-        checked.unwrap_or(false)
-    };
+        .await
+        .unwrap_or(false);
 
     let token = random_token().map_err(|_| ApiError::internal())?;
     let session = sha256(token.as_bytes());
@@ -189,7 +248,7 @@ pub async fn login(
             "неверный пароль или код",
         ));
     }
-    lock(&app.logins.failures).succeeded(ip);
+    app.logins.succeeded(ip);
     let mut response = Json(StatusCode::OK, json!({"ok": true})).into_response();
     set_cookie(&app, &mut response, &token, SESSION_S);
     Ok(response)
@@ -199,12 +258,20 @@ pub async fn logout(
     State(app): State<Shared>,
     Extension(actor): Extension<Actor>,
 ) -> Result<Response, ApiError> {
-    app.db
-        .call(move |c| {
-            c.execute("DELETE FROM sessions WHERE hash = ?", [&actor.session])?;
-            db::audit(c, now(), actor.audit("logout"))
-        })
-        .await?;
+    let work = app.clone();
+    detached(async move {
+        let session = actor.session.clone();
+        work.db
+            .call(move |c| {
+                c.execute("DELETE FROM sessions WHERE hash = ?", [&actor.session])?;
+                db::audit(c, now(), actor.audit("logout"))
+            })
+            .await?;
+        work.hub.logout(&session);
+        work.events.logout(&session);
+        Ok(())
+    })
+    .await?;
     let mut response = Json(StatusCode::OK, json!({"ok": true})).into_response();
     set_cookie(&app, &mut response, "", 0);
     Ok(response)
@@ -248,6 +315,13 @@ pub async fn require_session(
     response
 }
 
+/// Сессию не закрыли, пока соединение переключалось на WebSocket.
+pub async fn session_alive(app: &App, hash: &[u8]) -> bool {
+    let hash = hash.to_vec();
+    let checked = app.db.call(move |c| check_session(c, &hash, now())).await;
+    matches!(checked, Ok(Some(_)))
+}
+
 /// `Some(true)`: срок продлён, cookie надо выдать заново.
 fn check_session(c: &rusqlite::Connection, hash: &[u8], at: i64) -> rusqlite::Result<Option<bool>> {
     let expires: Option<i64> = c
@@ -281,7 +355,7 @@ fn cookie(headers: &HeaderMap) -> Option<String> {
         .map(|(_, value)| value.to_owned())
 }
 
-fn set_cookie(app: &crate::App, response: &mut Response, token: &str, max_age: i64) {
+fn set_cookie(app: &App, response: &mut Response, token: &str, max_age: i64) {
     let secure = if app.origin.secure_cookie {
         "; Secure"
     } else {
@@ -316,6 +390,49 @@ mod tests {
         assert_eq!(a.reserve(t + WINDOW, ip(1)), Some(1));
         a.succeeded(ip(1));
         assert_eq!(a.reserve(t + WINDOW, ip(1)), Some(1));
+    }
+
+    #[tokio::test]
+    async fn abandoned_check_still_holds_its_place() {
+        let permits = Arc::new(Semaphore::new(1));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let check = heavy(&permits, move || {
+            let _ = started.send(());
+            let _ = wait.recv();
+        });
+        // Клиент ушёл, когда проверка уже идёт.
+        tokio::select! {
+            _ = check => panic!("проверка не должна была закончиться"),
+            _ = running => {}
+        }
+        assert_eq!(permits.available_permits(), 0, "работа ещё идёт");
+        drop(release);
+        let _ = permits.acquire().await.unwrap();
+    }
+
+    #[test]
+    fn known_addresses_survive_restart() {
+        let c = db::memory();
+        for (at, action, ip) in [
+            (10, "login", "10.0.0.1"),
+            (SESSION_S + 20, "login", "2001:db8::5"),
+            (SESSION_S + 21, "login.failed", "10.0.0.3"),
+        ] {
+            let audit = Audit {
+                action,
+                ip: Some(ip),
+                ..Default::default()
+            };
+            db::audit(&c, at, audit).unwrap();
+        }
+        let logins = Logins::new(known_addresses(&c, SESSION_S + 30).unwrap());
+        let known = |ip: &str| logins.is_known(ip.parse().unwrap());
+        assert!(known("2001:db8::9") && !known("10.0.0.1") && !known("10.0.0.3"));
+        for n in 0..20 {
+            logins.succeeded(IpAddr::from([10, 0, 1, n]));
+        }
+        assert!(known("10.0.1.19") && !known("10.0.1.0"));
     }
 
     #[test]

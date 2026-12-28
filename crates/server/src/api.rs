@@ -1,9 +1,10 @@
 //! HTTP API панели.
 
 use crate::{
+    artifacts,
     auth::{self, Actor},
     db::DbError,
-    enroll, machines, tasks,
+    enroll, events, inputs, machines, modules, net, panel, tasks, terminal,
     util::{now, random_token, valid_label},
     Shared,
 };
@@ -14,15 +15,17 @@ use axum::{
     http::{header, HeaderValue, StatusCode},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Extension, Router,
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
+use std::{future::Future, time::Duration};
 
 const MAX_BODY: usize = 128 * 1024;
+const BODY_LIMIT: Duration = Duration::from_secs(30);
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-    img-src 'self' blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; \
+    img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'; \
     frame-ancestors 'none'";
 
 pub fn router(app: Shared) -> Router {
@@ -35,8 +38,25 @@ pub fn router(app: Shared) -> Router {
             "/machines/{id}",
             patch(machines::update).delete(machines::revoke),
         )
-        .route("/tasks", post(tasks::create))
+        .route("/machines/{id}/modules", post(modules::install))
+        .route("/machines/{id}/modules/{name}", delete(modules::uninstall))
+        .route(
+            "/modules",
+            get(modules::list)
+                .post(modules::upload)
+                .layer(DefaultBodyLimit::max(modules::MAX_UPLOAD)),
+        )
+        .route("/tasks", get(tasks::list).post(tasks::create))
         .route("/tasks/{id}", get(tasks::show).delete(tasks::cancel))
+        .route(
+            "/tasks/{id}/input",
+            get(inputs::offset)
+                .put(inputs::upload)
+                .layer(DefaultBodyLimit::max(inputs::MAX_PART)),
+        )
+        .route("/tasks/{id}/artifacts/{name}", get(artifacts::download))
+        .route("/tasks/{id}/stream", get(terminal::stream))
+        .route("/events", get(events::stream))
         .route("/audit", get(audit_log))
         .route_layer(middleware::from_fn_with_state(
             app.clone(),
@@ -45,6 +65,7 @@ pub fn router(app: Shared) -> Router {
         .route("/login", post(auth::login));
     Router::new()
         .nest("/api/v1", v1)
+        .merge(panel::routes())
         .fallback(|| async { ApiError::not_found() })
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::map_response(harden))
@@ -57,10 +78,12 @@ async fn harden(mut response: Response) -> Response {
         (header::CONTENT_SECURITY_POLICY, CSP),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
-        (header::CACHE_CONTROL, "no-store"),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
     }
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     response
 }
 
@@ -150,8 +173,10 @@ impl<T: DeserializeOwned> FromRequest<Shared> for Parsed<T> {
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &Shared) -> Result<Self, ApiError> {
-        let bytes = axum::body::Bytes::from_request(request, state)
+        let read = axum::body::Bytes::from_request(request, state);
+        let bytes = tokio::time::timeout(BODY_LIMIT, read)
             .await
+            .map_err(|_| ApiError::bad_request("тело запроса идёт слишком долго"))?
             .map_err(|e| {
                 if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     ApiError::new(e.status(), "too_large", "слишком большой запрос")
@@ -163,6 +188,14 @@ impl<T: DeserializeOwned> FromRequest<Shared> for Parsed<T> {
             .map(Parsed)
             .map_err(|e| ApiError::bad_request(format!("JSON: {e}")))
     }
+}
+
+/// Доводит работу до конца, даже если клиент отключился: axum бросает обработчик на первом
+/// же `await`, и начатое изменение осталось бы половинчатым.
+pub async fn detached<T: Send + 'static>(
+    work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(work).await.map_err(|_| ApiError::internal())?
 }
 
 pub type IdPath = Path<String>;
@@ -214,7 +247,9 @@ async fn create_enroll(
         .await?;
     Ok(Json(
         StatusCode::CREATED,
-        json!({"connect": connect, "expires_at": at + enroll::TTL.as_secs() as i64}),
+        json!({"connect": connect, "expires_at": at + enroll::TTL.as_secs() as i64,
+               "warning": net::is_loopback_url(url).then_some(
+                   "адрес в строке локальный, она подойдёт только этому компьютеру")}),
     ))
 }
 

@@ -7,7 +7,8 @@ use std::{fmt, path::Path, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
 /// Номер версии схемы равен числу применённых миграций. Готовые миграции не править, только добавлять.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
 CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE admin (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -75,7 +76,41 @@ CREATE TABLE audit (
 );
 CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'append only'); END;
 CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'append only'); END;
-"];
+",
+    "
+CREATE TABLE modules (
+  name TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  machine_id INTEGER NOT NULL,
+  version TEXT NOT NULL,
+  target TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  manifest TEXT NOT NULL,
+  signature TEXT,
+  signed INTEGER NOT NULL,
+  uploaded INTEGER NOT NULL,
+  PRIMARY KEY (name, sha256, machine_id)
+);
+CREATE TABLE inputs (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  size INTEGER NOT NULL,
+  sha256 TEXT,
+  received INTEGER NOT NULL DEFAULT 0,
+  touched_at INTEGER NOT NULL
+);
+CREATE TABLE artifacts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  complete INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (task_id, name)
+);
+CREATE INDEX tasks_machine ON tasks(machine_id, id);
+CREATE INDEX audit_action ON audit(action, id);
+",
+];
 
 #[derive(Debug)]
 pub enum DbError {
