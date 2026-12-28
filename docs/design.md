@@ -78,6 +78,17 @@
 Ошибки: `{"error":{"code","message"}}`. Токен LLM видит только разрешённые ему машины; чужое отвечает `404`.
 Группа в `POST /tasks` создаёт по задаче на машину: `{"tasks":[id,...]}`.
 
+Точный вид (панель написана под него):
+
+- `GET /approvals`: `{"approvals":[{"id","token","machine","module","action","args","run_as","expires_at","input":{"size","sha256"}}],"rules":[{"id","token","machine","module","action","args","run_as"}],"grants":[{"token","machine","expires_at"}]}`; `token` и `machine` это id, `grants` это действующие «15 минут».
+- `DELETE /approvals/rules/{id}` отзывает «всегда»; `DELETE /approvals/grants/{token}/{machine}` отзывает «15 минут».
+- `GET /tokens`: `{"tokens":[{"id","name","machines":[id],"actions":["exec.run"],"modes":[{"machine","mode","expires_at"}]}]}`; нет записи в `modes` значит `ask`. `POST` отвечает `{"id","token"}`. `actions` пустой: никаких, `"*"`: все.
+- `PUT .../modes/{machine}`: `ttl_s` только для `full`; `null` бессрочно, без поля 3600.
+- `GET /scripts`: `{"scripts":[{"id","name","module","action","args","run_as","machines":[id]}]}`.
+- `/events`: `{"t","id"}`, `t`: `machine`, `task`, `approval`, `token`, `script`, `module`.
+- `POST /agent-updates`: части `manifest`, `signature`, `binary`. `GET /agent-updates`: список; `GET /agent-updates/{target}/download`: последний подписанный агент для установки вручную (cookie). Обновление машины: `POST /machines/{id}/update`.
+- `core.uninstall` и `core.reconfigure` панель шлёт через `POST /tasks`; токену LLM они запрещены.
+
 ### Состояния задачи
 
 `awaiting_input` → `pending_approval` → `queued` → `sent` → `running` → `ok | error | cancelled | timeout | lost | expired | denied`.

@@ -1,0 +1,2290 @@
+// Панель homectl. Без сборки и зависимостей; xterm.js подгружается только для терминала.
+// Всё, что пришло от машин и модулей, попадает на страницу только текстовыми узлами.
+
+const API = '/api/v1';
+const FINAL = new Set(['ok', 'error', 'cancelled', 'timeout', 'lost', 'expired', 'denied']);
+const CHUNK = 2 * 1024 * 1024;
+const HASH_LIMIT = 64 * 1024 * 1024;
+const HOUR = 3600;
+
+// ---------- Мелочи ----------
+
+/** Собирает элемент. Имена тегов и атрибутов только из этого файла, чужое только в детях. */
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'value' || k === 'checked' || k === 'disabled') el[k] = v;
+    else el.setAttribute(k, v === true ? '' : String(v));
+  }
+  add(el, kids);
+  if (props && props.value != null) el.value = props.value;
+  return el;
+}
+
+function add(el, kids) {
+  for (const kid of [kids].flat(Infinity)) {
+    if (kid == null || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+}
+
+function fill(el, ...kids) {
+  el.replaceChildren();
+  add(el, kids);
+  return el;
+}
+
+/** Невидимые символы и смена направления текста могут подделать имя или команду: показываем их кодом. */
+function clean(s) {
+  return String(s ?? '').replace(
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g,
+    (c) => `[U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}]`,
+  );
+}
+
+const bdi = (s, cls) => h('bdi', { class: cls }, clean(s));
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const arr = (v) => (Array.isArray(v) ? v : []);
+const nowS = () => Date.now() / 1000;
+
+/** Управляющие последовательности терминала в обычном выводе не нужны. */
+function stripAnsi(s) {
+  return s
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b[PX^_][^\x1b]*\x1b\\/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[ -/]*[0-~]/g, '');
+}
+
+const plural = new Intl.PluralRules('ru');
+function count(n, one, few, many) {
+  return `${n} ${{ one, few }[plural.select(n)] ?? many}`;
+}
+
+function bytes(n) {
+  if (!Number.isFinite(n)) return '';
+  const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+  let i = 0;
+  while (n >= 1024 && i < 4) { n /= 1024; i++; }
+  return `${n.toLocaleString('ru', { maximumFractionDigits: i && n < 100 ? 1 : 0 })} ${units[i]}`;
+}
+
+const fmtTime = new Intl.DateTimeFormat('ru', { hour: '2-digit', minute: '2-digit' });
+const fmtDay = new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+const fmtFull = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'medium' });
+
+function when(s) {
+  if (!Number.isFinite(s) || s <= 0 || s > 1e11) return '';
+  const d = new Date(s * 1000);
+  const today = d.toDateString() === new Date().toDateString();
+  return (today ? fmtTime : fmtDay).format(d);
+}
+
+function ago(s) {
+  const d = Math.max(0, nowS() - s);
+  if (d < 60) return 'только что';
+  if (d < HOUR) return `${Math.floor(d / 60)} мин назад`;
+  if (d < 86400) return `${Math.floor(d / HOUR)} ч назад`;
+  return when(s);
+}
+
+function timeEl(s, text = when(s)) {
+  if (!text) return null;
+  return h('time', { datetime: new Date(s * 1000).toISOString(), title: fmtFull.format(new Date(s * 1000)) }, text);
+}
+
+function span(s) {
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return `${s} с`;
+  if (s < HOUR) return `${Math.floor(s / 60)} мин ${s % 60} с`;
+  if (s < 86400) return `${Math.floor(s / HOUR)} ч ${Math.floor((s % HOUR) / 60)} мин`;
+  return `${Math.floor(s / 86400)} дн ${Math.floor((s % 86400) / HOUR)} ч`;
+}
+
+function store(kind, key, value) {
+  try {
+    if (value === undefined) return JSON.parse(window[kind].getItem(key));
+    if (value === null) window[kind].removeItem(key);
+    else window[kind].setItem(key, JSON.stringify(value));
+  } catch { /* хранилище закрыто или полно */ }
+  return null;
+}
+
+function sleep(ms, signal) {
+  return new Promise((ok, no) => {
+    if (signal?.aborted) return no(signal.reason);
+    const stop = () => { clearTimeout(t); no(signal.reason); };
+    const t = setTimeout(() => { signal?.removeEventListener('abort', stop); ok(); }, ms);
+    signal?.addEventListener('abort', stop, { once: true });
+  });
+}
+
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Без https буфер обмена закрыт, остаётся старый способ.
+    const t = h('textarea', { class: 'sr', readonly: true, value: text });
+    (document.querySelector('dialog[open]:last-of-type') || document.body).append(t);
+    t.select();
+    const ok = document.execCommand('copy');
+    t.remove();
+    if (!ok) return toast('Не удалось скопировать. Выделите текст и скопируйте вручную.', true);
+  }
+  toast('Скопировано');
+}
+
+// ---------- События внутри страницы ----------
+
+const bus = new EventTarget();
+const emit = (kind, detail) => bus.dispatchEvent(new CustomEvent(kind, { detail }));
+function on(kind, fn, signal) {
+  bus.addEventListener(kind, (e) => fn(e.detail), { signal });
+}
+
+// ---------- API ----------
+
+const CODES = {
+  unknown_module: 'На машине нет такого модуля.',
+  unknown_action: 'Модуль не знает такого действия.',
+  bad_args: 'Модуль не принял параметры.',
+  denied_by_local_policy: 'Запрещено настройками самой машины.',
+  no_user_session: 'На машине никто не вошёл в систему.',
+  no_privilege: 'Не хватает прав.',
+  module_crashed: 'Модуль аварийно завершился.',
+  too_many_tasks: 'У машины слишком много незаконченных задач.',
+  bad_result: 'Модуль вернул неверный результат.',
+  internal: 'Внутренняя ошибка.',
+  too_large: 'Слишком большой запрос.',
+  no_node_url: 'Сервер запущен без адреса для машин (--public-node-url).',
+  bad_origin: 'Панель открыта не по тому адресу, который указан в настройках сервера.',
+  busy: 'Машина сейчас не принимает сообщения. Повторите чуть позже.',
+};
+
+class ApiError extends Error {
+  constructor(status, code, message, body) {
+    super(message);
+    Object.assign(this, { status, code, body });
+  }
+  get offline() { return this.status === 0 || (this.status >= 502 && this.status <= 504 && this.code === 'http'); }
+  /** Сервер ещё не умеет эту часть. */
+  get missing() { return this.status === 501 || this.status === 405 || this.code === 'not_supported'; }
+}
+
+/** Для запросов списка и `404` значит, что такого раздела ещё нет. */
+const absent = (e) => e instanceof ApiError && (e.missing || e.status === 404);
+
+function explain(e) {
+  if (e?.name === 'AbortError') return 'Прервано.';
+  if (!(e instanceof ApiError)) return e?.message || 'Неизвестная ошибка.';
+  if (e.missing) return 'Пока недоступно: сервер этого ещё не умеет.';
+  const known = CODES[e.code];
+  const own = clean(e.message);
+  return known ? (own ? `${known} (${own})` : known) : own || `Ошибка ${e.status}`;
+}
+
+let epoch = 0;
+
+async function request(method, path, body, { signal, headers, timeout = 30000, auth = true } = {}) {
+  for (;;) {
+    const started = epoch;
+    const limit = AbortSignal.timeout(timeout);
+    const init = { method, headers: { ...headers }, credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+      signal: signal ? AbortSignal.any([signal, limit]) : limit };
+    if (body instanceof Blob || body instanceof FormData) init.body = body;
+    else if (body !== undefined && body !== null) {
+      init.body = JSON.stringify(body);
+      init.headers['Content-Type'] = 'application/json';
+    }
+    let r;
+    try {
+      r = await fetch(API + path, init);
+    } catch (e) {
+      if (signal?.aborted) throw new DOMException('Прервано', 'AbortError');
+      link.failed();
+      throw new ApiError(0, 'offline', limit.aborted ? 'Сервер не ответил вовремя.' : 'Нет связи с сервером.');
+    }
+    if (r.status === 401 && auth) {
+      // Пока запрос шёл, вход мог уже обновиться.
+      if (started === epoch) await signIn(true);
+      continue;
+    }
+    if (!r.ok) {
+      const data = await r.json().catch(() => null);
+      const err = isObj(data?.error) ? data.error : null;
+      const error = new ApiError(r.status, String(err?.code ?? 'http'), String(err?.message ?? ''), data);
+      if (error.offline) link.failed(); else link.fine();
+      throw error;
+    }
+    link.fine();
+    return r;
+  }
+}
+
+async function api(method, path, body, opt) {
+  const r = await request(method, path, body, opt);
+  const text = await r.text().catch(() => { throw new ApiError(0, 'offline', 'Связь оборвалась.'); });
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ApiError(r.status, 'bad_json', 'Сервер ответил не JSON.');
+  }
+}
+
+// ---------- Общие данные ----------
+
+const S = { machines: null, modules: null, approvals: null, tokens: null, rules: null, scripts: null };
+const failed = {};
+const queue = {};
+
+const loaders = {
+  async machines() { return arr((await api('GET', '/machines')).machines).filter(isObj); },
+  async modules() { return arr((await api('GET', '/modules')).modules).map(normalModule).filter(Boolean); },
+  async approvals() {
+    const r = await api('GET', '/approvals');
+    S.rules = arr(r.rules);
+    return arr(r.approvals).filter(isObj);
+  },
+  async tokens() { return arr((await api('GET', '/tokens')).tokens).filter(isObj); },
+  async scripts() { return arr((await api('GET', '/scripts')).scripts).filter(isObj); },
+};
+
+/** Повторный вызов во время загрузки даёт ещё ровно одну загрузку после неё. */
+function refresh(kind) {
+  const q = (queue[kind] ??= { now: null, next: null });
+  const run = async () => {
+    try {
+      S[kind] = await loaders[kind]();
+      failed[kind] = null;
+    } catch (e) {
+      failed[kind] = e;
+    }
+    emit(kind);
+  };
+  const start = () => (q.now = run().finally(() => { q.now = null; }));
+  if (!q.now) return start();
+  return (q.next ??= q.now.then(() => { q.next = null; return start(); }));
+}
+
+function normalModule(row) {
+  if (!isObj(row)) return null;
+  let m = row.manifest;
+  if (typeof m === 'string') { try { m = JSON.parse(m); } catch { m = null; } }
+  m = { ...(isObj(m) ? m : {}), ...row };
+  if (typeof m.name !== 'string') return null;
+  return {
+    name: m.name, title: typeof m.title === 'string' ? m.title : '', version: String(m.version ?? ''),
+    target: String(m.target ?? ''), sha256: String(m.sha256 ?? ''), size: Number(m.size),
+    signed: m.signed === true, uploaded: m.uploaded !== false, machine: Number.isInteger(m.machine) ? m.machine : null,
+    actions: arr(m.actions).filter((a) => isObj(a) && typeof a.name === 'string').map((a) => ({
+      name: a.name, title: typeof a.title === 'string' ? a.title : '',
+      // Как в plugins.md: забытое поле не ослабляет защиту.
+      dangerous: a.dangerous !== false || m.name === 'exec',
+      interactive: a.interactive === true, input: a.input === 'file' ? 'file' : null,
+      args: arr(a.args).filter((x) => isObj(x) && typeof x.name === 'string').map((x) => ({
+        name: x.name, type: String(x.type ?? 'string'), required: x.required === true,
+        title: typeof x.title === 'string' ? x.title : '',
+      })),
+    })),
+  };
+}
+
+const machine = (id) => S.machines?.find((m) => m.id === id);
+const machineName = (id) => clean(machine(id)?.name ?? `машина ${id}`);
+const moduleOf = (m, name) => arr(m?.modules).find((x) => isObj(x) && x.name === name);
+const isWin = (m) => m?.os === 'windows';
+const osName = (m) => ({ windows: 'Windows', linux: 'Linux', macos: 'macOS', android: 'Android' }[m.os] ?? clean(m.os));
+
+/** Описание ровно того файла, что стоит на машине: у другой версии действия могут значить иное. */
+function manifestOf(installed, mid) {
+  return arr(S.modules).find((x) => x.name === installed.name && x.sha256 && x.sha256 === installed.sha256 && (x.machine === null || x.machine === mid));
+}
+
+function fits(target, m) {
+  const os = isWin(m) ? 'windows' : m.os;
+  return target.split('-')[0] === m.arch && target.includes(`-${os}`);
+}
+
+/** Имя для человека и рядом настоящее имя: title пишет автор модуля. */
+const named = (title, name) => (title ? [clean(title), ' ', h('code', null, clean(name))] : h('code', null, clean(name)));
+
+const memory = new Map();
+/** То, что должно пережить переход между вкладками одной машины. */
+function keep(id) {
+  if (!memory.has(id)) memory.set(id, {});
+  return memory.get(id);
+}
+
+// ---------- Связь и живые события ----------
+
+const link = {
+  ws: null, tries: 0, timer: 0, state: 'start', live: false,
+  fine() { if (this.state !== 'ok') { this.state = 'ok'; emit('link'); if (!this.live) this.retry(); } },
+  failed() {
+    if (this.state !== 'down') { this.state = 'down'; emit('link'); }
+    this.later();
+  },
+  later() {
+    if (this.timer) return;
+    const wait = Math.min(30000, 1000 * 2 ** this.tries++) * (0.6 + Math.random() * 0.4);
+    this.timer = setTimeout(() => { this.timer = 0; this.connect(); }, wait);
+  },
+  retry() { this.tries = 0; clearTimeout(this.timer); this.timer = 0; this.connect(); },
+  connect() {
+    if (!signedIn || this.ws) return;
+    let opened = false;
+    const ws = (this.ws = new WebSocket(wsUrl('/events')));
+    ws.onopen = () => {
+      opened = true;
+      this.tries = 0;
+      this.live = true;
+      this.state = 'ok';
+      emit('link');
+      // Пока связи не было, события терялись.
+      refreshAll();
+    };
+    ws.onmessage = (e) => {
+      if (typeof e.data !== 'string') return;
+      try { incoming(JSON.parse(e.data)); } catch { /* не JSON */ }
+    };
+    ws.onclose = async () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.live = false;
+      emit('link');
+      if (!signedIn) return;
+      this.later();
+      // Причину отказа WebSocket не сообщает: обычный запрос различит обрыв, конец сессии и отсутствие событий.
+      if (opened || this.state !== 'ok') await refresh('machines');
+    };
+  },
+  close() { signedIn = false; clearTimeout(this.timer); this.timer = 0; this.ws?.close(); this.ws = null; },
+};
+
+const wsUrl = (path) => `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}${API}${path}`;
+
+function incoming(ev) {
+  if (!isObj(ev)) return;
+  const kind = String(ev.t ?? '');
+  if (kind.startsWith('machine')) refresh('machines');
+  else if (kind.startsWith('task')) emit('task', ev);
+  else if (kind.startsWith('approval')) { refresh('approvals'); emit('task', ev); }
+  else if (kind.startsWith('token') || kind.startsWith('llm')) refresh('tokens');
+  else if (kind.startsWith('script')) refresh('scripts');
+  else if (kind.startsWith('module')) { refresh('modules'); refresh('machines'); }
+}
+
+function refreshAll() {
+  for (const kind of ['machines', 'approvals', 'tokens', 'modules']) {
+    // О чём сервер ещё не знает, не спрашиваем каждые 15 секунд.
+    if (!failed[kind] || !absent(failed[kind]) || link.live) refresh(kind);
+  }
+  emit('task', {});
+}
+
+setInterval(() => { if (signedIn && !link.live && link.state === 'ok' && !document.hidden) refreshAll(); }, 15000);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !signedIn) return;
+  if (link.live) refreshAll(); else link.retry();
+});
+addEventListener('online', () => { if (signedIn && !link.live) link.retry(); });
+
+// ---------- Диалоги и сообщения ----------
+
+const toasts = h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' });
+
+function toast(text, bad) {
+  const el = h('div', { class: bad ? 'toast bad' : 'toast' }, text);
+  // Модальный диалог закрывает всё под собой, поэтому сообщение показываем внутри него.
+  const top = [...document.querySelectorAll('dialog[open]')].pop();
+  (top || document.body).append(toasts);
+  toasts.append(el);
+  setTimeout(() => el.remove(), bad ? 8000 : 3000);
+}
+
+let dialogs = 0;
+
+/**
+ * Модальное окно. `submit` может бросить ошибку: она покажется внутри, окно останется.
+ * Возвращает результат `submit` (или true) либо undefined, если окно закрыли.
+ */
+function dialog({ title, body, ok = 'Готово', cancel = 'Отмена', danger, submit, wide, onclose }) {
+  return new Promise((done) => {
+    let result;
+    const id = `dlg${++dialogs}`;
+    const error = h('p', { class: 'error', role: 'alert', hidden: true });
+    const okBtn = ok && h('button', { type: 'submit', class: danger ? 'danger solid' : 'primary' }, ok);
+    const noBtn = h('button', { type: 'button', onclick: () => box.close() }, cancel);
+    const form = h('form', {
+      novalidate: true,
+      async onsubmit(e) {
+        e.preventDefault();
+        if (!okBtn || okBtn.disabled) return;
+        okBtn.disabled = true;
+        error.hidden = true;
+        try {
+          result = submit ? ((await submit()) ?? true) : true;
+          box.close();
+        } catch (e2) {
+          error.textContent = explain(e2);
+          error.hidden = false;
+          okBtn.disabled = false;
+        }
+      },
+    }, h('h2', { id }, title), h('div', { class: 'dlg-body' }, body), error, h('div', { class: 'row end' }, noBtn, okBtn));
+    const box = h('dialog', { 'aria-labelledby': id, class: wide ? 'wide' : null }, form);
+    box.addEventListener('close', () => {
+      if (box.contains(toasts)) document.body.append(toasts);
+      box.remove();
+      onclose?.();
+      done(result);
+    });
+    document.body.append(box);
+    box.showModal();
+    // У опасного вопроса Enter сразу после открытия не должен ничего удалить.
+    (danger ? noBtn : box.querySelector('.dlg-body :is(input, textarea, select)') || okBtn || noBtn).focus();
+  });
+}
+
+const confirmBox = (title, body, ok, submit) => dialog({ title, body, ok, danger: true, submit });
+
+function field(label, input, hint) {
+  const id = `f${++dialogs}`;
+  input.id = id;
+  if (hint) input.setAttribute('aria-describedby', `${id}h`);
+  return h('div', { class: 'field' }, h('label', { for: id }, label), input, hint && h('p', { class: 'hint', id: `${id}h` }, hint));
+}
+
+function check(label, props) {
+  const box = h('input', { type: 'checkbox', ...props });
+  const el = h('label', { class: 'check' }, box, h('span', null, label));
+  return { el, box };
+}
+
+const select = (options, value, props) =>
+  h('select', { ...props, value }, options.map(([v, text]) => h('option', { value: v }, text)));
+
+/** Кнопка, которая на время работы выключается и сама показывает ошибку. */
+function button(text, act, cls) {
+  const b = h('button', {
+    type: 'button', class: cls,
+    async onclick() {
+      b.disabled = true;
+      try { await act(b); } catch (e) { if (e?.name !== 'AbortError') toast(explain(e), true); }
+      b.disabled = false;
+    },
+  }, text);
+  return b;
+}
+
+const note = (...kids) => h('div', { class: 'note' }, kids);
+const soon = (what) => note(h('strong', null, 'Пока недоступно. '), what);
+
+/** Единый вид «загрузка / нет такого раздела / ошибка». Возвращает null, если показывать нечего. */
+function stateOf(kind, what) {
+  const e = failed[kind];
+  if (e && absent(e)) return soon(what);
+  if (e && !S[kind]) return note(h('strong', null, 'Не загрузилось. '), explain(e), ' ', button('Повторить', () => refresh(kind)));
+  if (!S[kind]) return h('p', { class: 'muted' }, 'Загрузка…');
+  return null;
+}
+
+// ---------- Вход ----------
+
+let signedIn = false;
+let signing = null;
+
+function signIn(expired) {
+  return (signing ??= new Promise((done) => {
+    const error = h('p', { class: 'error', role: 'alert', hidden: true });
+    const password = h('input', { type: 'password', name: 'password', autocomplete: 'current-password', required: true });
+    const totp = h('input', { name: 'totp', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 7, required: true, class: 'code' });
+    const go = h('button', { type: 'submit', class: 'primary' }, 'Войти');
+    const again = expired && signedIn;
+    const fail = (text, el) => { error.textContent = text; error.hidden = false; el?.focus(); };
+    const box = h('dialog', { class: 'login', 'aria-labelledby': 'login-title' }, h('form', {
+      novalidate: true,
+      async onsubmit(e) {
+        e.preventDefault();
+        const code = totp.value.replace(/\D/g, '');
+        if (!password.value) return fail('Введите пароль.', password);
+        if (code.length !== 6) return fail('Код состоит из шести цифр.', totp);
+        go.disabled = true;
+        error.hidden = true;
+        try {
+          await api('POST', '/login', { password: password.value, totp: code }, { auth: false });
+          epoch++;
+          signedIn = true;
+          signing = null;
+          box.remove();
+          done();
+          link.retry();
+        } catch (e2) {
+          totp.value = '';
+          fail(e2.code === 'bad_credentials' ? 'Неверный пароль или код. Каждый код срабатывает один раз: дождитесь следующего.' : explain(e2),
+            e2.code === 'bad_credentials' ? totp : null);
+        }
+        go.disabled = false;
+      },
+    },
+    h('h1', { id: 'login-title' }, 'homectl'),
+    h('p', { class: 'muted' }, again ? 'Сессия закончилась. Войдите снова: открытое и введённое не пропадёт.' : 'Управление своими компьютерами.'),
+    // Менеджерам паролей нужно имя, хотя сервер его не спрашивает.
+    h('input', { class: 'sr', name: 'username', autocomplete: 'username', value: 'homectl', tabindex: -1, 'aria-hidden': 'true', readonly: true }),
+    field('Пароль', password), field('Код из приложения', totp), error, go));
+    box.addEventListener('cancel', (e) => e.preventDefault());
+    // Повторный Esc браузер закрывает уже без спроса.
+    box.addEventListener('close', () => { if (box.isConnected) box.showModal(); });
+    document.body.append(box);
+    box.showModal();
+    password.focus();
+  }));
+}
+
+async function signOut() {
+  const open = [...terminals.values()].some((t) => t.active) || uploads.some((u) => u.busy);
+  if (open && !(await confirmBox('Выйти?', h('p', null, 'Открытые терминалы закроются, загрузка файлов прервётся.'), 'Выйти'))) return;
+  await api('POST', '/logout');
+  link.close();
+  leaving = true;
+  store('sessionStorage', 'hc.terms', null);
+  location.replace('/');
+}
+
+let leaving = false;
+addEventListener('beforeunload', (e) => { if (!leaving && uploads.some((u) => u.busy)) e.preventDefault(); });
+
+// ---------- Задачи ----------
+
+const STATES = {
+  awaiting_input: ['ждёт файл', 'wait'], pending_approval: ['ждёт подтверждения', 'wait'], queued: ['в очереди', 'wait'],
+  sent: ['отправлена', 'run'], running: ['выполняется', 'run'], ok: ['готово', 'ok'], error: ['ошибка', 'bad'],
+  cancelled: ['отменена', 'off'], timeout: ['не уложилась в срок', 'bad'], lost: ['связь с машиной оборвалась', 'bad'],
+  expired: ['машина не в сети', 'off'], denied: ['отклонена', 'off'],
+};
+
+const badge = (state) => {
+  const [text, cls] = STATES[state] ?? [clean(state), 'off'];
+  return h('span', { class: `badge ${cls}` }, text);
+};
+
+class TaskFailed extends Error {
+  constructor(task) {
+    const e = task.error;
+    const text = isObj(e) ? [CODES[e.code] ?? clean(e.code), clean(e.message)].filter(Boolean).join(' ') : `Задача: ${STATES[task.state]?.[0] ?? clean(task.state)}.`;
+    super(text);
+    this.task = task;
+  }
+}
+
+/** Ждёт конца задачи. Событие будит раньше таймера, но не чаще раза в 150 мс. */
+async function follow(id, { signal, update } = {}) {
+  let delay = 150;
+  let seen = '';
+  for (;;) {
+    let t = null;
+    try {
+      t = await api('GET', `/tasks/${id}`, null, { signal });
+    } catch (e) {
+      if (!e.offline) throw e;
+    }
+    if (t) {
+      update?.(t);
+      if (FINAL.has(t.state)) return t;
+      const size = (t.stdout?.length ?? 0) + (t.stderr?.length ?? 0);
+      const mark = `${t.state} ${size}`;
+      const idle = t.state === 'queued' || t.state === 'pending_approval' || t.state === 'awaiting_input';
+      // Ответ приносит весь вывод целиком, поэтому большой спрашиваем реже.
+      const cap = idle ? 4000 : size > 200000 ? 2500 : 1000;
+      delay = mark === seen ? Math.min(delay * 1.6, cap) : Math.min(250, cap);
+      if (size > 200000) delay = 2500;
+      seen = mark;
+    } else delay = 2000;
+    await sleep(150, signal);
+    await wake(id, delay, signal);
+  }
+}
+
+async function wake(id, ms, signal) {
+  const done = new AbortController();
+  const hit = new Promise((ok) => on('task', (ev) => { if (ev.id === id) ok(); }, done.signal));
+  await Promise.race([hit, sleep(ms, signal)]).finally(() => done.abort());
+}
+
+const create = (spec, signal) => api('POST', '/tasks', spec, { signal });
+
+/** Создаёт задачу, ждёт и возвращает её; неудачный итог бросает `TaskFailed`. */
+async function run(machineId, module, action, args = {}, { signal, ...extra } = {}) {
+  return settle(await create({ machine: machineId, module, action, args, ...extra }, signal), signal);
+}
+
+async function settle({ id }, signal) {
+  const t = await follow(id, { signal });
+  if (t.state !== 'ok') throw new TaskFailed(t);
+  return t;
+}
+
+const artifactUrl = (id, name) => `${API}/tasks/${id}/artifacts/${encodeURIComponent(name)}`;
+
+function save(id, name) {
+  const a = h('a', { href: artifactUrl(id, name), download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+/** Картинкой считаем только то, что ею начинается: тип от модуля ничего не значит. */
+async function pictureUrl(id, name, signal) {
+  const blob = await (await request('GET', `/tasks/${id}/artifacts/${encodeURIComponent(name)}`, null, { signal, timeout: 120000 })).blob();
+  const b = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+  const text = String.fromCharCode(...b);
+  const type = text.startsWith('\x89PNG') ? 'image/png' : b[0] === 0xff && b[1] === 0xd8 ? 'image/jpeg'
+    : text.startsWith('RIFF') && text.endsWith('WEBP') ? 'image/webp' : text.startsWith('BM') ? 'image/bmp' : null;
+  if (!type) throw new Error('Это не картинка: доступно только скачивание.');
+  return URL.createObjectURL(new Blob([blob], { type }));
+}
+
+function argList(args) {
+  const rows = Object.entries(isObj(args) ? args : {});
+  if (!rows.length) return h('p', { class: 'muted' }, 'Без параметров');
+  return h('dl', { class: 'args' }, rows.map(([k, v]) => [
+    h('dt', null, clean(k)), h('dd', null, h('pre', null, clean(typeof v === 'string' ? v : JSON.stringify(v, null, 1)))),
+  ]));
+}
+
+/** Живой вид одной задачи. `full` добавляет параметры и повтор: для отдельной страницы. */
+function taskView(id, { signal, full, onend }) {
+  const head = h('div', { class: 'row' });
+  const params = h('div');
+  const out = h('pre', { class: 'out', tabindex: 0, 'aria-label': 'Вывод', hidden: true });
+  const tail = h('div', { class: 'stack' });
+  const el = h('section', { class: 'task', 'aria-live': 'off' }, head, params, out, tail);
+  const shown = { stdout: '', stderr: '' };
+  const parts = { stdout: h('span'), stderr: h('span', { class: 'err' }) };
+  out.append(parts.stdout, parts.stderr);
+  let first = true;
+
+  const output = (t) => {
+    const atEnd = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+    for (const s of ['stdout', 'stderr']) {
+      const text = clean(stripAnsi(String(t[s] ?? '').replace(/\r\n/g, '\n').replace(/[^\n]*\r(?!\n)/g, '')));
+      if (text === shown[s]) continue;
+      if (text.startsWith(shown[s])) parts[s].append(document.createTextNode(text.slice(shown[s].length)));
+      else parts[s].textContent = text;
+      shown[s] = text;
+    }
+    out.hidden = !shown.stdout && !shown.stderr;
+    if (atEnd) out.scrollTop = out.scrollHeight;
+  };
+
+  const update = (t) => {
+    const end = FINAL.has(t.state);
+    const kids = [badge(t.state)];
+    if (end && Number.isInteger(t.exit_code) && t.exit_code !== 0) kids.push(h('span', { class: 'muted' }, `код ${t.exit_code}`));
+    if (full) kids.push(h('span', { class: 'muted' }, timeEl(t.created_at)));
+    kids.push(h('span', { class: 'grow' }));
+    if (!end) kids.push(button('Отменить', () => api('DELETE', `/tasks/${id}`)));
+    if (end && (shown.stdout || t.stdout)) kids.push(button('Копировать вывод', () => copy(shown.stdout)));
+    if (!full) kids.push(h('a', { class: 'btn', href: `#/tasks/${id}` }, `Задача ${id}`));
+    // Кнопка под пальцем не должна пересоздаваться на каждый опрос.
+    const mark = `${t.state}|${t.exit_code}`;
+    if (head.dataset.mark !== mark) { head.dataset.mark = mark; fill(head, kids); }
+    if (full && first) {
+      fill(params, h('h2', null, 'Что выполнено'), h('p', null, 'Модуль ', h('code', null, clean(t.module)), ', действие ', h('code', null, clean(t.action)),
+        ', машина ', machine(t.machine) ? h('a', { href: `#/m/${t.machine}` }, bdi(machineName(t.machine))) : machineName(t.machine),
+        t.run_as === 'system' ? ', от имени системы' : ''), argList(t.args));
+    }
+    first = false;
+    output(t);
+    if (!end) return;
+    const bits = [];
+    if (t.error) bits.push(h('p', { class: 'error' }, new TaskFailed(t).message));
+    if (t.truncated?.stdout || t.truncated?.stderr) bits.push(h('p', { class: 'muted' }, 'Вывод длиннее 1 МБ, остаток не сохранён.'));
+    if (t.result !== null && t.result !== undefined) {
+      const text = typeof t.result === 'string' ? t.result : JSON.stringify(t.result, null, 2);
+      bits.push(h('details', { open: text.length < 2000 }, h('summary', null, 'Результат'), h('pre', { class: 'out', tabindex: 0 }, clean(text))));
+    }
+    const files = arr(t.artifacts).filter((a) => isObj(a) && typeof a.name === 'string');
+    if (files.length) bits.push(h('ul', { class: 'list' }, files.map((a) => fileRow(id, a, signal))));
+    if (t.state === 'ok' && !bits.length && out.hidden) bits.push(h('p', { class: 'muted' }, 'Выполнено, вывода нет.'));
+    fill(tail, bits);
+  };
+
+  follow(id, { signal, update }).then((t) => onend?.(t), (e) => {
+    if (e?.name === 'AbortError') return;
+    fill(head, h('p', { class: 'error' }, e.status === 404 ? 'Такой задачи нет: она удалена или ещё не создана.' : explain(e)));
+  });
+  return el;
+}
+
+function fileRow(id, a, signal) {
+  const view = h('div');
+  const open = /\.(png|jpe?g|webp|bmp)$/i.test(a.name) && button('Показать', async (b) => {
+    const url = await pictureUrl(id, a.name, signal);
+    signal?.addEventListener('abort', () => URL.revokeObjectURL(url));
+    fill(view, h('img', { src: url, alt: 'Файл-результат', class: 'shot' }));
+    b.hidden = true;
+  });
+  return h('li', null, h('div', { class: 'row' }, bdi(a.name, 'grow wrap'), h('span', { class: 'muted' }, bytes(a.size)), open,
+    button('Скачать', () => save(id, a.name))), view);
+}
+
+// ---------- Загрузка файлов ----------
+
+const uploads = [];
+const PENDING = 'hc.uploads';
+const pending = () => arr(store('localStorage', PENDING)).filter((p) => isObj(p) && nowS() - p.at < 86400);
+
+function remember(u, on_) {
+  const rest = pending().filter((p) => p.task !== u.task);
+  if (on_) rest.push({ task: u.task, machine: u.machine, path: u.path, name: u.file.name, size: u.file.size, mtime: u.file.lastModified, at: nowS() });
+  store('localStorage', PENDING, rest);
+}
+
+function upload({ machine: m, module = 'files', action = 'write', args, label, file, run_as }) {
+  // Тот же файл на тот же путь продолжает начатую загрузку, в том числе после перезагрузки страницы.
+  const old = module === 'files' && !run_as && pending().find((p) => p.machine === m && p.path === args.path && p.name === file.name
+    && p.size === file.size && p.mtime === file.lastModified && !uploads.some((u) => u.task === p.task));
+  const u = { machine: m, module, action, args, path: label, file, run_as, sent: 0, task: old ? old.task : null, busy: true, text: 'ждёт очереди', ac: new AbortController() };
+  uploads.push(u);
+  emit('uploads');
+  pump();
+  return u;
+}
+
+let pumping = false;
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  for (let u; (u = uploads.find((x) => x.busy)); ) {
+    const say = (text) => { u.text = text; emit('uploads'); };
+    try {
+      await send(u, say);
+      say('готово');
+      u.ok = true;
+      emit('uploaded', u);
+    } catch (e) {
+      u.bad = !u.stopped;
+      say(u.stopped ? 'отменено' : explain(e));
+      if (e instanceof TaskFailed || e.status === 404) { remember(u, false); u.task = null; }
+    }
+    u.busy = false;
+    emit('uploads');
+  }
+  pumping = false;
+}
+
+async function send(u, say) {
+  const { signal } = u.ac;
+  const size = u.file.size;
+  if (!u.task) {
+    const input = { size };
+    if (size <= HASH_LIMIT && crypto.subtle) {
+      say('считаем контрольную сумму');
+      const sum = await crypto.subtle.digest('SHA-256', await u.file.arrayBuffer().catch(() => { throw new Error('Файл не читается: возможно, он изменился или удалён.'); }));
+      input.sha256 = [...new Uint8Array(sum)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    const spec = { machine: u.machine, module: u.module, action: u.action, args: u.args, input };
+    if (u.run_as) spec.run_as = u.run_as;
+    u.task = (await create(spec, signal)).id;
+    if (u.module === 'files') remember(u, true);
+  }
+  let offset = null;
+  let stuck = 0;
+  let pause = 1000;
+  while (offset === null || offset < size) {
+    try {
+      if (offset === null) {
+        const t = await api('GET', `/tasks/${u.task}`, null, { signal });
+        if (t.state !== 'awaiting_input') break;
+        offset = Number((await api('GET', `/tasks/${u.task}/input`, null, { signal })).offset) || 0;
+        if (offset >= size) break;
+      }
+      u.sent = offset;
+      say('передаём на сервер');
+      const end = Math.min(offset + CHUNK, size);
+      const r = await api('PUT', `/tasks/${u.task}/input`, u.file.slice(offset, end), {
+        signal, timeout: 180000,
+        headers: { 'Content-Range': `bytes ${offset}-${end - 1}/${size}`, 'Content-Type': 'application/octet-stream' },
+      });
+      const next = Number.isInteger(r.offset) ? r.offset : end;
+      stuck = next > offset ? 0 : stuck + 1;
+      offset = next;
+      pause = 1000;
+    } catch (e) {
+      if (e.status === 409 && Number.isInteger(e.body?.offset)) {
+        stuck++;
+        offset = e.body.offset;
+      } else if (e.status === 409) {
+        // Прежний кусок ещё пишется или файл уже принят: выяснит следующий круг.
+        stuck++;
+        await sleep(1000, signal);
+        offset = null;
+      } else if (e.offline) {
+        say('нет связи, продолжим сами');
+        await sleep(pause, signal);
+        pause = Math.min(pause * 2, 15000);
+        offset = null;
+      } else throw e;
+    }
+    if (stuck > 5) throw new Error('Сервер не принимает файл: загрузка не сдвигается.');
+  }
+  u.sent = size;
+  say('сервер передаёт на машину');
+  const t = await follow(u.task, { signal });
+  remember(u, false);
+  if (t.state !== 'ok') throw new TaskFailed(t);
+}
+
+function stopUpload(u) {
+  u.stopped = true;
+  u.busy = false;
+  u.ac.abort();
+  if (u.task) { remember(u, false); api('DELETE', `/tasks/${u.task}`).catch(() => {}); }
+}
+
+function uploadRow(u) {
+  const part = u.file.size ? u.sent / u.file.size : u.ok ? 1 : 0;
+  return h('li', null,
+    h('div', { class: 'row' }, h('span', { class: 'grow wrap' }, bdi(u.path)),
+      u.busy ? button('Прервать', () => stopUpload(u)) : [
+        u.bad && button('Повторить', () => { u.busy = true; u.bad = false; u.ac = new AbortController(); emit('uploads'); pump(); }),
+        button('Убрать', () => { uploads.splice(uploads.indexOf(u), 1); emit('uploads'); }, 'quiet')]),
+    u.busy && h('progress', { max: 1, value: part, 'aria-label': `Загрузка: ${clean(u.file.name)}` }),
+    h('p', { class: u.bad ? 'error' : 'muted' }, u.text, u.busy && u.sent > 0 ? `, ${bytes(u.sent)} из ${bytes(u.file.size)}` : ''));
+}
+
+// ---------- Терминал ----------
+
+const terminals = new Map();
+const KEEP = 256 * 1024;
+
+/** Сессия живёт отдельно от вкладки: переход к файлам и обратно её не рвёт. */
+class Session {
+  constructor(m) {
+    this.machine = m;
+    this.log = [];
+    this.logSize = 0;
+    this.sink = null;
+    this.state = 'start';
+    this.text = 'Подключение…';
+    this.cols = 80;
+    this.rows = 24;
+  }
+  get active() { return ['start', 'live', 'retry'].includes(this.state); }
+
+  set(state, text) {
+    this.state = state;
+    this.text = text;
+    const saved = store('sessionStorage', 'hc.terms') || {};
+    if (this.active && this.task) saved[this.machine] = this.task; else delete saved[this.machine];
+    store('sessionStorage', 'hc.terms', saved);
+    emit('terminal', this.machine);
+  }
+
+  async start(run_as) {
+    try {
+      const spec = { machine: this.machine, module: 'exec', action: 'shell', args: { cols: this.cols, rows: this.rows }, timeout_ms: null };
+      if (run_as) spec.run_as = run_as;
+      const r = await create(spec);
+      this.task = r.id;
+      if (this.closed) return void api('DELETE', `/tasks/${r.id}`).catch(() => {});
+      if (FINAL.has(r.state)) return this.ended();
+      this.connect();
+    } catch (e) {
+      this.set('error', explain(e));
+    }
+  }
+
+  connect() {
+    const ws = (this.ws = new WebSocket(wsUrl(`/tasks/${this.task}/stream`)));
+    ws.binaryType = 'arraybuffer';
+    let fresh = true;
+    ws.onopen = () => {
+      this.lostAt = 0;
+      this.tries = 0;
+      this.set('live', '');
+      this.resize(this.cols, this.rows, true);
+    };
+    ws.onmessage = (e) => {
+      if (typeof e.data === 'string') {
+        let m;
+        try { m = JSON.parse(e.data); } catch { return; }
+        if (isObj(m) && m.t === 'done') this.ended(m);
+        return;
+      }
+      const replay = fresh && this.logSize > 0;
+      if (fresh) {
+        // При повторном подключении сервер присылает последние 256 КиБ заново.
+        fresh = false;
+        this.log = [];
+        this.logSize = 0;
+        this.sink?.reset();
+      }
+      const data = new Uint8Array(e.data);
+      if (data[0] !== 1 && data[0] !== 2) return;
+      this.push(data.subarray(1), replay);
+    };
+    ws.onclose = (e) => {
+      if (this.ws !== ws || !this.active) return;
+      this.ws = null;
+      this.lostAt ||= Date.now();
+      // 4001: сессию забрала другая вкладка, спорить с ней нельзя.
+      if (e.code === 4001) return this.asked();
+      if (Date.now() - this.lostAt > 60000) return this.asked();
+      this.set('retry', 'Связь оборвалась, подключаемся снова…');
+      this.tries = (this.tries ?? 0) + 1;
+      this.timer = setTimeout(() => this.connect(), Math.min(5000, 400 * 2 ** this.tries));
+    };
+  }
+
+  /** Почему закрылось, знает только сама задача. */
+  async asked() {
+    try {
+      const t = await api('GET', `/tasks/${this.task}`);
+      if (FINAL.has(t.state)) this.ended(t);
+      else this.set('parked', 'Терминал отключён: возможно, он открыт в другом окне.');
+    } catch (e) {
+      this.set('error', absent(e) ? 'Пока недоступно: сервер ещё не умеет терминал.' : explain(e));
+    }
+  }
+
+  async ended(m) {
+    const t = m?.error || m?.state ? m : await api('GET', `/tasks/${this.task}`).catch(() => null);
+    this.set('ended', isObj(t?.error) ? new TaskFailed(t).message : t?.state === 'expired' ? 'Машина не в сети.' : 'Терминал закрыт.');
+    this.ws?.close();
+  }
+
+  push(data, replay) {
+    this.log.push(data);
+    this.logSize += data.length;
+    while (this.logSize > KEEP && this.log.length > 1) this.logSize -= this.log.shift().length;
+    this.sink?.write(data, replay);
+  }
+
+  input(data) {
+    if (this.ws?.readyState !== 1) return;
+    const b = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+    for (let i = 0; i < b.length; i += 32768) {
+      const part = b.subarray(i, i + 32768);
+      const f = new Uint8Array(part.length + 1);
+      f.set(part, 1);
+      this.ws.send(f);
+    }
+  }
+
+  resize(cols, rows, force) {
+    if (!force && cols === this.cols && rows === this.rows) return;
+    Object.assign(this, { cols, rows });
+    if (this.ws?.readyState === 1) this.ws.send(JSON.stringify({ t: 'resize', cols, rows }));
+  }
+
+  close() {
+    this.closed = true;
+    clearTimeout(this.timer);
+    if (this.task && this.active) api('DELETE', `/tasks/${this.task}`).catch(() => {});
+    this.set('ended', 'Терминал закрыт.');
+    this.ws?.close();
+  }
+}
+
+let xterm = null;
+function loadXterm() {
+  const script = (name) => new Promise((ok, no) => {
+    document.head.append(h('script', { src: `/assets/vendor/${name}`, onload: ok, onerror: () => no(new Error(name)) }));
+  });
+  return (xterm ??= (async () => {
+    document.head.append(h('link', { rel: 'stylesheet', href: '/assets/vendor/xterm.css' }));
+    await script('xterm.js');
+    await script('addon-fit.js');
+    if (!window.Terminal || !window.FitAddon) throw new Error('xterm');
+  })().catch((e) => { xterm = null; throw e; }));
+}
+
+const dark = matchMedia('(prefers-color-scheme: dark)');
+function termTheme() {
+  const css = getComputedStyle(document.documentElement);
+  const v = (n) => css.getPropertyValue(n).trim();
+  const base = { background: v('--term'), foreground: v('--ink'), cursor: v('--accent'), cursorAccent: v('--term'), selectionBackground: v('--select') };
+  if (dark.matches) return base;
+  // Палитра xterm рассчитана на тёмный фон: жёлтый и белый на светлом не видны.
+  return { ...base, black: '#1d2423', red: '#a8261c', green: '#1f6b34', yellow: '#7a5800', blue: '#1d55a5', magenta: '#85358a', cyan: '#0f6a70', white: '#5a6462',
+    brightBlack: '#6a7472', brightRed: '#c13a2e', brightGreen: '#2b7d42', brightYellow: '#8a6500', brightBlue: '#2f68bb', brightMagenta: '#99469e', brightCyan: '#1c7a80', brightWhite: '#3a4442' };
+}
+
+/** Настоящий терминал. Бросает ошибку, если xterm.js не загрузился. */
+async function richSink(session, box, signal) {
+  await loadXterm();
+  if (signal.aborted) return null;
+  const term = new window.Terminal({
+    fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--mono'), fontSize: 13, scrollback: 5000,
+    cursorBlink: false, theme: termTheme(), minimumContrastRatio: 4.5,
+    linkHandler: {
+      activate(_e, url) {
+        if (!/^https?:\/\//i.test(url)) return;
+        dialog({ title: 'Открыть ссылку?', body: [h('p', null, 'Ссылку прислала программа в терминале.'), h('pre', { class: 'out' }, clean(url))], ok: 'Открыть', danger: true,
+          submit: () => { window.open(url, '_blank', 'noopener,noreferrer'); } });
+      },
+    },
+  });
+  const fit = new window.FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(box);
+  let ctrl = false;
+  let muted = 0;
+  term.onData((d) => {
+    if (muted) return;
+    if (ctrl && d.length === 1) { d = String.fromCharCode(d.toUpperCase().charCodeAt(0) & 31); sink.setCtrl(false); }
+    session.input(d);
+  });
+  term.onBinary((d) => session.input(Uint8Array.from(d, (c) => c.charCodeAt(0))));
+  term.onResize(({ cols, rows }) => session.resize(cols, rows));
+  const refit = () => { if (box.clientWidth > 0) fit.fit(); };
+  const watch = new ResizeObserver(refit);
+  watch.observe(box);
+  refit();
+  const theme = () => { term.options.theme = termTheme(); };
+  dark.addEventListener('change', theme);
+  const sink = {
+    // На запросы терминалу в старом выводе xterm ответил бы снова, и ответ попал бы в командную строку.
+    write(d, replay) { if (replay) muted++; term.write(d, () => { if (replay) muted--; }); },
+    reset: () => term.reset(), focus: () => term.focus(),
+    keys: true, onctrl: null, setCtrl(v) { ctrl = v; this.onctrl?.(v); }, get ctrl() { return ctrl; },
+    dispose() { watch.disconnect(); dark.removeEventListener('change', theme); term.dispose(); },
+  };
+  return sink;
+}
+
+/** Запасное поле: вывод без управляющих последовательностей и ввод строками. */
+function plainSink(session, box) {
+  const text = h('pre', { class: 'out plain', tabindex: 0, 'aria-label': 'Вывод терминала' });
+  const line = h('input', { class: 'mono grow', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', 'aria-label': 'Строка ввода' });
+  box.append(text, h('form', { class: 'row', onsubmit(e) { e.preventDefault(); session.input(`${line.value}\r`); line.value = ''; } }, line, h('button', { type: 'submit' }, 'Ввод')));
+  let decoder = new TextDecoder();
+  let raw = '';
+  let drawn = 0;
+  const draw = () => {
+    drawn = 0;
+    // Незаконченная последовательность в хвосте дождётся следующего куска.
+    const cut = raw.search(/\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*)?$/);
+    let s = stripAnsi(cut >= 0 ? raw.slice(0, cut) : raw).replace(/\r+\n/g, '\n').replace(/[^\n]*\r(?!$)/g, '');
+    while (/[^\n\b]\x08/.test(s)) s = s.replace(/[^\n\b]\x08/g, '');
+    text.textContent = clean(s.replace(/[\x07\x08\r]/g, ''));
+    text.scrollTop = text.scrollHeight;
+  };
+  session.resize(Math.max(40, Math.min(120, Math.floor(box.clientWidth / 8))), 30);
+  return {
+    write(d) { raw = (raw + decoder.decode(d, { stream: true })).slice(-100000); drawn ||= requestAnimationFrame(draw); },
+    reset() { raw = ''; decoder = new TextDecoder(); draw(); }, focus: () => line.focus(), dispose() { cancelAnimationFrame(drawn); },
+  };
+}
+
+// ---------- Экраны: машины ----------
+
+function machinesView({ signal }) {
+  const list = h('ul', { class: 'machines' });
+  const filter = h('input', { type: 'search', placeholder: 'Имя, система, группа', 'aria-label': 'Найти машину', oninput: () => draw() });
+  const chips = h('div', { class: 'row' });
+  let group = '';
+  const draw = () => {
+    const wait = stateOf('machines', 'Список машин появится, когда сервер его поддержит.');
+    if (wait) return void fill(list, h('li', null, wait));
+    const groups = [...new Set(S.machines.flatMap((m) => arr(m.groups).map(String)))].sort();
+    if (!groups.includes(group)) group = '';
+    fill(chips, groups.length > 0 && [
+      ['', ...groups].map((g) => h('button', { type: 'button', class: 'chip', 'aria-pressed': String(g === group), onclick: () => { group = g; draw(); } }, g ? clean(g) : 'Все')),
+      group && h('a', { class: 'btn', href: `#/group/${encodeURIComponent(group)}` }, 'Команда на группу')]);
+    const q = filter.value.trim().toLowerCase();
+    const found = S.machines.filter((m) => (!group || arr(m.groups).includes(group))
+      && (!q || [m.name, m.hostname, m.os, ...arr(m.groups)].join(' ').toLowerCase().includes(q)))
+      .sort((a, b) => Number(b.online) - Number(a.online) || String(a.name).localeCompare(String(b.name), 'ru', { numeric: true }));
+    if (!S.machines.length) {
+      return void fill(list, h('li', null, note(h('p', null, 'Машин пока нет. Добавьте первую: панель выдаст строку подключения, а на компьютере нужно один раз запустить программу-агент.'),
+        h('button', { type: 'button', class: 'primary', onclick: addMachine }, 'Добавить машину'))));
+    }
+    fill(list, found.length ? found.map(machineRow) : h('li', null, h('p', { class: 'muted' }, 'Ничего не найдено.')));
+  };
+  on('machines', draw, signal);
+  draw();
+  return { title: 'Машины', el: [
+    h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Машины'), filter, h('button', { type: 'button', class: 'primary', onclick: addMachine }, 'Добавить')), chips, list] };
+}
+
+const status = (m) => h('span', { class: m.online ? 'dot on' : 'dot' }, m.needs_update ? 'требует обновления' : m.online ? 'в сети' : ['не в сети', m.last_seen > 0 && `, ${ago(m.last_seen)}`]);
+
+function machineRow(m) {
+  const mods = arr(m.modules).filter(isObj);
+  return h('li', null, h('a', { class: 'machine', href: `#/m/${m.id}` },
+    h('span', { class: 'who' }, bdi(m.name, 'name'), h('span', { class: 'muted' }, bdi(m.hostname), ', ', osName(m))),
+    status(m),
+    h('span', { class: 'mods muted' }, mods.length ? mods.map((x) => clean(x.name)).join(', ') : 'модулей нет'),
+    h('span', { class: 'groups' }, arr(m.groups).map((g) => h('span', { class: 'tag' }, clean(g))))));
+}
+
+async function addMachine() {
+  const name = h('input', { maxlength: 128, autocomplete: 'off', required: true });
+  const r = await dialog({
+    title: 'Добавить машину', ok: 'Получить строку',
+    body: field('Как назвать компьютер', name, 'Например: Ноутбук. Имя можно поменять потом.'),
+    async submit() {
+      if (!name.value.trim()) throw new Error('Введите имя.');
+      return api('POST', '/enroll', { name: name.value.trim() });
+    },
+  });
+  if (!r) return;
+  const before = new Set(arr(S.machines).map((m) => m.id));
+  const left = h('p', { class: 'muted' });
+  const line = h('textarea', { class: 'mono', readonly: true, rows: 4, 'aria-label': 'Строка подключения', value: r.connect, onfocus() { this.select(); } });
+  const code = (s) => h('pre', { class: 'out' }, s);
+  const done = new AbortController();
+  const tick = () => {
+    const s = r.expires_at - nowS();
+    left.textContent = s > 0 ? `Действует один раз, ещё ${span(s)}. Никому её не показывайте.` : 'Срок строки вышел. Закройте окно и получите новую.';
+  };
+  const timer = setInterval(() => { tick(); if (!link.live && Math.round(nowS()) % 5 === 0) refresh('machines'); }, 1000);
+  tick();
+  const state = h('p', { role: 'status' }, 'Ждём подключения…');
+  on('machines', () => {
+    const m = arr(S.machines).find((x) => !before.has(x.id));
+    if (m) fill(state, h('strong', null, 'Подключилась: '), h('a', { href: `#/m/${m.id}`, onclick() { this.closest('dialog').close(); } }, bdi(m.name)));
+  }, done.signal);
+  await dialog({
+    title: 'Строка подключения', ok: null, cancel: 'Закрыть', wide: true,
+    onclose() { clearInterval(timer); done.abort(); },
+    body: [line, h('div', { class: 'row' }, button('Скопировать', () => copy(r.connect), 'primary')), left, state,
+      h('h3', null, 'Windows'),
+      h('ol', null, h('li', null, 'Перенесите на компьютер файл ', h('code', null, 'homectl-agent.exe'), '.'),
+        h('li', null, 'Запустите его двойным щелчком и вставьте строку, когда программа о ней спросит.')),
+      h('p', { class: 'muted' }, 'Чтобы агент работал и до входа в систему, запустите его от имени администратора.'),
+      h('h3', null, 'Linux'),
+      h('p', null, 'Сохраните строку в файл ', h('code', null, 'connect.txt'), ' рядом с программой и выполните:'),
+      code('chmod +x homectl-agent\nsudo ./homectl-agent -install --connect-file connect.txt\nrm connect.txt'),
+      h('p', { class: 'muted' }, 'Без sudo агент установится только для текущего пользователя.')],
+  });
+}
+
+function groupView({ signal, params: [group] }) {
+  const cmd = h('textarea', { class: 'mono', rows: 3, 'aria-label': 'Команда', spellcheck: 'false', autocapitalize: 'off' });
+  const out = h('div', { class: 'stack' });
+  const members = () => arr(S.machines).filter((m) => arr(m.groups).includes(group));
+  const info = h('p', { class: 'muted' });
+  const draw = () => { const m = members(); info.textContent = `${count(m.length, 'машина', 'машины', 'машин')}, в сети ${m.filter((x) => x.online).length}. Те, что не в сети, команду не получат.`; };
+  on('machines', draw, signal);
+  draw();
+  const go = async () => {
+    if (!cmd.value.trim()) return cmd.focus();
+    const yes = await confirmBox('Выполнить на всей группе?', [h('p', null, `Команда уйдёт на ${count(members().length, 'машину', 'машины', 'машин')} группы «${clean(group)}».`), h('pre', { class: 'out' }, clean(cmd.value))], 'Выполнить');
+    if (!yes) return;
+    const r = await create({ group, module: 'exec', action: 'run', args: { cmd: cmd.value } });
+    const ids = arr(r.tasks);
+    fill(out, ids.map((id) => {
+      const head = h('h2', null, `Задача ${id}`);
+      api('GET', `/tasks/${id}`, null, { signal }).then((t) => fill(head, bdi(machineName(t.machine))), () => {});
+      return h('div', null, head, taskView(id, { signal }));
+    }));
+  };
+  return { title: `Группа ${clean(group)}`, el: [h('p', null, h('a', { href: '#/machines' }, 'Машины')), h('h1', { tabindex: -1 }, 'Группа ', bdi(group)), info, cmd,
+    h('div', { class: 'row' }, button('Выполнить на группе', go, 'primary')), out] };
+}
+
+// ---------- Экран машины ----------
+
+const TABS = [['cmd', 'Команда'], ['term', 'Терминал'], ['files', 'Файлы'], ['ps', 'Процессы'], ['shot', 'Экран'], ['mods', 'Модули'], ['act', 'Действия'], ['info', 'Сведения']];
+const tabViews = { cmd: cmdTab, term: termTab, files: filesTab, ps: psTab, shot: shotTab, mods: modsTab, act: actTab, info: infoTab };
+
+function machineView(ctx) {
+  const id = Number(ctx.params[0]);
+  const tab = tabViews[ctx.params[1]] ? ctx.params[1] : 'cmd';
+  const { signal } = ctx;
+  const head = h('div', { class: 'mhead' });
+  const alert = h('div');
+  const body = h('div', { class: 'tab' });
+  const nav = h('nav', { class: 'tabs', 'aria-label': 'Разделы машины' }, TABS.map(([k, t]) => h('a', { href: `#/m/${id}/${k}`, 'aria-current': k === tab ? 'page' : null }, t)));
+  let shown = false;
+  let last = '';
+  const title = h('h1', { tabindex: -1 });
+  const draw = () => {
+    const m = machine(id);
+    if (!m) {
+      if (shown && S.machines) return void fill(alert, note('Машина отозвана или удалена. ', h('a', { href: '#/machines' }, 'К списку машин')));
+      return void fill(alert, stateOf('machines', '') ?? note('Такой машины нет. ', h('a', { href: '#/machines' }, 'К списку машин')));
+    }
+    fill(title, bdi(m.name));
+    const mark = JSON.stringify([m.online, m.needs_update, m.hostname, m.os, m.online || m.last_seen]);
+    if (mark !== last) {
+      last = mark;
+      fill(head, status(m), h('span', { class: 'muted' }, bdi(m.hostname), ', ', osName(m)));
+      fill(alert, m.needs_update ? note('Версия агента на этой машине не подходит серверу. Пока он не обновится, команды до неё не дойдут.')
+        : !m.online && note('Машина не в сети. ', button('Разбудить', () => wakeUp(m, signal))));
+    }
+    if (!shown) {
+      shown = true;
+      fill(body, tabViews[tab]({ ...ctx, id, m }));
+    }
+  };
+  on('machines', draw, signal);
+  draw();
+  requestAnimationFrame(() => nav.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'center' }));
+  return { title: () => machineName(id), el: [h('div', { class: 'bar tight' }, h('a', { class: 'back', href: '#/machines' }, 'Машины'), title, head), alert, nav, body] };
+}
+
+async function wakeUp(m, signal) {
+  try {
+    await run(m.id, 'core', 'wol', {}, { signal });
+    toast('Сигнал отправлен. Компьютер появится в сети через минуту-другую, если включён Wake-on-LAN.');
+  } catch (e) {
+    if (e.code === 'no_neighbour') throw new Error('Будить некому: в той же домашней сети нет включённой машины с агентом.');
+    if (e.code === 'already_online') { refresh('machines'); throw new Error('Машина уже в сети.'); }
+    throw e;
+  }
+}
+
+/** null, если модуль на машине есть и включён; иначе объяснение вместо раздела. */
+function lacks(m, name) {
+  const x = moduleOf(m, name);
+  if (x?.disabled) return note(`Модуль ${name} отключён на самой машине. Включить его можно только там, в настройках агента.`);
+  if (!x) return note(`Для этого раздела нужен модуль ${name}, на машине его нет. `, h('a', { href: `#/m/${m.id}/mods` }, 'Поставить модуль'));
+  return null;
+}
+
+/** Раздел оживает сам, когда модуль поставили или включили. */
+function needs(ctx, name, build) {
+  const el = h('div', { class: 'stack fillh' });
+  let built = false;
+  const draw = () => {
+    if (built) return;
+    const why = lacks(machine(ctx.id) ?? ctx.m, name);
+    if (why) return void fill(el, why);
+    built = true;
+    fill(el, build(ctx));
+  };
+  on('machines', draw, ctx.signal);
+  draw();
+  return el;
+}
+
+const runAs = (value) => select([['user', 'пользователь'], ['system', 'система']], value ?? 'user');
+
+function cmdTab(ctx) {
+  return needs(ctx, 'exec', ({ id, m, signal }) => {
+    const k = keep(id);
+    k.history ??= [];
+    let at = k.history.length;
+    const out = h('div');
+    const cmd = h('textarea', {
+      class: 'mono', rows: 2, 'aria-label': 'Команда', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', value: k.cmd ?? '',
+      placeholder: isWin(m) ? 'ipconfig' : 'uptime',
+      oninput() { k.cmd = cmd.value; },
+      onkeydown(e) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
+        const one = !cmd.value.includes('\n');
+        if (one && e.key === 'ArrowUp' && at > 0) { e.preventDefault(); cmd.value = k.cmd = k.history[--at]; }
+        if (one && e.key === 'ArrowDown' && at < k.history.length) { e.preventDefault(); cmd.value = k.cmd = k.history[++at] ?? ''; }
+      },
+    });
+    const cwd = h('input', { class: 'mono', autocomplete: 'off', value: k.cwd ?? '', oninput() { k.cwd = cwd.value; } });
+    const who = runAs();
+    const limit = select([[60000, '1 минута'], [600000, '10 минут'], [3600000, '1 час'], [86400000, 'сутки']], 600000);
+    const ttl = select([[0, 'не выполнять'], [3600, 'ждать час'], [86400, 'ждать сутки'], [604800, 'ждать неделю']], 0);
+    const spawn = check('Запустить и не ждать: программа останется работать, вывода не будет');
+    const show = (task) => { k.task = task; fill(out, taskView(task, { signal })); };
+    const go = h('button', { type: 'submit', class: 'primary' }, 'Выполнить');
+    const form = h('form', {
+      class: 'stack',
+      async onsubmit(e) {
+        e.preventDefault();
+        if (!cmd.value.trim() || go.disabled) return;
+        go.disabled = true;
+        try {
+          const args = { cmd: cmd.value };
+          if (cwd.value.trim()) args.cwd = cwd.value.trim();
+          if (spawn.box.checked) args.detached = true;
+          const r = await create({ machine: id, module: 'exec', action: spawn.box.checked ? 'spawn' : 'run', args, run_as: who.value, timeout_ms: Number(limit.value), ttl_s: Number(ttl.value) }, signal);
+          if (k.history.at(-1) !== cmd.value) k.history.push(cmd.value);
+          at = k.history.length;
+          show(r.id);
+        } catch (e2) {
+          if (e2.name !== 'AbortError') toast(explain(e2), true);
+        }
+        go.disabled = false;
+      },
+    }, cmd, h('div', { class: 'row' }, go, h('span', { class: 'muted wide-only' }, 'Enter выполняет, Shift+Enter переносит строку, стрелки листают историю')), h('details', null, h('summary', null, 'Параметры запуска'),
+      h('div', { class: 'grid' }, field('Рабочий каталог', cwd), field('От чьего имени', who), field('Прервать через', limit), field('Если машина не в сети', ttl)), spawn.el));
+    if (k.task) show(k.task);
+    return [form, out];
+  });
+}
+
+function termTab(ctx) {
+  return needs(ctx, 'exec', ({ id, signal }) => {
+    const box = h('div', { class: 'term' });
+    const info = h('span', { class: 'muted grow', role: 'status' });
+    const actions = h('div', { class: 'row' });
+    const ctrl = h('button', { type: 'button', 'aria-pressed': 'false', onclick() { sink?.setCtrl(!sink.ctrl); sink?.focus(); } }, 'Ctrl');
+    const key = (text, seq, label) => h('button', { type: 'button', 'aria-label': label, onmousedown: (e) => e.preventDefault(), onclick() { session?.input(seq); sink?.focus(); } }, text);
+    const keys = h('div', { class: 'keys', hidden: true }, key('Esc', '\x1b'), key('Tab', '\t'), ctrl, key('Ctrl+C', '\x03'), key('←', '\x1b[D', 'Влево'), key('↑', '\x1b[A', 'Вверх'), key('↓', '\x1b[B', 'Вниз'), key('→', '\x1b[C', 'Вправо'));
+    let session = terminals.get(id);
+    let sink = null;
+    let simple = store('localStorage', 'hc.simple') === true;
+    const attach = async () => {
+      sink?.dispose();
+      sink = null;
+      fill(box);
+      const mine = session;
+      let next = null;
+      if (!simple) {
+        try { next = await richSink(mine, box, signal); } catch {
+          simple = true;
+          fill(box);
+          toast('Полный терминал не загрузился, включён простой режим.', true);
+        }
+      }
+      if (signal.aborted || mine !== session) return void next?.dispose();
+      sink = next ?? plainSink(mine, box);
+      keys.hidden = !sink.keys;
+      sink.onctrl = (v) => ctrl.setAttribute('aria-pressed', String(v));
+      for (const part of mine.log) sink.write(part, true);
+      mine.sink = sink;
+      sink.focus();
+    };
+    const open = async () => {
+      session = new Session(id);
+      terminals.set(id, session);
+      draw();
+      // Размер экрана должен быть известен до запуска оболочки.
+      const s = session;
+      await attach();
+      if (terminals.get(id) === s && !s.closed) s.start();
+    };
+    const draw = () => {
+      info.textContent = session ? session.text || (simple ? 'Простой режим: vim, htop и подобное в нём не работают' : '') : 'Терминал ещё не открыт';
+      fill(actions,
+        session?.state === 'parked' && button('Подключиться здесь', () => { session.set('start', 'Подключение…'); session.connect(); }),
+        session?.active ? button('Закрыть', () => session.close()) : button(session ? 'Открыть новый' : 'Открыть', open, 'primary'),
+        session && button(simple ? 'Полный режим' : 'Простой режим', async () => { simple = !simple; store('localStorage', 'hc.simple', simple); await attach(); draw(); }, 'quiet'));
+    };
+    on('terminal', (mid) => { if (mid === id) draw(); }, signal);
+    signal.addEventListener('abort', () => { if (session) session.sink = null; sink?.dispose(); });
+    const saved = !session && Number((store('sessionStorage', 'hc.terms') || {})[id]);
+    if (saved) {
+      // Страницу перезагрузили: сервер держит сессию ещё минуту.
+      session = new Session(id);
+      session.task = saved;
+      terminals.set(id, session);
+      const s = session;
+      setTimeout(async () => { await attach(); s.connect(); });
+    } else if (session) setTimeout(attach);
+    draw();
+    return [h('div', { class: 'row' }, info, actions), box, keys];
+  });
+}
+
+// ---------- Файлы ----------
+
+function paths(win) {
+  const sep = win ? '\\' : '/';
+  const norm = (p) => {
+    p = p.trim();
+    if (win) p = p.replace(/\//g, '\\');
+    if (win && /^[a-z]:$/i.test(p)) return `${p}\\`;
+    while (p.length > 1 && p.endsWith(sep) && !(win && /^[a-z]:\\$/i.test(p))) p = p.slice(0, -1);
+    return p;
+  };
+  const join = (dir, name) => (dir.endsWith(sep) ? dir + name : dir + sep + name);
+  const up = (p) => {
+    if (win ? /^[a-z]:\\$/i.test(p) || /^\\\\[^\\]+\\[^\\]+$/.test(p) : p === '/') return null;
+    const i = p.lastIndexOf(sep);
+    if (i < 0) return null;
+    return norm(p.slice(0, i) || sep) + (win && /^[a-z]:$/i.test(p.slice(0, i)) && !norm(p.slice(0, i)).endsWith(sep) ? sep : '');
+  };
+  return { sep, norm, join, up };
+}
+
+const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
+function badName(name, win) {
+  if (!name.trim()) return 'Введите имя.';
+  if (name === '.' || name === '..' || /[/\u0000]/.test(name)) return 'В имени не может быть косой черты.';
+  if (win && (/[\\:*?"<>|]/.test(name) || RESERVED.test(name) || /[. ]$/.test(name))) return 'Windows не допускает такое имя.';
+  return null;
+}
+
+function filesTab(ctx) {
+  return needs(ctx, 'files', ({ id, m, signal }) => {
+    const win = isWin(m);
+    const P = paths(win);
+    const k = keep(id);
+    const user = typeof m.meta?.user === 'string' && !/[\\/:]/.test(m.meta.user) ? m.meta.user : '';
+    const home = user && (win ? `C:\\Users\\${user}` : user === 'root' ? '/root' : `/home/${user}`);
+    let dir = k.dir ?? store('localStorage', `hc.dir.${id}`) ?? (win ? 'C:\\' : '/');
+    let entries = [];
+    let more = false;
+    let limit = 300;
+    let turn = 0;
+
+    const path = h('input', { class: 'mono grow', 'aria-label': 'Каталог', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off' });
+    const filter = h('input', { type: 'search', class: 'grow', placeholder: 'Найти в каталоге', 'aria-label': 'Найти в каталоге', oninput: () => { limit = 300; draw(); } });
+    const list = h('ul', { class: 'files' });
+    const foot = h('div', { class: 'row' });
+    const msg = h('div', { role: 'status' });
+    const ups = h('ul', { class: 'list uploads' });
+    const upBtn = button('Вверх', () => { const p = P.up(dir); if (p) return open(p); });
+
+    const load = async (target, after) => {
+      const mine = ++turn;
+      fill(msg, h('p', { class: 'muted' }, 'Читаем каталог…'));
+      try {
+        const args = { path: target };
+        if (after) args.after = after;
+        const t = await run(id, 'files', 'list', args, { signal });
+        if (mine !== turn) return;
+        const got = arr(t.result?.entries).filter((e) => isObj(e) && typeof e.name === 'string');
+        entries = after ? entries.concat(got) : got;
+        more = t.result?.truncated === true && got.length > 0;
+        dir = k.dir = target;
+        store('localStorage', `hc.dir.${id}`, dir);
+        path.value = dir;
+        upBtn.disabled = !P.up(dir);
+        fill(msg);
+        draw();
+      } catch (e) {
+        if (e.name === 'AbortError' || mine !== turn) return;
+        // Остаёмся в прежнем каталоге: набранный путь не теряется.
+        fill(msg, h('p', { class: 'error' }, explain(e)), ' ', button('Повторить', () => load(target, after)));
+      }
+    };
+    const open = (target) => { limit = 300; filter.value = ''; path.value = target; return load(target); };
+    const reload = () => load(dir);
+
+    const rank = (e) => (e.type === 'dir' ? 0 : 1);
+    const draw = () => {
+      const q = filter.value.trim().toLowerCase();
+      const found = entries.filter((e) => !q || e.name.toLowerCase().includes(q)).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, 'ru', { numeric: true }));
+      fill(list, found.slice(0, limit).map(row));
+      if (!found.length) fill(list, h('li', null, h('p', { class: 'muted' }, q ? 'Ничего не найдено.' : 'Каталог пуст.')));
+      fill(foot, h('span', { class: 'muted' }, more ? `Прочитано ${entries.length}, в каталоге есть ещё` : `Всего ${entries.length}`),
+        found.length > limit && button('Показать больше', () => { limit += 1000; draw(); }),
+        more && button('Прочитать дальше', () => load(dir, entries.reduce((a, e) => (cmp(e.name, a) > 0 ? e.name : a), ''))));
+    };
+    const row = (e) => {
+      const full = P.join(dir, e.name);
+      const isDir = e.type === 'dir';
+      const kind = { dir: 'каталог', symlink: 'ссылка', other: 'особый' }[e.type];
+      return h('li', null,
+        h('button', { type: 'button', class: isDir ? 'entry dir' : 'entry', onclick: () => (isDir ? open(full) : actions(e, full)) }, bdi(e.name), isDir && h('span', { class: 'sr' }, ', каталог')),
+        h('span', { class: 'muted num' }, isDir ? '' : kind ?? bytes(e.size)), h('span', { class: 'muted date' }, timeEl(e.modified)),
+        h('button', { type: 'button', class: 'quiet', 'aria-label': `Действия: ${clean(e.name)}`, onclick: () => actions(e, full) }, 'Ещё'));
+    };
+
+    const download = async (e, full) => {
+      toast('Машина передаёт файл на сервер, потом начнётся скачивание.');
+      const t = await run(id, 'files', 'read', { path: full }, { signal, timeout_ms: 3600000 });
+      const a = arr(t.artifacts)[0];
+      if (!a) throw new Error('Модуль не вернул файл.');
+      save(t.id, a.name);
+    };
+    const actions = (e, full) => {
+      const isDir = e.type === 'dir';
+      const close = (fn) => async function click() { this.closest('dialog').close(); try { await fn(); } catch (x) { if (x.name !== 'AbortError') toast(explain(x), true); } };
+      dialog({
+        title: bdi(e.name), ok: null, cancel: 'Закрыть',
+        body: [h('p', { class: 'muted wrap' }, clean(full)), h('p', { class: 'muted' }, [isDir ? 'Каталог' : bytes(e.size), e.modified && when(e.modified)].filter(Boolean).join(', ')),
+          h('div', { class: 'stack' }, isDir ? h('button', { type: 'button', onclick: close(() => open(full)) }, 'Открыть') : h('button', { type: 'button', class: 'primary', onclick: close(() => download(e, full)) }, 'Скачать'),
+            h('button', { type: 'button', onclick: close(() => rename(e, full)) }, 'Переименовать или переместить'),
+            h('button', { type: 'button', onclick: close(() => copy(full)) }, 'Скопировать путь'),
+            h('button', { type: 'button', class: 'danger', onclick: close(() => remove(e, full)) }, 'Удалить'))],
+      });
+    };
+    const rename = async (e, full) => {
+      const to = h('input', { class: 'mono', value: full, spellcheck: 'false', autocomplete: 'off' });
+      const over = check('Заменить, если такой файл уже есть');
+      const ok = await dialog({ title: 'Переименовать или переместить', body: [field('Новый полный путь', to), over.el], ok: 'Переименовать',
+        async submit() {
+          const p = P.norm(to.value);
+          const wrong = badName(p.slice(p.lastIndexOf(P.sep) + 1), win);
+          if (wrong) throw new Error(wrong);
+          if (p === full) throw new Error('Путь не изменился.');
+          await run(id, 'files', 'rename', { path: full, to: p, overwrite: over.box.checked }, { signal });
+        } });
+      if (ok) await reload();
+    };
+    const remove = async (e, full) => {
+      const isDir = e.type === 'dir';
+      const all = check('Вместе со всем содержимым');
+      const ok = await confirmBox(isDir ? 'Удалить каталог?' : 'Удалить файл?', [h('pre', { class: 'out' }, clean(full)), isDir && all.el, h('p', null, 'Удаление мимо корзины, вернуть будет нельзя.')], 'Удалить',
+        () => run(id, 'files', 'delete', { path: full, recursive: isDir && all.box.checked }, { signal, timeout_ms: 600000 }));
+      if (ok) await reload();
+    };
+    const mkdir = async () => {
+      const name = h('input', { autocomplete: 'off' });
+      const ok = await dialog({ title: 'Новый каталог', body: field('Имя', name, `Появится в ${clean(dir)}`), ok: 'Создать',
+        async submit() {
+          const wrong = badName(name.value, win);
+          if (wrong) throw new Error(wrong);
+          await run(id, 'files', 'mkdir', { path: P.join(dir, name.value) }, { signal });
+        } });
+      if (ok) await reload();
+    };
+    const sendFiles = async (files) => {
+      const into = dir;
+      for (const file of files) {
+        const wrong = badName(file.name, win);
+        if (wrong) { toast(`${clean(file.name)}: ${wrong}`, true); continue; }
+        const same = entries.find((e) => (win ? e.name.toLowerCase() === file.name.toLowerCase() : e.name === file.name));
+        if (same?.type === 'dir') { toast(`${clean(file.name)}: здесь уже есть каталог с таким именем.`, true); continue; }
+        if (same && !(await confirmBox('Заменить файл?', h('p', null, bdi(file.name), ' уже есть в этом каталоге. Прежнее содержимое пропадёт.'), 'Заменить'))) continue;
+        const full = P.join(into, file.name);
+        upload({ machine: id, args: { path: full, overwrite: Boolean(same) }, label: full, file });
+      }
+    };
+    const picker = h('input', { type: 'file', multiple: true, class: 'sr', tabindex: -1, 'aria-hidden': 'true', onchange() { sendFiles([...picker.files]); picker.value = ''; } });
+
+    const drawUps = () => {
+      const mine = uploads.filter((u) => u.machine === id);
+      const old = pending().filter((p) => p.machine === id && !uploads.some((u) => u.task === p.task));
+      fill(ups, mine.map(uploadRow), old.map((p) => h('li', null, h('div', { class: 'row' }, h('span', { class: 'grow wrap' }, 'Загрузка не закончена: ', bdi(p.path)),
+        button('Продолжить', async () => { await open(P.up(p.path) ?? dir); toast(`Выберите тот же файл: ${clean(p.name)}`); picker.click(); }),
+        button('Забыть', () => { store('localStorage', PENDING, pending().filter((x) => x.task !== p.task)); drawUps(); api('DELETE', `/tasks/${p.task}`).catch(() => {}); }, 'quiet')))));
+    };
+    on('uploads', drawUps, signal);
+    on('uploaded', (u) => { if (u.machine === id && P.up(u.path) === dir) reload(); }, signal);
+
+    const el = h('div', { class: 'stack drop',
+      ondragover(e) { if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); el.classList.add('over'); } },
+      ondragleave(e) { if (!el.contains(e.relatedTarget)) el.classList.remove('over'); },
+      ondrop(e) { e.preventDefault(); el.classList.remove('over'); sendFiles([...e.dataTransfer.files]); } },
+    h('form', { class: 'row', onsubmit(e) { e.preventDefault(); open(P.norm(path.value)); } }, upBtn, path, h('button', { type: 'submit' }, 'Перейти')),
+    h('div', { class: 'row' }, home && button('Домашний', () => open(home)), button(win ? 'Диск C:' : 'Корень', () => open(win ? 'C:\\' : '/')), button('Обновить', reload), button('Новый каталог', mkdir),
+      button('Загрузить файлы', () => picker.click(), 'primary'), filter), picker, ups, msg, list, foot);
+    drawUps();
+    path.value = dir;
+    load(dir);
+    return el;
+  });
+}
+
+/** Порядок байтов UTF-8, как у модуля: от него зависит продолжение списка. */
+function cmp(a, b) {
+  const x = [...a];
+  const y = [...b];
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const d = x[i].codePointAt(0) - y[i].codePointAt(0);
+    if (d) return d;
+  }
+  return x.length - y.length;
+}
+
+// ---------- Процессы, экран ----------
+
+function psTab(ctx) {
+  return needs(ctx, 'processes', ({ id, m, signal }) => {
+    let rows = [];
+    let limit = 200;
+    let cut = false;
+    const k = keep(id);
+    const filter = h('input', { type: 'search', class: 'grow', placeholder: 'Имя, PID или пользователь', 'aria-label': 'Найти процесс', oninput: () => { limit = 200; draw(); } });
+    const order = select([['memory', 'по памяти'], ['cpu_ms', 'по времени процессора'], ['name', 'по имени'], ['started', 'сначала новые']], k.order ?? 'memory', { 'aria-label': 'Порядок', onchange() { k.order = order.value; draw(); } });
+    const body = h('tbody');
+    const msg = h('div', { role: 'status' });
+    const foot = h('div', { class: 'row' });
+    const load = async () => {
+      fill(msg, h('p', { class: 'muted' }, 'Читаем список…'));
+      try {
+        const t = await run(id, 'processes', 'list', {}, { signal });
+        rows = arr(t.result?.processes).filter((p) => isObj(p) && Number.isInteger(p.pid));
+        cut = t.result?.truncated === true;
+        fill(msg);
+        draw();
+      } catch (e) {
+        if (e.name !== 'AbortError') fill(msg, h('p', { class: 'error' }, explain(e)));
+      }
+    };
+    const draw = () => {
+      const q = filter.value.trim().toLowerCase();
+      const by = order.value;
+      const found = rows.filter((p) => !q || String(p.name).toLowerCase().includes(q) || String(p.pid) === q || String(p.user ?? '').toLowerCase().includes(q))
+        .sort((a, b) => (by === 'name' ? String(a.name).localeCompare(String(b.name)) : (b[by] || 0) - (a[by] || 0)));
+      fill(body, found.slice(0, limit).map((p) => h('tr', null, h('td', { class: 'wrap' }, bdi(p.name)), h('td', { class: 'num', 'data-l': 'PID' }, p.pid), h('td', { class: 'num' }, bytes(p.memory)),
+        h('td', { class: 'num wide-only' }, span((p.cpu_ms || 0) / 1000)), h('td', { class: 'wide-only wrap' }, clean(p.user ?? '')), h('td', null, h('button', { type: 'button', class: 'quiet danger', 'aria-label': `Завершить ${clean(p.name)}, PID ${p.pid}`, onclick: () => kill(p) }, 'Завершить')))));
+      fill(foot, h('span', { class: 'muted' }, `Показано ${Math.min(limit, found.length)} из ${rows.length}${cut ? ', список неполный' : ''}`), found.length > limit && button('Показать больше', () => { limit += 500; draw(); }));
+    };
+    const kill = async (p, force = false) => {
+      let t;
+      const ok = await confirmBox(force ? 'Завершить принудительно?' : 'Завершить процесс?', [h('p', null, bdi(p.name), `, PID ${p.pid}`, p.user ? [', ', clean(p.user)] : ''), h('p', null, 'Несохранённые данные программы пропадут.')], 'Завершить',
+        async () => { t = await run(id, 'processes', 'kill', { pid: p.pid, ...(Number.isInteger(p.started) && { started: p.started }), ...(force && { force }) }, { signal }); });
+      if (!ok) return;
+      if (t.result?.exited === false && !force && !isWin(m)) { toast('Процесс не завершился сам.'); return kill(p, true); }
+      toast(t.result?.exited === false ? 'Процесс ещё не завершился.' : 'Процесс завершён.');
+      load();
+    };
+    load();
+    return [h('div', { class: 'row' }, filter, order, button('Обновить', load)), msg,
+      h('table', { class: 'ps' }, h('thead', null, h('tr', null, h('th', null, 'Имя'), h('th', { class: 'num' }, 'PID'), h('th', { class: 'num' }, 'Память'), h('th', { class: 'num wide-only' }, 'Время ЦП'), h('th', { class: 'wide-only' }, 'Пользователь'), h('th', null, h('span', { class: 'sr' }, 'Действие')))), body), foot];
+  });
+}
+
+function shotTab(ctx) {
+  return needs(ctx, 'screenshot', ({ id, m, signal }) => {
+    const k = keep(id);
+    const display = h('input', { inputmode: 'numeric', autocomplete: 'off', class: 'short', value: k.display ?? '', oninput() { k.display = display.value; } });
+    const view = h('div', { class: 'stack' });
+    let url = null;
+    signal.addEventListener('abort', () => url && URL.revokeObjectURL(url));
+    const show = async (task, name, at) => {
+      const next = await pictureUrl(task, name, signal);
+      if (url) URL.revokeObjectURL(url);
+      url = next;
+      fill(view, h('div', { class: 'row' }, h('span', { class: 'muted grow' }, 'Снято ', timeEl(at)), button('Скачать', () => save(task, name))),
+        h('a', { href: url, target: '_blank', rel: 'noopener' }, h('img', { src: url, class: 'shot', alt: `Снимок экрана: ${machineName(id)}` })));
+    };
+    const take = async () => {
+      const args = {};
+      if (display.value.trim()) {
+        if (!/^\d{1,3}$/.test(display.value.trim())) throw new Error('Номер монитора: целое число.');
+        args.display = Number(display.value);
+      }
+      const t = await run(id, 'screenshot', 'capture', args, { signal });
+      const a = arr(t.artifacts)[0];
+      if (!a) throw new Error('Модуль не вернул картинку.');
+      k.shot = [t.id, a.name, t.created_at];
+      await show(...k.shot);
+    };
+    if (k.shot) show(...k.shot).catch(() => {});
+    return [h('div', { class: 'row low' }, field('Монитор', display, 'Пусто: основной'), button('Сделать снимок', take, 'primary')),
+      !m.user_session && m.online && note('На машине никто не вошёл в систему, снимок может не получиться.'), view];
+  });
+}
+
+// ---------- Модули и действия ----------
+
+function newer(a, b) {
+  const x = a.split(/[.+-]/).map(Number);
+  const y = b.split(/[.+-]/).map(Number);
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  return false;
+}
+
+function modsTab({ id, signal }) {
+  const has = h('ul', { class: 'list' });
+  const can = h('div');
+  const draw = () => {
+    const m = machine(id);
+    if (!m) return;
+    const mine = arr(m.modules).filter((x) => isObj(x) && typeof x.name === 'string');
+    const offers = arr(S.modules).filter((x) => x.uploaded && fits(x.target, m));
+    const best = (name) => offers.filter((x) => x.name === name).reduce((a, b) => (!a || newer(b.version, a.version) ? b : a), null);
+    fill(has, mine.length ? mine.map((x) => {
+      const man = manifestOf(x, id);
+      const next = best(x.name);
+      return h('li', null, h('div', { class: 'row' }, h('span', { class: 'grow' }, named(man?.title, x.name), ' ', h('span', { class: 'muted' }, clean(x.version))),
+        x.disabled && h('span', { class: 'badge off' }, 'отключён на машине'), x.signed === false && h('span', { class: 'badge bad' }, 'без подписи'),
+        next && newer(next.version, String(x.version)) && button(`Обновить до ${clean(next.version)}`, () => install(next)),
+        button('Убрать', () => remove(x), 'quiet danger')));
+    }) : h('li', null, h('p', { class: 'muted' }, 'Модулей на машине нет.')));
+    const wait = stateOf('modules', 'Список модулей на сервере появится позже.');
+    if (wait) return void fill(can, wait);
+    const free = [...new Set(offers.map((x) => x.name))].filter((n) => !mine.some((x) => x.name === n)).map(best);
+    fill(can, free.length ? h('ul', { class: 'list' }, free.map((x) => h('li', null, h('div', { class: 'row' }, h('span', { class: 'grow' }, named(x.title, x.name), ' ', h('span', { class: 'muted' }, clean(x.version), ', ', bytes(x.size))),
+      !x.signed && h('span', { class: 'badge bad' }, 'без подписи'), button('Поставить', () => install(x), 'primary')))))
+      : h('p', { class: 'muted' }, 'Других модулей для этой системы на сервере нет. ', h('a', { href: '#/packages' }, 'Загрузить на сервер')));
+  };
+  const install = async (x) => {
+    if (!x.signed && !(await confirmBox('Поставить модуль без подписи?', h('p', null, 'Никто не подтвердил, откуда он. Машина примет его, только если это разрешено в её собственных настройках.'), 'Поставить'))) return;
+    await settle(await api('POST', `/machines/${id}/modules`, { name: x.name, version: x.version }));
+    toast('Модуль поставлен');
+    refresh('machines');
+  };
+  const remove = async (x) => {
+    const ok = await confirmBox('Убрать модуль с машины?', h('p', null, h('code', null, clean(x.name)), ': связанные с ним разделы перестанут работать. Поставить его можно снова.'), 'Убрать', async () => { await settle(await api('DELETE', `/machines/${id}/modules/${encodeURIComponent(x.name)}`)); });
+    if (ok) { toast('Модуль убран'); refresh('machines'); }
+  };
+  on('machines', draw, signal);
+  on('modules', draw, signal);
+  refresh('modules');
+  draw();
+  return [h('h2', null, 'На машине'), has, h('h2', null, 'Можно поставить'), can];
+}
+
+/** Поля по описанию из манифеста. `read` возвращает args или бросает понятную ошибку. */
+function argsForm(specs, initial = {}) {
+  const rows = specs.map((a) => {
+    const label = [a.title ? clean(a.title) : clean(a.name), a.required && h('span', { class: 'muted' }, ' (обязательно)')];
+    const old = Object.hasOwn(initial, a.name) ? initial[a.name] : undefined;
+    const name = clean(a.title || a.name);
+    if (a.type === 'bool') {
+      const s = select([['', 'не задано'], ['true', 'да'], ['false', 'нет']], old === undefined ? '' : String(old));
+      return { a, el: field(label, s), get: () => (s.value ? s.value === 'true' : undefined), bad: () => s.focus() };
+    }
+    if (a.type === 'int') {
+      const i = h('input', { inputmode: 'numeric', autocomplete: 'off', value: old === undefined ? '' : String(old) });
+      return { a, el: field(label, i), bad: () => i.focus(), get() {
+        const v = i.value.trim();
+        if (!v) return undefined;
+        if (!/^-?\d+$/.test(v) || !Number.isSafeInteger(Number(v))) { i.focus(); throw new Error(`${name}: нужно целое число.`); }
+        return Number(v);
+      } };
+    }
+    if (a.type === 'string_map') {
+      const box = h('div', { class: 'stack' });
+      const pair = (k = '', v = '') => {
+        const line = h('div', { class: 'row pair' }, h('input', { 'aria-label': 'Имя', placeholder: 'имя', value: k, autocomplete: 'off' }), h('input', { 'aria-label': 'Значение', placeholder: 'значение', value: v, autocomplete: 'off' }), h('button', { type: 'button', class: 'quiet', onclick: () => line.remove() }, 'Убрать'));
+        box.append(line);
+      };
+      for (const [k, v] of Object.entries(isObj(old) ? old : {})) pair(k, String(v));
+      return { a, bad() {}, el: h('fieldset', { class: 'field' }, h('legend', null, label), box, h('button', { type: 'button', onclick: () => pair() }, 'Добавить строку')), get() {
+        const out = Object.create(null);
+        for (const line of box.children) {
+          const [k, v] = line.querySelectorAll('input');
+          if (k.value) out[k.value] = v.value;
+          else if (v.value) { k.focus(); throw new Error(`${name}: у значения нет имени.`); }
+        }
+        return Object.keys(out).length ? out : undefined;
+      } };
+    }
+    if (a.type === 'string') {
+      const t = h('textarea', { rows: 1, class: 'mono', spellcheck: 'false', autocapitalize: 'off', value: old === undefined ? '' : String(old) });
+      return { a, el: field(label, t), get: () => (t.value === '' ? undefined : t.value), bad: () => t.focus() };
+    }
+    const t = h('textarea', { rows: 1, class: 'mono', value: old === undefined ? '' : JSON.stringify(old) });
+    return { a, el: field(label, t, `Тип ${clean(a.type)} панели незнаком, введите JSON.`), bad: () => t.focus(), get() {
+      if (!t.value.trim()) return undefined;
+      try { return JSON.parse(t.value); } catch { t.focus(); throw new Error(`${name}: это не JSON.`); }
+    } };
+  });
+  return {
+    el: rows.length ? h('div', { class: 'stack' }, rows.map((r) => r.el)) : h('p', { class: 'muted' }, 'Параметров нет.'),
+    read() {
+      const out = Object.create(null);
+      for (const r of rows) {
+        const v = r.get();
+        if (v !== undefined) out[r.a.name] = v;
+        else if (r.a.required) { r.bad(); throw new Error(`Заполните поле «${clean(r.a.title || r.a.name)}».`); }
+      }
+      return out;
+    },
+  };
+}
+
+function actTab({ id, signal }) {
+  const el = h('div', { class: 'stack' });
+  let sig = null;
+  const draw = () => {
+    const m = machine(id);
+    const wait = stateOf('modules', 'Действия модулей появятся здесь, когда сервер научится отдавать их описания.');
+    if (wait) { sig = null; return void fill(el, wait); }
+    if (!m) return;
+    const mods = arr(m.modules).filter((x) => isObj(x) && !x.disabled).map((x) => [x, manifestOf(x, id)]);
+    // Заполненную форму не пересобираем, пока описания те же.
+    const mark = JSON.stringify(mods.map(([x, man]) => [x.name, x.signed, man]));
+    if (mark === sig) return;
+    sig = mark;
+    fill(el, mods.length ? mods.map(([x, man]) => h('section', null, h('h2', null, named(man?.title, x.name)),
+      man ? man.actions.map((a) => actionForm(m, x, a, signal)) : h('p', { class: 'muted' }, 'Сервер пока не получил описание этой версии модуля.')))
+      : note('На машине нет включённых модулей.'));
+  };
+  on('machines', draw, signal);
+  on('modules', draw, signal);
+  if (!S.modules) refresh('modules');
+  draw();
+  return el;
+}
+
+function actionForm(m, mod, a, signal) {
+  const danger = a.dangerous || mod.signed === false;
+  const title = named(a.title, a.name);
+  const head = h('summary', null, title, danger && h('span', { class: 'badge wait' }, 'опасное'));
+  if (a.interactive) {
+    return h('details', { class: 'action' }, head, h('div', { class: 'stack' }, mod.name === 'exec' && a.name === 'shell' ? h('a', { class: 'btn', href: `#/m/${m.id}/term` }, 'Открыть терминал')
+      : h('p', { class: 'muted' }, 'Интерактивное действие: из этой формы не запускается.')));
+  }
+  const box = h('details', { class: 'action', ontoggle() { if (box.open && box.children.length === 1) box.append(build()); } }, head);
+  const build = () => {
+    const form = argsForm(a.args);
+    const who = runAs();
+    const file = a.input && h('input', { type: 'file' });
+    const error = h('p', { class: 'error', role: 'alert' });
+    const out = h('div');
+    const go = async () => {
+      error.textContent = '';
+      let args;
+      try {
+        args = form.read();
+        if (file && !file.files[0]) throw new Error('Выберите файл.');
+      } catch (e) { error.textContent = e.message; return; }
+      const system = who.value === 'system';
+      if ((danger || system) && !(await confirmBox('Выполнить действие?', [h('p', null, title, ' на машине ', bdi(m.name), system ? ', от имени системы' : ''), argList(args)], 'Выполнить'))) return;
+      if (file) {
+        upload({ machine: m.id, module: mod.name, action: a.name, args, label: file.files[0].name, file: file.files[0], run_as: who.value });
+        toast('Загрузка началась, ход виден внизу страницы.');
+        return;
+      }
+      const r = await create({ machine: m.id, module: mod.name, action: a.name, args, run_as: who.value }, signal);
+      fill(out, taskView(r.id, { signal }));
+    };
+    return h('div', { class: 'stack' }, form.el, file && field('Файл', file), field('От чьего имени', who), error, h('div', { class: 'row' }, button('Выполнить', go, danger ? 'danger' : 'primary')), out);
+  };
+  return box;
+}
+
+function infoTab({ id, m, signal }) {
+  const name = h('input', { value: m.name, maxlength: 128, autocomplete: 'off' });
+  const groups = h('input', { value: arr(m.groups).join(', '), autocomplete: 'off' });
+  const facts = h('dl', { class: 'facts' });
+  const draw = () => {
+    const x = machine(id);
+    if (!x) return;
+    const row = (k, v) => (v || v === 0) && [h('dt', null, k), h('dd', null, v)];
+    fill(facts, row('Имя в сети', bdi(x.hostname)), row('Система', `${osName(x)}, ${clean(x.arch)}`), row('Агент', clean(x.agent_version)),
+      row('Права агента', x.privileged ? 'системная служба' : 'обычный пользователь'), row('Вход в систему', x.user_session ? 'пользователь вошёл' : 'никто не вошёл'),
+      row('Внешний адрес', clean(x.last_ip)), row('Добавлена', timeEl(x.created_at)), row('Последняя связь', timeEl(x.last_seen)),
+      arr(x.net).filter(isObj).map((n) => row('Сеть', `${clean(n.ip)}/${clean(n.prefix)}, ${clean(n.mac)}`)),
+      Object.entries(isObj(x.meta) ? x.meta : {}).map(([k, v]) => row(clean(k), bdi(v))));
+  };
+  on('machines', draw, signal);
+  draw();
+  const saveInfo = async () => {
+    if (!name.value.trim()) throw new Error('Введите имя.');
+    await api('PATCH', `/machines/${id}`, { name: name.value.trim(), groups: [...new Set(groups.value.split(',').map((g) => g.trim()).filter(Boolean))] });
+    await refresh('machines');
+    toast('Сохранено');
+  };
+  const revoke = async () => {
+    const ok = await confirmBox('Отозвать доступ машины?', [h('p', null, bdi(name.value), ' отключится и исчезнет из списка. Ключ отклоняется навсегда: чтобы вернуть машину, агента придётся поставить заново с новой строкой.'),
+      h('p', null, 'Сам агент на компьютере останется, но связаться с сервером не сможет.')], 'Отозвать', () => api('DELETE', `/machines/${id}`));
+    if (ok) { toast('Доступ отозван'); location.hash = '#/machines'; refresh('machines'); }
+  };
+  const uninstall = async () => {
+    const ok = await confirmBox('Удалить агента с компьютера?', h('p', null, 'Агент удалит себя, модули и настройки. Управлять этим компьютером через панель будет нельзя, пока вы не поставите агента заново прямо на нём.'), 'Удалить агента', () => run(id, 'core', 'uninstall'));
+    if (ok) toast('Агент удаляется. Теперь можно отозвать доступ машины.');
+  };
+  return [h('form', { class: 'stack narrow', onsubmit(e) { e.preventDefault(); e.target.querySelector('button').click(); } }, field('Название', name), field('Группы', groups, 'Через запятую. Группе можно дать одну команду сразу.'), h('div', { class: 'row' }, button('Сохранить', saveInfo, 'primary'))),
+    h('h2', null, 'Сведения'), h('p', { class: 'muted' }, 'Их сообщает сама машина, сервер их не проверяет.'), facts,
+    h('h2', null, 'Питание и доступ'), h('div', { class: 'row' }, button('Разбудить', () => wakeUp(machine(id) ?? m)), button('Отозвать доступ', revoke, 'danger'), button('Удалить агента', uninstall, 'danger'))];
+}
+
+// ---------- Задачи и журнал ----------
+
+/** Список страницами по `before`: общий для задач и журнала. */
+function pages({ signal, load, row, empty, missing, rows = h('ul', { class: 'list' }) }) {
+  const foot = h('div', { class: 'row' });
+  let last = null;
+  let turn = 0;
+  const next = async (reset) => {
+    const mine = ++turn;
+    if (reset) last = null;
+    try {
+      const got = await load(last);
+      if (mine !== turn || signal.aborted) return;
+      if (reset) fill(rows);
+      add(rows, got.map(row));
+      last = got.at(-1)?.id ?? last;
+      if (!rows.children.length) fill(rows, h('li', null, h('p', { class: 'muted' }, empty)));
+      fill(foot, got.length >= 50 && button('Показать раньше', () => next()));
+    } catch (e) {
+      if (e.name === 'AbortError' || mine !== turn) return;
+      if (reset) fill(rows, h('li', null, absent(e) ? soon(missing) : note(explain(e), ' ', button('Повторить', () => next(true)))));
+      else toast(explain(e), true);
+    }
+  };
+  return { el: [rows, foot], reset: () => next(true) };
+}
+
+function tasksView({ signal, params: [mid] }) {
+  const who = select([['', 'все машины']], '', { 'aria-label': 'Машина', onchange: () => p.reset() });
+  const state = select([['', 'любое состояние'], ...Object.entries(STATES).map(([k, [t]]) => [k, t])], '', { 'aria-label': 'Состояние', onchange: () => p.reset() });
+  const options = () => { const v = who.value || mid || ''; fill(who, h('option', { value: '' }, 'все машины'), arr(S.machines).map((m) => h('option', { value: m.id }, clean(m.name)))); who.value = v; };
+  options();
+  on('machines', options, signal);
+  let deep = false;
+  const p = pages({
+    signal, empty: 'Задач нет.', missing: 'Список задач появится позже. Отдельная задача открывается по ссылке рядом с её выводом.',
+    async load(before) {
+      deep = before !== null;
+      const q = new URLSearchParams({ limit: 50 });
+      if (who.value) q.set('machine', who.value);
+      if (state.value) q.set('state', state.value);
+      if (before) q.set('before', before);
+      return arr((await api('GET', `/tasks?${q}`, null, { signal })).tasks).filter(isObj);
+    },
+    row: (t) => h('li', null, h('a', { class: 'line', href: `#/tasks/${Number(t.id)}` }, h('span', { class: 'grow' }, h('code', null, `${clean(t.module)}.${clean(t.action)}`), ' ', h('span', { class: 'muted wrap' }, clip(taskHint(t), 120))),
+      h('span', { class: 'muted' }, clip(machineName(t.machine), 50)), badge(t.state), h('span', { class: 'muted' }, timeEl(t.created_at)))),
+  });
+  let timer = 0;
+  // Пролистанный вглубь список не сбрасываем.
+  on('task', () => { if (!deep && !timer) timer = setTimeout(() => { timer = 0; p.reset(); }, 700); }, signal);
+  signal.addEventListener('abort', () => clearTimeout(timer));
+  p.reset();
+  return { title: 'Задачи', el: [h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Задачи'), who, state), p.el] };
+}
+
+const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
+const taskHint = (t) => clean(isObj(t.args) ? t.args.cmd ?? t.args.path ?? t.args.name ?? '' : '');
+
+function taskPage({ signal, params: [id] }) {
+  id = Number(id);
+  const again = h('div', { class: 'row' });
+  const el = taskView(id, { signal, full: true, async onend(t) {
+    if (t.module === 'core' || t.action === 'shell') return;
+    fill(again, button('Повторить', async () => {
+      if (!(await confirmBox('Повторить задачу?', [h('p', null, h('code', null, `${clean(t.module)}.${clean(t.action)}`), ' на машине ', machineName(t.machine), t.run_as === 'system' ? ', от имени системы' : ''), argList(t.args)], 'Повторить'))) return;
+      const r = await create({ machine: t.machine, module: t.module, action: t.action, args: t.args, run_as: t.run_as });
+      location.hash = `#/tasks/${r.id}`;
+    }));
+  } });
+  return { title: `Задача ${id}`, el: [h('p', null, h('a', { href: '#/tasks' }, 'Задачи')), h('h1', { tabindex: -1 }, `Задача ${id}`), el, again] };
+}
+
+const ACTIONS = {
+  login: 'Вход в панель', 'login.failed': 'Неудачный вход', logout: 'Выход из панели', 'enroll.create': 'Выдана строка подключения', 'machine.enroll': 'Машина добавлена',
+  'machine.update': 'Машина изменена', 'machine.revoke': 'Доступ машины отозван', 'task.create': 'Задача создана', 'task.finish': 'Задача закончена', 'task.cancel': 'Задача отменена', 'task.input': 'Файл принят сервером', 'module.upload': 'Модуль загружен на сервер',
+};
+const ACTORS = { panel: 'панель', server: 'сервер', agent: 'агент', local: 'на самом сервере' };
+
+function auditView({ signal }) {
+  const p = pages({
+    signal, empty: 'Журнал пуст.', missing: 'Журнал появится позже.',
+    load: async (before) => arr((await api('GET', `/audit?limit=100${before ? `&before=${before}` : ''}`, null, { signal })).entries).filter(isObj),
+    row(e) {
+      const detail = isObj(e.detail) && Object.keys(e.detail).length ? e.detail : null;
+      const line = [h('span', { class: 'grow' }, ACTIONS[e.action] ?? clean(e.action), detail?.module && [' ', h('code', null, `${clean(detail.module)}.${clean(detail.action)}`)], detail?.state && [' ', badge(detail.state)]),
+        h('span', { class: 'muted wrap' }, [e.machine && machineName(e.machine), ACTORS[e.actor] ?? clean(e.actor), e.ip && clean(e.ip)].filter(Boolean).join(', ')), h('span', { class: 'muted' }, timeEl(e.at))];
+      return h('li', null, detail || e.task ? h('details', null, h('summary', { class: 'line' }, line), detail && argList(detail), e.task && h('a', { href: `#/tasks/${Number(e.task)}` }, `Задача ${Number(e.task)}`)) : h('div', { class: 'line' }, line));
+    },
+  });
+  p.reset();
+  return { title: 'Журнал', el: [h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Журнал'), button('Обновить', p.reset)), h('p', { class: 'muted' }, 'Записи только добавляются: стереть их нельзя.'), p.el] };
+}
+
+// ---------- LLM: подтверждения, токены, режимы ----------
+
+const MODES = [['off', 'выключен'], ['readonly', 'только безопасное'], ['ask', 'спрашивать'], ['scripts', 'сценарии'], ['full', 'полный доступ']];
+const tokenName = (id) => clean(arr(S.tokens).find((t) => t.id === id)?.name ?? `токен ${id}`);
+
+function approvalsView({ signal }) {
+  const list = h('ul', { class: 'cards' });
+  const rules = h('div');
+  const shown = new Map();
+  const draw = () => {
+    const wait = stateOf('approvals', 'Запросы ассистента появятся здесь, когда сервер их поддержит.');
+    if (wait) { shown.clear(); fill(rules); return void fill(list, h('li', null, wait)); }
+    // Карточки сохраняются между обновлениями: кнопка не должна уехать из-под пальца.
+    const live = new Set(S.approvals.map((a) => a.id));
+    for (const [id, el] of shown) if (!live.has(id)) { el.remove(); shown.delete(id); }
+    if (!shown.size) fill(list);
+    for (const a of S.approvals) if (!shown.has(a.id)) { const el = card(a); shown.set(a.id, el); list.append(el); }
+    if (!shown.size) fill(list, h('li', null, h('p', { class: 'muted' }, 'Сейчас ассистент ничего не просит.')));
+    fill(rules, arr(S.rules).length > 0 && [h('h2', null, 'Разрешено всегда'), h('ul', { class: 'list' }, S.rules.filter(isObj).map((r) => h('li', null, h('div', { class: 'row' },
+      h('span', { class: 'grow' }, tokenName(r.token), ', ', machineName(r.machine), ': ', h('code', null, `${clean(r.module)}.${clean(r.action)}`), r.run_as === 'system' && ' от имени системы'),
+      button('Отозвать', async () => { await api('DELETE', `/approvals/rules/${r.id}`); refresh('approvals'); }, 'danger')), argList(r.args))))]);
+  };
+  const card = (a) => {
+    const left = h('span', { class: 'muted' });
+    const tick = () => { left.textContent = a.expires_at > nowS() ? `сгорит через ${span(a.expires_at - nowS())}` : 'срок вышел'; };
+    if (a.expires_at) { tick(); const t = setInterval(tick, 1000); signal.addEventListener('abort', () => clearInterval(t)); }
+    const say = (decision, done) => async () => {
+      try { await api('POST', `/approvals/${a.id}`, { decision }); } catch (e) { if (e.status !== 404 && e.status !== 409) throw e; done = 'Запрос уже закрыт.'; }
+      toast(done);
+      await refresh('approvals');
+    };
+    const sure = (title, text, ok, decision, done) => async () => { if (await confirmBox(title, h('p', null, text), ok)) await say(decision, done)(); };
+    const where = machineName(a.machine);
+    return h('li', { class: 'card' }, h('div', { class: 'row' }, h('strong', { class: 'grow' }, tokenName(a.token), ' просит на машине ', where), left),
+      h('p', null, h('code', null, `${clean(a.module)}.${clean(a.action)}`), a.run_as === 'system' && h('strong', null, ', от имени системы')), argList(a.args),
+      isObj(a.input) && h('p', { class: 'muted wrap' }, `Файл ${bytes(a.input.size)}, SHA-256 ${clean(a.input.sha256)}`),
+      h('div', { class: 'row' }, button('Разрешить один раз', say('once', 'Разрешено один раз'), 'primary'), button('Отклонить', say('deny', 'Отклонено')),
+        button('Эту команду всегда', sure('Разрешать всегда?', `Точно такая же команда на машине ${where} больше не будет спрашивать. Отозвать можно на этой странице.`, 'Разрешать всегда', 'always', 'Разрешено всегда')),
+        button('Всё на 15 минут', sure('Разрешить всё на 15 минут?', `${tokenName(a.token)} сможет выполнять на машине ${where} любые команды без вопросов. Прервать можно кнопкой «Стоп».`, 'Разрешить', '15m', 'Разрешено на 15 минут'))));
+  };
+  on('approvals', draw, signal);
+  on('tokens', draw, signal);
+  refresh('approvals');
+  draw();
+  return { title: 'Подтверждения', el: [h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Подтверждения'), stopButton()), list, rules] };
+}
+
+function stopButton() {
+  return button('Стоп', async () => {
+    await api('POST', '/llm/stop');
+    toast('Задачи ассистента отменены, все режимы снова спрашивают.');
+    refresh('tokens');
+    refresh('approvals');
+  }, 'danger solid');
+}
+
+const modeOf = (t, mid) => {
+  const x = arr(t.modes).find((r) => isObj(r) && r.machine === mid);
+  return x && !(x.expires_at && x.expires_at < nowS()) ? x : { mode: 'ask' };
+};
+
+function llmView({ signal }) {
+  const list = h('ul', { class: 'cards' });
+  let sig = null;
+  const draw = () => {
+    const wait = stateOf('tokens', 'Доступ для ассистента появится здесь, когда сервер его поддержит.');
+    if (wait) { sig = null; return void fill(list, h('li', null, wait)); }
+    const mark = JSON.stringify([S.tokens, arr(S.machines).map((m) => [m.id, m.name])]);
+    if (mark === sig) return;
+    sig = mark;
+    fill(list, S.tokens.length ? S.tokens.map(tokenCard) : h('li', null, note('Токенов нет. Токен даёт ассистенту доступ к выбранным машинам; на опасные действия он по умолчанию спрашивает разрешение.')));
+  };
+  const setMode = async (t, mid, mode, ttl) => { await api('PUT', `/tokens/${t.id}/modes/${mid}`, mode === 'full' ? { mode, ttl_s: ttl } : { mode }); await refresh('tokens'); };
+  const tokenCard = (t) => h('li', { class: 'card' },
+    h('div', { class: 'row' }, h('h2', { class: 'grow' }, bdi(t.name)), button('Удалить', async () => {
+      if (await confirmBox('Удалить токен?', h('p', null, bdi(t.name), ' сразу потеряет доступ. Вернуть этот же токен нельзя, только создать новый.'), 'Удалить', () => api('DELETE', `/tokens/${t.id}`))) refresh('tokens');
+    }, 'quiet danger')),
+    h('p', { class: 'muted wrap' }, 'Действия: ', Array.isArray(t.actions) ? t.actions.map(clean).join(', ') || 'никакие' : 'любые'),
+    h('ul', { class: 'list' }, arr(t.machines).map((mid) => {
+      const now = modeOf(t, mid);
+      const s = select(MODES, now.mode, { 'aria-label': `Режим: ${machineName(mid)}`, async onchange() {
+        const mode = s.value;
+        try {
+          if (mode === 'full') {
+            const ttl = select([[3600, '1 час'], [14400, '4 часа'], [86400, 'сутки'], ['', 'бессрочно']], 3600);
+            const ok = await dialog({ title: 'Включить полный доступ?', danger: true, ok: 'Включить', body: [h('p', null, bdi(t.name), ' сможет выполнять на машине ', machineName(mid), ' любые команды без вопросов.'), field('На сколько', ttl)],
+              submit: () => setMode(t, mid, mode, ttl.value ? Number(ttl.value) : null) });
+            if (!ok) s.value = now.mode;
+          } else { await setMode(t, mid, mode); toast('Режим изменён'); }
+        } catch (e) { s.value = now.mode; toast(explain(e), true); }
+      } });
+      return h('li', null, h('div', { class: 'row' }, h('span', { class: 'grow' }, machineName(mid)), now.mode === 'full' && h('span', { class: 'badge bad' }, now.expires_at ? `до ${when(now.expires_at)}` : 'бессрочно'), s));
+    })));
+  on('tokens', draw, signal);
+  on('machines', draw, signal);
+  refresh('tokens');
+  draw();
+  return { title: 'Ассистент', el: [h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Ассистент'), stopButton(), h('button', { type: 'button', class: 'primary', onclick: addToken }, 'Новый токен')),
+    list, h('details', null, h('summary', null, 'Что значат режимы'), h('dl', { class: 'facts' }, [
+      ['Выключен', 'ассистент не может ничего'], ['Только безопасное', 'опасные действия отклоняются'], ['Спрашивать', 'опасные действия ждут вашего подтверждения'],
+      ['Сценарии', 'сохранённые вами сценарии выполняются, остальное спрашивает'], ['Полный доступ', 'всё выполняется без вопросов']].map(([k, v]) => [h('dt', null, k), h('dd', null, v)])))] };
+}
+
+function machineChecks(chosen = []) {
+  const all = arr(S.machines).map((m) => ({ id: m.id, ...check(bdi(m.name), { checked: chosen.includes(m.id) }) }));
+  return { el: h('fieldset', { class: 'field' }, h('legend', null, 'Машины'), all.length ? all.map((x) => x.el) : h('p', { class: 'muted' }, 'Машин пока нет.')), read: () => all.filter((x) => x.box.checked).map((x) => x.id) };
+}
+
+async function addToken() {
+  const name = h('input', { maxlength: 128, autocomplete: 'off', placeholder: 'Claude' });
+  const machines = machineChecks();
+  const names = [...new Set([...arr(S.modules).flatMap((m) => m.actions.filter((a) => !a.interactive).map((a) => `${m.name}.${a.name}`)), 'core.wol'])].sort();
+  const sum = h('summary');
+  const tally = () => { sum.textContent = `Действия: отмечено ${acts.filter((x) => x.box.checked).length} из ${acts.length}`; };
+  const acts = names.map((n) => ({ n, ...check(h('code', null, clean(n)), { checked: true, onchange: () => tally() }) }));
+  tally();
+  const r = await dialog({
+    title: 'Новый токен', ok: 'Создать', body: [field('Название', name), machines.el, h('details', null, sum, h('div', null, acts.map((x) => x.el)))],
+    async submit() {
+      if (!name.value.trim()) throw new Error('Введите название.');
+      const ids = machines.read();
+      if (!ids.length) throw new Error('Отметьте хотя бы одну машину.');
+      const actions = acts.filter((x) => x.box.checked).map((x) => x.n);
+      if (!actions.length) throw new Error('Отметьте хотя бы одно действие.');
+      return api('POST', '/tokens', { name: name.value.trim(), machines: ids, actions });
+    },
+  });
+  if (!r) return;
+  refresh('tokens');
+  const line = h('textarea', { class: 'mono', readonly: true, rows: 2, 'aria-label': 'Токен', value: String(r.token ?? ''), onfocus() { this.select(); } });
+  await dialog({ title: 'Токен создан', ok: null, cancel: 'Я сохранил токен', body: [h('p', null, 'Он показывается один раз. Кто его знает, тот управляет машинами в пределах заданных режимов.'), line, h('div', { class: 'row' }, button('Скопировать', () => copy(line.value), 'primary'))] });
+}
+
+// ---------- Сценарии ----------
+
+function scriptsView({ signal }) {
+  const list = h('ul', { class: 'cards' });
+  const draw = () => {
+    const wait = stateOf('scripts', 'Сценарии появятся здесь, когда сервер их поддержит.');
+    if (wait) return void fill(list, h('li', null, wait));
+    fill(list, S.scripts.length ? S.scripts.map((s) => {
+      const out = h('div', { class: 'stack' });
+      return h('li', { class: 'card' }, h('div', { class: 'row' }, h('h2', { class: 'grow' }, bdi(s.name)),
+        button('Запустить', () => start(s, out), 'primary'), button('Изменить', () => edit(s)), button('Удалить', async () => {
+          if (await confirmBox('Удалить сценарий?', h('p', null, bdi(s.name)), 'Удалить', () => api('DELETE', `/scripts/${s.id}`))) refresh('scripts');
+        }, 'quiet danger')),
+      h('p', { class: 'muted' }, h('code', null, `${clean(s.module)}.${clean(s.action)}`), s.run_as === 'system' && ', от имени системы', ', ', arr(s.machines).map(machineName).join(', ') || 'машины не выбраны'), argList(s.args), out);
+    }) : h('li', null, note('Сценариев нет. Сценарий это сохранённое действие с готовыми параметрами: его можно запустить одной кнопкой или доверить ассистенту.')));
+  };
+  const start = async (s, out) => {
+    const machines = arr(s.machines).filter((mid) => machine(mid));
+    if (!machines.length) throw new Error('У сценария не выбраны машины.');
+    const picks = machines.map((mid) => ({ mid, ...check([bdi(machineName(mid)), machine(mid).online ? '' : ', не в сети'], { checked: machine(mid).online }) }));
+    const ids = await confirmBox(`Запустить «${clean(s.name)}»?`, [argList(s.args), picks.map((p) => p.el)], 'Запустить', async () => {
+      const on_ = picks.filter((p) => p.box.checked);
+      if (!on_.length) throw new Error('Отметьте хотя бы одну машину.');
+      const made = [];
+      for (const p of on_) made.push([p.mid, (await create({ machine: p.mid, script_id: s.id })).id]);
+      return made;
+    });
+    if (ids) fill(out, ids.map(([mid, id]) => h('div', null, h('h3', null, machineName(mid)), taskView(id, { signal }))));
+  };
+  const edit = async (s) => {
+    if (!S.modules) await refresh('modules');
+    const acts = new Map();
+    for (const m of arr(S.modules)) for (const a of m.actions) if (!a.interactive && !a.input) acts.set(`${m.name}.${a.name}`, [m, a]);
+    if (s && !acts.has(`${s.module}.${s.action}`)) acts.set(`${s.module}.${s.action}`, [{ name: s.module, title: '' }, { name: s.action, title: '', args: Object.keys(s.args ?? {}).map((n) => ({ name: n, title: '', type: 'json', required: false })) }]);
+    if (!acts.size) throw new Error('Сервер пока не отдал описания модулей, выбирать не из чего.');
+    const name = h('input', { value: s?.name ?? '', maxlength: 128, autocomplete: 'off' });
+    const box = h('div');
+    let form;
+    const pick = select([...acts].map(([k, [m, a]]) => [k, clean(a.title ? `${m.title || m.name}: ${a.title}` : k)]), s ? `${s.module}.${s.action}` : acts.has('exec.run') ? 'exec.run' : [...acts.keys()][0], { onchange: () => draw2() });
+    const draw2 = () => { form = argsForm(acts.get(pick.value)[1].args, s && pick.value === `${s.module}.${s.action}` ? s.args : {}); fill(box, form.el); };
+    draw2();
+    const who = runAs(s?.run_as);
+    const machines = machineChecks(arr(s?.machines));
+    const ok = await dialog({ title: s ? 'Изменить сценарий' : 'Новый сценарий', ok: 'Сохранить', wide: true, body: [field('Название', name), field('Действие', pick), box, field('От чьего имени', who), machines.el],
+      async submit() {
+        if (!name.value.trim()) throw new Error('Введите название.');
+        const [m, a] = acts.get(pick.value);
+        const body = { name: name.value.trim(), module: m.name, action: a.name, args: form.read(), run_as: who.value, machines: machines.read() };
+        await (s ? api('PUT', `/scripts/${s.id}`, body) : api('POST', '/scripts', body));
+      } });
+    if (ok) refresh('scripts');
+  };
+  on('scripts', draw, signal);
+  refresh('scripts');
+  draw();
+  return { title: 'Сценарии', el: [h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Сценарии'), button('Новый сценарий', () => edit(null), 'primary')), list] };
+}
+
+// ---------- Пакеты на сервере ----------
+
+function packagesView({ signal }) {
+  const list = h('ul', { class: 'list' });
+  const draw = () => {
+    const wait = stateOf('modules', 'Список модулей появится позже.');
+    if (wait) return void fill(list, h('li', null, wait));
+    const have = S.modules.filter((x) => x.uploaded);
+    fill(list, have.length ? have.map((x) => h('li', null, h('div', { class: 'row' }, h('span', { class: 'grow' }, named(x.title, x.name), ' ', h('span', { class: 'muted wrap' }, `${clean(x.version)}, ${clean(x.target)}, ${bytes(x.size)}`)), !x.signed && h('span', { class: 'badge bad' }, 'без подписи'))))
+      : h('li', null, h('p', { class: 'muted' }, 'На сервере нет ни одного модуля.')));
+  };
+  const form = (path, done) => {
+    const parts = [['manifest', 'Манифест (manifest.json)'], ['signature', 'Подпись (manifest.sig)'], ['binary', 'Программа']].map(([k, t]) => ({ k, t, input: h('input', { type: 'file' }) }));
+    const state = h('p', { role: 'status', class: 'muted' });
+    return h('div', { class: 'stack narrow' }, parts.map((p) => field(p.t, p.input)), h('div', { class: 'row' }, button('Загрузить', async () => {
+      const data = new FormData();
+      for (const p of parts) {
+        const f = p.input.files[0];
+        if (!f && p.k !== 'signature') { p.input.focus(); throw new Error(`Выберите файл: ${p.t}.`); }
+        if (f) data.append(p.k, f);
+      }
+      if (!data.has('signature')) {
+        if (path !== '/modules') throw new Error('Обновление агента принимается только с подписью.');
+        if (!(await confirmBox('Загрузить без подписи?', h('p', null, 'Такой модуль поставится только на машины, где это явно разрешено.'), 'Загрузить'))) return;
+      }
+      state.textContent = 'Загружаем…';
+      try { await api('POST', path, data, { timeout: 600000 }); } finally { state.textContent = ''; }
+      for (const p of parts) p.input.value = '';
+      toast(done);
+      refresh('modules');
+    }, 'primary')), state);
+  };
+  on('modules', draw, signal);
+  refresh('modules');
+  draw();
+  return { title: 'Модули', el: [h('h1', { tabindex: -1 }, 'Модули на сервере'), h('p', { class: 'muted' }, 'Отсюда машины берут модули. Поставить модуль можно на странице машины.'), list,
+    h('details', { class: 'action' }, h('summary', null, 'Загрузить модуль'), form('/modules', 'Модуль загружен')), h('details', { class: 'action' }, h('summary', null, 'Загрузить обновление агента'), form('/agent-updates', 'Обновление загружено'))] };
+}
+
+// ---------- Каркас и переходы ----------
+
+const NAV = [['machines', 'Машины'], ['approvals', 'Подтверждения'], ['tasks', 'Задачи'], ['llm', 'Ассистент'], ['scripts', 'Сценарии'], ['packages', 'Модули'], ['audit', 'Журнал']];
+const VIEWS = { machines: machinesView, m: machineView, group: groupView, approvals: approvalsView, tasks: (c) => (/^\d+$/.test(c.params[0] ?? '') ? taskPage(c) : tasksView(c)), llm: llmView, scripts: scriptsView, packages: packagesView, audit: auditView, more: moreView };
+
+function moreView() {
+  return { title: 'Ещё', el: [h('h1', { tabindex: -1 }, 'Ещё'), h('nav', { 'aria-label': 'Другие разделы' }, h('ul', { class: 'list' }, NAV.slice(3).map(([k, t]) => h('li', null, h('a', { class: 'line', href: `#/${k}` }, t))))), h('div', { class: 'row' }, button('Выйти', signOut))] };
+}
+
+const main = h('main', { id: 'main' });
+const banner = h('div', { class: 'banners' });
+const strip = h('div', { class: 'strip', role: 'status', hidden: true });
+const links = [];
+let current = null;
+
+function shell() {
+  const item = (k, t, cls) => { const a = h('a', { href: `#/${k}`, class: cls }, t, k === 'approvals' && h('span', { class: 'count', hidden: true })); links.push([k, a]); return a; };
+  const quick = h('ul', { class: 'quick' });
+  const drawQuick = () => fill(quick, arr(S.machines).slice(0, 30).map((m) => h('li', null, h('a', { href: `#/m/${m.id}`, 'aria-current': current?.name === 'm' && Number(current.params[0]) === m.id ? 'page' : null }, h('span', { class: m.online ? 'dot on' : 'dot', role: 'img', 'aria-label': m.online ? 'в сети' : 'не в сети' }), bdi(m.name)))));
+  on('machines', drawQuick);
+  on('route', drawQuick);
+  fill(document.getElementById('app'), h('a', { class: 'skip', href: '#main', onclick(e) { e.preventDefault(); main.querySelector('h1')?.focus(); } }, 'К содержимому'),
+    h('aside', null, h('strong', { class: 'brand' }, 'homectl'), h('nav', { 'aria-label': 'Разделы' }, NAV.map(([k, t]) => item(k, t))), quick, h('div', { class: 'row' }, button('Выйти', signOut, 'quiet'))),
+    h('div', { class: 'page' }, banner, main, strip),
+    h('nav', { class: 'bottom', 'aria-label': 'Разделы' }, NAV.slice(0, 3).map(([k, t]) => item(k, k === 'approvals' ? 'Запросы' : t)), item('more', 'Ещё')));
+  document.body.append(toasts);
+}
+
+function drawChrome() {
+  const n = arr(S.approvals).length;
+  for (const [k, a] of links) {
+    const here = current && (k === current.name || (k === 'machines' && ['m', 'group'].includes(current.name)) || (k === 'more' && ['llm', 'scripts', 'packages', 'audit'].includes(current.name)));
+    if (here) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    const c = a.querySelector('.count');
+    if (c) { c.hidden = !n; c.textContent = n; c.setAttribute('aria-label', `, ждут: ${n}`); }
+  }
+  const t = current?.view.title;
+  document.title = `${n ? `(${n}) ` : ''}${typeof t === 'function' ? t() : t ?? ''} · homectl`;
+}
+
+let bannerMark = '';
+function drawBanner() {
+  const full = arr(S.tokens).flatMap((t) => arr(t.modes).filter((x) => isObj(x) && x.mode === 'full' && !(x.expires_at && x.expires_at < nowS())).map((x) => [t, x]));
+  const mark = JSON.stringify([link.state, link.live, full.map(([t, x]) => [t.id, x])]);
+  if (mark === bannerMark) return;
+  bannerMark = mark;
+  fill(banner,
+    link.state === 'down' && h('div', { class: 'banner bad', role: 'alert' }, h('span', { class: 'grow' }, 'Нет связи с сервером. На экране последние полученные данные, подключаемся снова.'), button('Повторить сейчас', () => { link.retry(); refresh('machines'); })),
+    full.length > 0 && h('div', { class: 'banner bad' }, h('span', { class: 'grow' }, 'Полный доступ без вопросов: ', full.map(([t, x], i) => [i > 0 && '; ', bdi(t.name), ' на ', machineName(x.machine), x.expires_at ? ` до ${when(x.expires_at)}` : ' бессрочно'])), stopButton()));
+}
+
+function drawStrip() {
+  const busy = uploads.filter((u) => u.busy);
+  const bad = uploads.filter((u) => u.bad);
+  // На вкладке файлов той же машины подробности и так видны.
+  const here = current?.name === 'm' && current.params[1] === 'files';
+  strip.hidden = here || !(busy.length + bad.length);
+  if (strip.hidden) return;
+  const u = busy[0] ?? bad[0];
+  fill(strip, h('span', { class: 'grow wrap' }, busy.length ? `Загрузка: ${count(busy.length, 'файл', 'файла', 'файлов')}. ` : 'Загрузка не удалась. ', clean(u.file.name), ': ', u.text, busy.length && u.file.size ? `, ${Math.floor((u.sent / u.file.size) * 100)} %` : ''),
+    h('a', { class: 'btn', href: `#/m/${u.machine}/files` }, 'Показать'), !busy.length && button('Убрать', () => { for (const x of bad) uploads.splice(uploads.indexOf(x), 1); emit('uploads'); }, 'quiet'));
+}
+
+function route(first) {
+  let parts;
+  try { parts = location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent); } catch { parts = []; }
+  const name = Object.hasOwn(VIEWS, parts[0]) ? parts[0] : 'machines';
+  const sameMachine = current?.name === 'm' && name === 'm' && current.params[0] === parts[1];
+  current?.ac.abort(new DOMException('Прервано', 'AbortError'));
+  const ac = new AbortController();
+  current = { name, params: parts.slice(1), ac, view: { title: '' } };
+  current.view = VIEWS[name]({ signal: ac.signal, params: current.params });
+  fill(main, current.view.el);
+  drawChrome();
+  drawStrip();
+  emit('route');
+  if (!sameMachine) scrollTo(0, 0);
+  // Переключение вкладок машины с клавиатуры не должно уводить фокус от вкладок.
+  if (first === true) return;
+  (sameMachine ? main.querySelector('.tabs [aria-current]') : main.querySelector('h1'))?.focus({ preventScroll: true });
+}
+
+async function boot() {
+  on('approvals', drawChrome);
+  on('machines', () => { drawChrome(); drawBanner(); });
+  on('tokens', drawBanner);
+  on('link', drawBanner);
+  on('uploads', drawStrip);
+  setInterval(drawBanner, 5000);
+  // Первый запрос заодно выясняет, есть ли вход: 401 покажет форму.
+  await refresh('machines');
+  signedIn = true;
+  shell();
+  addEventListener('hashchange', route);
+  route(true);
+  for (const kind of ['approvals', 'tokens', 'modules']) refresh(kind);
+  link.retry();
+  drawBanner();
+}
+
+boot();

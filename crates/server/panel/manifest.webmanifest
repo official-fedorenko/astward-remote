@@ -1,0 +1,16 @@
+{
+  "name": "homectl",
+  "short_name": "homectl",
+  "description": "Управление своими компьютерами",
+  "lang": "ru",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#15191a",
+  "theme_color": "#15191a",
+  "icons": [
+    { "src": "/assets/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/assets/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}
