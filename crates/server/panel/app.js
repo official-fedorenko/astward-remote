@@ -274,6 +274,7 @@ async function request(method, path, body, { signal, headers, timeout = 30000, a
 
 async function api(method, path, body, opt) {
   const r = await request(method, path, body, opt);
+  opt?.onstatus?.(r.status);
   const text = await r.text().catch(() => { throw new ApiError(0, 'offline', 'Связь оборвалась.'); });
   if (!text) return {};
   try {
@@ -447,13 +448,13 @@ addEventListener('online', () => { if (signedIn && !link.live) link.retry(); });
 
 const toasts = h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' });
 
-function toast(text, bad) {
+function toast(text, bad, ms = bad ? 8000 : 3000) {
   const el = h('div', { class: bad ? 'toast bad' : 'toast' }, text);
   // Модальный диалог закрывает всё под собой, поэтому сообщение показываем внутри него.
   const top = [...document.querySelectorAll('dialog[open]')].pop();
   (top || document.body).append(toasts);
   toasts.append(el);
-  setTimeout(() => el.remove(), bad ? 8000 : 3000);
+  setTimeout(() => el.remove(), ms);
 }
 
 let dialogs = 0;
@@ -672,20 +673,31 @@ const unanswered = new Map();
 /** Их повтор безвреден, а прежняя задача принесла бы устаревший ответ. */
 const HARMLESS = new Set(['files.list', 'files.stat', 'files.read', 'processes.list', 'screenshot.list', 'screenshot.capture', 'exec.shell']);
 
+/** Позже то же действие скорее новое, чем повтор: прежний номер вернул бы старую задачу. */
+const REPEAT_S = 600;
+
+async function tellOld(id) {
+  const t = await api('GET', `/tasks/${id}`).catch(() => null);
+  toast(`Новая задача не создана: это задача${t?.created_at ? ` от ${when(t.created_at)}` : ', созданная раньше'}. Чтобы выполнить ещё раз, повторите.`, false, 8000);
+}
+
 /** С тем же `request_id` сервер возвращает уже созданную задачу, а не делает вторую. */
 async function create(spec, signal) {
   const key = JSON.stringify(spec);
   const old = unanswered.get(key);
   unanswered.delete(key);
-  // Сервер помнит номера сутки.
-  const request_id = old && nowS() - old.at < 82800 ? old.request_id
+  const again = old && nowS() - old.at < REPEAT_S;
+  const request_id = again ? old.request_id
     : [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
   let lost = false;
+  let status;
   try {
     for (let pause = 1000; ; pause *= 2) {
       try {
-        const r = await api('POST', '/tasks', { ...spec, request_id }, { signal });
+        const r = await api('POST', '/tasks', { ...spec, request_id }, { signal, onstatus(s) { status = s; } });
         lost = false;
+        const id = r.id ?? arr(r.tasks)[0]?.id;
+        if (again && status === 200 && id) tellOld(id);
         return r;
       } catch (e) {
         lost = e.offline || e.name === 'AbortError' || e.code === 'bad_json';
@@ -695,9 +707,9 @@ async function create(spec, signal) {
     }
   } catch (e) {
     if (!lost || HARMLESS.has(`${spec.module}.${spec.action}`)) throw e;
-    unanswered.set(key, { request_id, at: old?.request_id === request_id ? old.at : nowS() });
+    unanswered.set(key, { request_id, at: again ? old.at : nowS() });
     if (e.name === 'AbortError') throw e;
-    throw new ApiError(0, 'offline', `${e.status ? `Сервер ответил ошибкой ${e.status}.` : e.message} Задача могла создаться: проверьте в разделе «Задачи». Если повторить, ничего не меняя, второй не будет.`);
+    throw new ApiError(0, 'offline', `${e.status ? `Сервер ответил ошибкой ${e.status}.` : e.message} Задача могла создаться: проверьте в разделе «Задачи». Если в ближайшие минуты повторить, ничего не меняя, второй не будет.`);
   }
 }
 
@@ -2150,10 +2162,16 @@ function approvalsView({ signal }) {
     for (const [id, el] of shown) if (!live.has(id)) { el.remove(); shown.delete(id); }
     if (!shown.size) fill(list);
     for (const a of S.approvals) if (!shown.has(a.id)) { const el = card(a); shown.set(a.id, el); list.append(el); }
+    for (const a of S.approvals) drawWait(shown.get(a.id).querySelector('.wait'), a);
     if (!shown.size) fill(list, h('li', null, h('p', { class: 'muted' }, 'Сейчас ассистент ничего не просит.')));
     fill(rules, arr(S.rules).length > 0 && [h('h2', null, 'Разрешено всегда'), h('ul', { class: 'list' }, S.rules.filter(isObj).map((r) => h('li', null, h('div', { class: 'row' },
       h('span', { class: 'grow' }, tokenName(r.token), ', ', machineName(r.machine), ': ', h('code', null, `${clean(r.module)}.${clean(r.action)}`), r.run_as === 'system' && ' от имени системы'),
       button('Отозвать', async () => { await api('DELETE', `/approvals/rules/${r.id}`); refresh('approvals'); }, 'danger')), argList(r.args))))]);
+  };
+  // Строка есть и у машины в сети: появись она потом, кнопки сдвинулись бы.
+  const drawWait = (el, a) => {
+    el.hidden = !(a.ttl_s > 0 && typeof a.online === 'boolean');
+    el.textContent = el.hidden ? '' : a.online ? 'Машина в сети, выполнится сразу.' : `Машина не в сети: выполнится, если появится в течение ${span(a.ttl_s)} после разрешения.`;
   };
   const card = (a) => {
     const left = h('span', { class: 'muted' });
@@ -2169,12 +2187,14 @@ function approvalsView({ signal }) {
     return h('li', { class: 'card' }, h('div', { class: 'row' }, h('strong', { class: 'grow' }, tokenName(a.token), ' просит на машине ', where), left),
       h('p', null, h('code', null, `${clean(a.module)}.${clean(a.action)}`), a.run_as === 'system' && h('strong', null, ', от имени системы')), argList(a.args),
       isObj(a.input) && h('p', { class: 'muted wrap' }, `Файл ${bytes(a.input.size)}, SHA-256 ${clean(a.input.sha256)}`),
+      h('p', { class: 'wait', hidden: true }),
       h('div', { class: 'row' }, button('Разрешить один раз', say('once', 'Разрешено один раз'), 'primary'), button('Отклонить', say('deny', 'Отклонено')),
         button('Эту команду всегда', sure('Разрешать всегда?', `Точно такая же команда на машине ${where} больше не будет спрашивать. Отозвать можно на этой странице.`, 'Разрешать всегда', 'always', 'Разрешено всегда')),
         button('Всё на 15 минут', sure('Разрешить всё на 15 минут?', `${tokenName(a.token)} сможет выполнять на машине ${where} любые команды без вопросов. Прервать можно кнопкой «Стоп».`, 'Разрешить', '15m', 'Разрешено на 15 минут'))));
   };
   on('approvals', draw, signal);
   on('tokens', draw, signal);
+  on('machines', () => refresh('approvals'), signal);
   refresh('approvals');
   draw();
   return { title: 'Подтверждения', el: [h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Подтверждения'), stopButton()), list, rules] };
@@ -2183,9 +2203,16 @@ function approvalsView({ signal }) {
 function stopButton() {
   return button('Стоп', async () => {
     await api('POST', '/llm/stop');
-    toast('Задачи ассистента отменены, все режимы снова спрашивают.');
     refresh('tokens');
     refresh('approvals');
+    const link = (href, text) => h('a', { href, onclick(e) { e.currentTarget.closest('dialog').close(); } }, text);
+    await dialog({ title: 'Ассистент остановлен', ok: null, cancel: 'Понятно', body: [
+      h('p', null, 'Его задачи отменены, полный доступ и разрешения на 15 минут сняты.'),
+      h('p', null, 'Без вопросов по-прежнему выполняются:'),
+      h('ul', { class: 'list' },
+        h('li', null, 'безопасные действия на машинах, где доступ не выключен'),
+        h('li', null, 'команды, разрешённые навсегда; отозвать: ', link('#/approvals', 'Подтверждения, «Разрешено всегда»')),
+        h('li', null, 'сценарии на машинах в режиме «Сценарии»; сменить режим: ', link('#/llm', 'Ассистент')))] });
   }, 'danger solid');
 }
 
