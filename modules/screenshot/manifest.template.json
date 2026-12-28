@@ -1,0 +1,10 @@
+{
+ "component": "module", "name": "screenshot", "api": 1, "title": "Снимок экрана",
+ "actions": [
+  {"name": "capture", "title": "Сделать снимок", "dangerous": true, "args": [
+    {"name": "display", "type": "int", "title": "Номер монитора"},
+    {"name": "format", "type": "string", "title": "Формат"},
+    {"name": "quality", "type": "int", "title": "Качество"}
+  ]}
+ ]
+}

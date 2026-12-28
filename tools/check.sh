@@ -12,6 +12,8 @@ slot=main; pk=()
 while getopts s:p: o; do case $o in s) slot=$OPTARG;; p) pk+=(-p "$OPTARG");; *) exit 2;; esac; done; shift $((OPTIND-1))
 [[ $slot =~ ^[a-z0-9-]+$ ]] || exit 2
 [ ${#pk[@]} -eq 0 ] && pk=(--workspace)
+# homectl-sign собирается только с feature `cli`; в `size` её нет, чтобы не менять размер остальных.
+ft=(); case " ${pk[*]} " in *" --workspace "*|*" homectl-manifest "*) ft=(--features homectl-manifest/cli);; esac
 root="$HOME/.cache/homectl-target"; base="$root/$slot"; logs="$base/logs"; mkdir -p "$logs"
 exec 8>"$root/lock1" 9>"$root/lock2"
 until flock -n 8 || flock -n 9; do sleep 1; done
@@ -20,9 +22,9 @@ WIN=x86_64-pc-windows-gnu; MUSL=x86_64-unknown-linux-musl
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 fmt()     { if [ "${pk[0]}" = --workspace ]; then cargo fmt --all --check; else cargo fmt "${pk[@]}" --check; fi; }
-clippy()  { CARGO_TARGET_DIR="$base/clippy" cargo clippy -q "${pk[@]}" --all-targets -- -D warnings; }
-linux()   { CARGO_TARGET_DIR="$base/linux" cargo test -q "${pk[@]}"; }
-windows() { CARGO_TARGET_DIR="$base/windows" cargo test -q "${pk[@]}" --target $WIN; }
+clippy()  { CARGO_TARGET_DIR="$base/clippy" cargo clippy -q "${pk[@]}" "${ft[@]}" --all-targets -- -D warnings; }
+linux()   { CARGO_TARGET_DIR="$base/linux" cargo test -q "${pk[@]}" "${ft[@]}"; }
+windows() { CARGO_TARGET_DIR="$base/windows" cargo test -q "${pk[@]}" "${ft[@]}" --target $WIN; }
 size()    { CARGO_TARGET_DIR="$base/size" cargo build -q --release "${pk[@]}" --target $MUSL &&
             CARGO_TARGET_DIR="$base/size" cargo build -q --release "${pk[@]}" --target $WIN &&
             find "$base/size"/*/release -maxdepth 1 -type f \( -perm -u+x -o -name '*.exe' \) -printf '%s %P %h\n'; }

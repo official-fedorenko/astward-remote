@@ -1,0 +1,32 @@
+{
+ "component": "module", "name": "files", "api": 1, "title": "Файлы",
+ "actions": [
+  {"name": "list", "title": "Список файлов", "dangerous": false, "args": [
+    {"name": "path", "type": "string", "required": true, "title": "Каталог"},
+    {"name": "after", "type": "string", "title": "Продолжить после этого имени"}
+  ]},
+  {"name": "stat", "title": "Сведения о файле", "dangerous": false, "args": [
+    {"name": "path", "type": "string", "required": true, "title": "Путь"}
+  ]},
+  {"name": "read", "title": "Скачать файл", "dangerous": true, "args": [
+    {"name": "path", "type": "string", "required": true, "title": "Файл"}
+  ]},
+  {"name": "write", "title": "Загрузить файл", "dangerous": true, "input": "file", "args": [
+    {"name": "path", "type": "string", "required": true, "title": "Куда записать"},
+    {"name": "overwrite", "type": "bool", "title": "Заменить существующий"}
+  ]},
+  {"name": "mkdir", "title": "Создать каталог", "dangerous": true, "args": [
+    {"name": "path", "type": "string", "required": true, "title": "Каталог"},
+    {"name": "parents", "type": "bool", "title": "Создать и родительские"}
+  ]},
+  {"name": "rename", "title": "Переименовать или переместить", "dangerous": true, "args": [
+    {"name": "path", "type": "string", "required": true, "title": "Что"},
+    {"name": "to", "type": "string", "required": true, "title": "Новый полный путь"},
+    {"name": "overwrite", "type": "bool", "title": "Заменить существующий"}
+  ]},
+  {"name": "delete", "title": "Удалить", "dangerous": true, "args": [
+    {"name": "path", "type": "string", "required": true, "title": "Путь"},
+    {"name": "recursive", "type": "bool", "title": "Вместе с содержимым каталога"}
+  ]}
+ ]
+}

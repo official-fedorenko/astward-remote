@@ -3,6 +3,37 @@ name = "homectl-manifest"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Создание подписи: для `homectl-sign` и для тестов других крейтов.
+sign = []
+cli = ["sign", "dep:argon2", "dep:chacha20poly1305", "dep:getrandom", "dep:libc", "dep:windows-sys"]
+
+[[bin]]
+name = "homectl-sign"
+path = "src/bin/homectl-sign/main.rs"
+required-features = ["cli"]
+
 [dependencies]
+homectl-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+base64.workspace = true
+# Без `fast` (таблицы предвычислений): проверка подписи редкая, размер важнее.
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+# Та же версия, что тянут ed25519-dalek и snow, иначе в бинарник попадут две.
+sha2 = { version = "0.11", default-features = false }
+argon2 = { version = "0.6", default-features = false, features = ["alloc"], optional = true }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"], optional = true }
+getrandom = { version = "0.4", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }

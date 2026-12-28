@@ -19,3 +19,9 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Без оптимизации argon2 тянет секунды в каждом тесте.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

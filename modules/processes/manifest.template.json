@@ -1,0 +1,11 @@
+{
+ "component": "module", "name": "processes", "api": 1, "title": "Процессы",
+ "actions": [
+  {"name": "list", "title": "Список процессов", "dangerous": false, "args": []},
+  {"name": "kill", "title": "Завершить процесс", "dangerous": true, "args": [
+    {"name": "pid", "type": "int", "required": true, "title": "PID"},
+    {"name": "started", "type": "int", "title": "Время запуска из списка: защита от повторно выданного PID"},
+    {"name": "force", "type": "bool", "title": "Не давать завершиться самому (Linux)"}
+  ]}
+ ]
+}

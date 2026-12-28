@@ -1,0 +1,22 @@
+{
+ "component": "module", "name": "exec", "api": 1, "title": "Команды и терминал",
+ "actions": [
+  {"name": "run", "title": "Выполнить команду", "dangerous": true, "args": [
+    {"name": "cmd", "type": "string", "required": true, "title": "Команда"},
+    {"name": "cwd", "type": "string", "title": "Рабочий каталог"},
+    {"name": "env", "type": "string_map", "title": "Переменные окружения"}
+  ]},
+  {"name": "spawn", "title": "Запустить и не ждать", "dangerous": true, "args": [
+    {"name": "cmd", "type": "string", "required": true, "title": "Команда"},
+    {"name": "cwd", "type": "string", "title": "Рабочий каталог"},
+    {"name": "env", "type": "string_map", "title": "Переменные окружения"},
+    {"name": "detached", "type": "bool", "title": "Отсоединить от агента"}
+  ]},
+  {"name": "shell", "title": "Терминал", "dangerous": true, "interactive": true, "args": [
+    {"name": "cwd", "type": "string", "title": "Рабочий каталог"},
+    {"name": "env", "type": "string_map", "title": "Переменные окружения"},
+    {"name": "cols", "type": "int", "required": true, "title": "Ширина"},
+    {"name": "rows", "type": "int", "required": true, "title": "Высота"}
+  ]}
+ ]
+}
