@@ -41,5 +41,5 @@ fn templates_are_valid() {
     let write = files.action("write").unwrap();
     assert_eq!(write.input, Some(Input::File));
     assert_eq!(safe(&load!("processes")), ["list"]);
-    assert!(safe(&load!("screenshot")).is_empty());
+    assert_eq!(safe(&load!("screenshot")), ["list"]);
 }

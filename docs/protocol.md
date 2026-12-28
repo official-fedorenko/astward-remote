@@ -416,6 +416,10 @@ pub enum ModuleEvent {
 - Вытесненная вкладка терминала закрывается с кодом WebSocket 4001. Вывод терминала сервер не хранит.
 - `machine` в `core.wol` это спящая машина, `args` пустые; задача числится за соседом, который шлёт пакет.
 - `POST /tasks` отвечает `201 {"id","state"}`; `DELETE` отвечает `202`, если отмена ушла агенту, и `200` с состоянием, если задача закончена.
+- `POST /tasks` принимает `request_id` (до 64 знаков, по желанию): повтор с тем же значением от того же токена или панели за 24 часа возвращает уже созданную задачу, вторую не создаёт.
+- У `expired` код ошибки `offline` (машина не появилась за TTL) или `not_approved` (не подтвердили вовремя).
+- `GET /tasks/{id}/input` отвечает `{"offset","size"}`; одновременный `PUT` в ту же задачу получает `409 busy`.
+- Коды `screenshot`: `no_display`, `screen_locked`, `black_screen`.
 - `GET /tasks?machine=&state=&before=&limit=`: список без вывода, новые первыми, `limit` до 100.
 
 - `POST /tasks`: `{"machine":1,"module":"exec","action":"run","args":{},"run_as":"user","timeout_ms":30000,"ttl_s":0}`; вместо `machine` можно `group`, вместо `module`/`action`/`args` можно `script_id`. `timeout_ms` по умолчанию 60000, у действий с `input:"file"` 3600000, не больше суток; `null` только у интерактивных действий. `group` вместе с `input` запрещён.

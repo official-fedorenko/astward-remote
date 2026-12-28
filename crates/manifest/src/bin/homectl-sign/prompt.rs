@@ -7,7 +7,11 @@ pub fn password() -> Result<String, String> {
 }
 
 pub fn new_password() -> Result<String, String> {
-    let first = read("Новый пароль ключа: ")?;
+    let first = read("Новый пароль ключа (от 12 символов): ")?;
+    // Шифрование нужно на случай кражи файла, а короткий пароль подбирается сразу.
+    if first.chars().count() < 12 {
+        return Err("пароль короче 12 символов".into());
+    }
     if stdin().is_terminal() && read("Ещё раз: ")? != first {
         return Err("пароли не совпали".into());
     }

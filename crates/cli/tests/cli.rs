@@ -1,0 +1,591 @@
+//! Настоящий `homectl` против поддельного HTTP-сервера в самом тесте.
+
+#[path = "../../../tools/test_program.rs"]
+mod test_program;
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+};
+use test_program::program;
+
+const TOKEN: &str = "hcl_0123456789012345678901234567890123456789012";
+
+#[derive(Clone, Debug, PartialEq)]
+struct Seen {
+    /// `GET /tasks/7`
+    what: String,
+    range: String,
+    body: Vec<u8>,
+}
+
+enum Reply {
+    Json(u16, Value),
+    Bytes(Vec<u8>),
+    /// Обещает полную длину, но обрывает после стольких байт.
+    Cut(Vec<u8>, usize),
+    /// Запрос прочитан, соединение закрыто без ответа.
+    Drop,
+}
+
+/// Каждый запрос получает номер по порядку среди таких же.
+type Handler = dyn Fn(&Seen, usize) -> Reply + Send + Sync;
+
+struct Server {
+    url: String,
+    log: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Server {
+    fn start(handler: impl Fn(&Seen, usize) -> Reply + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (shared, handler) = (log.clone(), Arc::new(handler));
+        // Поток живёт до конца процесса теста: ждать его некому.
+        thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let (log, handler) = (shared.clone(), handler.clone());
+                thread::spawn(move || serve(tcp, &log, &*handler));
+            }
+        });
+        Self { url, log }
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.what.clone())
+            .collect()
+    }
+
+    fn body(&self, what: &str) -> Value {
+        let log = self.log.lock().unwrap();
+        serde_json::from_slice(&log.iter().find(|s| s.what == what).unwrap().body).unwrap()
+    }
+}
+
+fn serve(tcp: TcpStream, log: &Mutex<Vec<Seen>>, handler: &Handler) {
+    let mut r = BufReader::new(tcp);
+    loop {
+        let mut head = Vec::new();
+        loop {
+            let mut line = String::new();
+            if r.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            if line == "\r\n" {
+                break;
+            }
+            head.push(line.trim_end().to_owned());
+        }
+        let header = |name: &str| {
+            let found = head.iter().find_map(|l| l.strip_prefix(name));
+            found.unwrap_or_default().to_owned()
+        };
+        assert_eq!(header("Authorization: "), format!("Bearer {TOKEN}"));
+        let mut body = vec![0; header("Content-Length: ").parse().unwrap_or(0)];
+        r.read_exact(&mut body).unwrap();
+        let line = head[0].strip_suffix(" HTTP/1.1").unwrap();
+        let seen = Seen {
+            what: line.replacen("/api/v1", "", 1),
+            range: header("Content-Range: "),
+            body,
+        };
+        let number = {
+            let mut log = log.lock().unwrap();
+            log.push(seen.clone());
+            log.iter().filter(|s| s.what == seen.what).count()
+        };
+        let (status, body, sent) = match handler(&seen, number) {
+            Reply::Json(status, v) => {
+                let b = v.to_string().into_bytes();
+                (status, b.clone(), b.len())
+            }
+            Reply::Bytes(b) => (200, b.clone(), b.len()),
+            Reply::Cut(b, n) => (200, b, n),
+            Reply::Drop => return,
+        };
+        let head = format!(
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let out = r.get_mut();
+        let ok = out
+            .write_all(head.as_bytes())
+            .and_then(|()| out.write_all(&body[..sent]));
+        if ok.is_err() || sent < body.len() {
+            return;
+        }
+    }
+}
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new(url: &str) -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let name = format!("homectl-клиент-{}-{n}", std::process::id());
+        let home = Self(std::env::temp_dir().join(name));
+        let _ = fs::remove_dir_all(&home.0);
+        fs::create_dir_all(&home.0).unwrap();
+        let r = home.run_with(&["login", url], &format!("{TOKEN}\n"));
+        assert_eq!(r.exit, 0, "{}", r.err);
+        assert!(!r.out.contains("hcl_") && !r.err.contains("hcl_"));
+        home
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_str().unwrap().to_owned()
+    }
+
+    fn files(&self) -> Vec<String> {
+        let all = fs::read_dir(&self.0).unwrap();
+        let mut all: Vec<String> = all
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n != "client.json")
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn run(&self, args: &[&str]) -> Run {
+        self.run_with(args, "")
+    }
+
+    fn run_with(&self, args: &[&str], stdin: &str) -> Run {
+        let mut child = Command::new(program("homectl"))
+            .args(["--config", &self.path("client.json")])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        Run {
+            exit: out.status.code().unwrap(),
+            out: String::from_utf8(out.stdout).unwrap(),
+            err: String::from_utf8(out.stderr).unwrap(),
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Run {
+    exit: i32,
+    out: String,
+    err: String,
+}
+
+fn machines() -> Reply {
+    Reply::Json(
+        200,
+        json!({"machines": [
+            {"id": 3, "name": "ноут", "online": true, "os": "windows", "arch": "x86_64",
+             "agent_version": "0.1.0", "last_seen": 1},
+        ]}),
+    )
+}
+
+fn created(state: &str) -> Reply {
+    let status = if state == "pending_approval" {
+        202
+    } else {
+        201
+    };
+    Reply::Json(status, json!({"id": 7, "state": state}))
+}
+
+/// Задача 7 проходит эти состояния по одному на запрос и застывает в последнем.
+fn task(states: &[&str], number: usize, extra: Value) -> Reply {
+    let state = states[(number - 1).min(states.len() - 1)];
+    let mut t = json!({"id": 7, "machine": 3, "module": "exec", "action": "run", "state": state,
+                       "exit_code": null, "result": null, "error": null, "stdout": "",
+                       "stderr": "", "artifacts": [],
+                       "truncated": {"stdout": false, "stderr": false}});
+    for (k, v) in extra.as_object().unwrap() {
+        t[k] = v.clone();
+    }
+    Reply::Json(200, t)
+}
+
+/// Сервер, на котором задача 7 проходит `states`.
+fn simple(states: &'static [&'static str], extra: Value) -> Server {
+    Server::start(move |s, n| match s.what.as_str() {
+        "GET /machines" => machines(),
+        "POST /tasks" => created(states[0]),
+        "GET /tasks/7" => task(states, n, extra.clone()),
+        _ => Reply::Json(
+            404,
+            json!({"error": {"code": "not_found", "message": "нет"}}),
+        ),
+    })
+}
+
+#[test]
+fn run_passes_output_and_exit_code() {
+    let extra = json!({"exit_code": 3, "stdout": "привет\n", "stderr": "беда\n"});
+    let server = simple(&["sent", "running", "ok"], extra);
+    let home = Home::new(&server.url);
+    let r = home.run(&["run", "--timeout", "5", "НОУТ", "dir", "/b", "--json"]);
+    assert_eq!(
+        (r.exit, r.out.as_str(), r.err.as_str()),
+        (3, "привет\n", "беда\n")
+    );
+    assert_eq!(
+        server.body("POST /tasks"),
+        json!({"machine": 3, "module": "exec", "action": "run", "run_as": "user",
+               "args": {"cmd": "dir /b --json"}, "timeout_ms": 5000})
+    );
+
+    let r = home.run(&["--json", "run", "3", "dir"]);
+    assert_eq!((r.exit, r.err.as_str()), (3, ""));
+    let v: Value = serde_json::from_str(&r.out).unwrap();
+    assert_eq!(
+        (&v["stdout"], &v["exit_code"]),
+        (&json!("привет\n"), &json!(3))
+    );
+
+    let r = home.run(&["run", "--no-wait", "3", "dir"]);
+    assert_eq!((r.exit, r.out.as_str()), (0, "7\n"));
+}
+
+#[test]
+fn approval_is_awaited() {
+    let server = simple(
+        &["pending_approval", "pending_approval", "running", "ok"],
+        json!({"exit_code": 0}),
+    );
+    let home = Home::new(&server.url);
+    let r = home.run(&["run", "ноут", "x"]);
+    assert_eq!(r.exit, 0);
+    assert_eq!(r.err.matches("ждёт подтверждения").count(), 1, "{}", r.err);
+
+    let server = simple(&["pending_approval", "denied"], json!({}));
+    let r = Home::new(&server.url).run(&["run", "ноут", "x"]);
+    assert_eq!(r.exit, 254);
+    assert!(r.err.contains("отклонил"), "{}", r.err);
+
+    // Срок подтверждения и машина не в сети дают одно состояние, но разный смысл.
+    let server = simple(&["pending_approval", "expired"], json!({}));
+    let r = Home::new(&server.url).run(&["--json", "ps", "ноут"]);
+    assert_eq!(r.exit, 254);
+    let v: Value = serde_json::from_str(&r.out).unwrap();
+    assert_eq!(
+        (&v["error"]["code"], &v["exit"]),
+        (&json!("expired"), &json!(254))
+    );
+    let server = simple(&["expired"], json!({}));
+    let r = Home::new(&server.url).run(&["run", "ноут", "x"]);
+    assert_eq!(r.exit, 253);
+    assert!(r.err.contains("не в сети"));
+}
+
+#[test]
+fn failures_have_codes() {
+    let error = json!({"error": {"code": "module_crashed", "message": "упал\u{1b}[2J"}});
+    let server = simple(&["error"], error);
+    let home = Home::new(&server.url);
+    let r = home.run(&["ps", "ноут"]);
+    assert_eq!(r.exit, 253);
+    assert!(r.err.contains("module_crashed") && !r.err.contains('\u{1b}'));
+    assert_eq!(home.run(&["ps", "другой"]).exit, 255);
+    assert_eq!(home.run(&["нечто"]).exit, 255);
+    let r = home.run(&["--json", "ps"]);
+    let v: Value = serde_json::from_str(&r.out).unwrap();
+    assert_eq!(v["error"]["code"], "usage");
+    // Просмотр неудачной задачи сам по себе удался, ожидание нет.
+    assert_eq!(home.run(&["task", "7"]).exit, 0);
+    assert_eq!(home.run(&["task", "--wait", "7"]).exit, 253);
+
+    for (status, exit) in [(401, 255), (403, 254), (500, 255), (302, 255)] {
+        let server = Server::start(move |_, _| {
+            Reply::Json(status, json!({"error": {"code": "x", "message": "y"}}))
+        });
+        assert_eq!(Home::new(&server.url).run(&["machines"]).exit, exit);
+    }
+}
+
+#[test]
+fn broken_link_while_waiting_is_survived() {
+    let server = Server::start(|s, n| match (s.what.as_str(), n) {
+        ("GET /machines", _) => machines(),
+        ("POST /tasks", _) => created("sent"),
+        ("GET /tasks/7", 2 | 3) => Reply::Drop,
+        ("GET /tasks/7", 4) => Reply::Json(502, json!(null)),
+        ("GET /tasks/7", _) => task(&["running", "", "", "", "ok"], n, json!({"exit_code": 0})),
+        _ => panic!("{}", s.what),
+    });
+    let r = Home::new(&server.url).run(&["run", "ноут", "x"]);
+    assert_eq!(r.exit, 0, "{}", r.err);
+    assert!(r.err.contains("пробую ещё"));
+}
+
+/// Ответ на создание потерян: повтор мог бы выполнить команду дважды.
+#[test]
+fn lost_creation_is_not_repeated() {
+    let server = Server::start(|s, _| match s.what.as_str() {
+        "GET /machines" => machines(),
+        _ => Reply::Drop,
+    });
+    let r = Home::new(&server.url).run(&["run", "ноут", "x"]);
+    assert_eq!(r.exit, 255);
+    assert!(r.err.contains("неизвестно"), "{}", r.err);
+    assert_eq!(server.seen(), ["GET /machines", "POST /tasks"]);
+}
+
+const PART: usize = 4 * 1024 * 1024;
+
+/// Сервер, который принимает файл и рвёт связь на втором куске, успев записать его.
+fn receiver(size: usize, stored: Arc<Mutex<Vec<u8>>>) -> Server {
+    Server::start(move |s, n| {
+        let mut stored = stored.lock().unwrap();
+        match s.what.as_str() {
+            "GET /machines" => machines(),
+            "POST /tasks" => created("awaiting_input"),
+            "GET /tasks/7/input" => Reply::Json(200, json!({"offset": stored.len(), "size": size})),
+            "PUT /tasks/7/input" => {
+                let range = s.range.strip_prefix("bytes ").unwrap();
+                let (from, rest) = range.split_once('-').unwrap();
+                let from: usize = from.parse().unwrap();
+                let last = from + s.body.len() - 1;
+                assert_eq!(rest, format!("{last}/{size}"));
+                assert!(s.body.len() <= PART);
+                if from != stored.len() {
+                    let error = json!({"code": "bad_offset", "message": "продолжайте"});
+                    return Reply::Json(409, json!({"offset": stored.len(), "error": error}));
+                }
+                if n == 3 {
+                    let error = json!({"code": "busy", "message": "ещё пишется"});
+                    return Reply::Json(409, json!({ "error": error }));
+                }
+                stored.extend_from_slice(&s.body);
+                if n == 2 {
+                    return Reply::Drop;
+                }
+                Reply::Json(
+                    200,
+                    json!({"offset": stored.len(), "state": "awaiting_input"}),
+                )
+            }
+            "GET /tasks/7" => task(&["pending_approval", "running", "ok"], n, json!({})),
+            _ => panic!("{}", s.what),
+        }
+    })
+}
+
+fn sample(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+#[test]
+fn put_continues_after_break() {
+    let data = sample(PART * 3 + 1000);
+    let stored = Arc::new(Mutex::new(Vec::new()));
+    let server = receiver(data.len(), stored.clone());
+    let home = Home::new(&server.url);
+    fs::write(home.path("файл"), &data).unwrap();
+    let r = home.run(&["put", "ноут", &home.path("файл"), "C:\\x"]);
+    assert_eq!(r.exit, 0, "{}", r.err);
+    assert!(*stored.lock().unwrap() == data);
+    let sha: String = Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let body = server.body("POST /tasks");
+    assert_eq!(body["input"], json!({"size": data.len(), "sha256": sha}));
+    assert_eq!(body["args"], json!({"path": "C:\\x", "overwrite": false}));
+    // Дошедший кусок второй раз не отправлялся: 4 куска и один отказ «ещё пишется».
+    let puts = server
+        .seen()
+        .iter()
+        .filter(|s| s.starts_with("PUT"))
+        .count();
+    assert_eq!(puts, 5);
+}
+
+#[test]
+fn put_resumes_by_number() {
+    let data = sample(PART + 1000);
+    let stored = Arc::new(Mutex::new(data[..PART].to_vec()));
+    let server = receiver(data.len(), stored.clone());
+    let home = Home::new(&server.url);
+    fs::write(home.path("f"), &data).unwrap();
+    let r = home.run(&["put", "--resume", "7", &home.path("f")]);
+    assert_eq!(r.exit, 0, "{}", r.err);
+    assert!(*stored.lock().unwrap() == data);
+    let seen = server.seen();
+    assert!(!seen.contains(&"POST /tasks".to_owned()));
+    assert_eq!(seen.iter().filter(|s| s.starts_with("PUT")).count(), 1);
+}
+
+#[test]
+fn stuck_upload_ends() {
+    let server = Server::start(|s, _| match s.what.as_str() {
+        "GET /machines" => machines(),
+        "POST /tasks" => created("awaiting_input"),
+        "PUT /tasks/7/input" => Reply::Json(409, json!({"offset": 0})),
+        _ => panic!("{}", s.what),
+    });
+    let home = Home::new(&server.url);
+    fs::write(home.path("f"), "x").unwrap();
+    let r = home.run(&["put", "ноут", &home.path("f"), "/x"]);
+    assert_eq!(r.exit, 255, "{}", r.err);
+    assert_eq!(server.seen().len(), 4);
+}
+
+/// Задача 7 с одним файлом, чьё имя пытается выйти из каталога.
+fn sender(data: Vec<u8>, name: &'static str, first: Option<usize>) -> Server {
+    Server::start(move |s, n| match s.what.as_str() {
+        "GET /machines" => machines(),
+        "POST /tasks" => created("sent"),
+        "GET /tasks/7" => {
+            let artifact = json!({"name": name, "size": data.len()});
+            task(&["ok"], n, json!({ "artifacts": [artifact] }))
+        }
+        "GET /tasks/7/artifacts/..%2F..%2Fevil" | "GET /tasks/7/artifacts/screenshot.jpg" => {
+            match first {
+                Some(cut) if n == 1 => Reply::Cut(data.clone(), cut),
+                _ => Reply::Bytes(data.clone()),
+            }
+        }
+        _ => panic!("{}", s.what),
+    })
+}
+
+#[test]
+fn get_writes_only_where_told() {
+    let data = sample(300_000);
+    let server = sender(data.clone(), "../../evil", Some(100_000));
+    let home = Home::new(&server.url);
+    let target = home.path("мой файл");
+    let r = home.run(&["get", "ноут", "/etc/x", &target]);
+    assert_eq!(r.exit, 0, "{}", r.err);
+    assert!(fs::read(&target).unwrap() == data);
+    assert_eq!(home.files(), ["мой файл"]);
+
+    // Существующее не затирается, и владельца не беспокоят зря.
+    fs::write(&target, "моё").unwrap();
+    let before = server.seen().len();
+    assert_eq!(home.run(&["get", "ноут", "/etc/x", &target]).exit, 255);
+    let dir = home.0.to_str().unwrap().to_owned();
+    assert_eq!(home.run(&["get", "ноут", "/etc/x", &dir]).exit, 255);
+    assert_eq!(server.seen().len(), before);
+    assert_eq!(fs::read(&target).unwrap(), "моё".as_bytes());
+    let r = home.run(&["get", "--overwrite", "ноут", "/etc/x", &target]);
+    assert_eq!(r.exit, 0, "{}", r.err);
+    assert!(fs::read(&target).unwrap() == data);
+    assert_eq!(home.files(), ["мой файл"]);
+}
+
+#[test]
+fn failed_get_leaves_nothing() {
+    let server = simple(&["denied"], json!({}));
+    let home = Home::new(&server.url);
+    assert_eq!(home.run(&["get", "ноут", "/x", &home.path("f")]).exit, 254);
+    assert!(home.files().is_empty());
+}
+
+#[test]
+fn screenshot_format_follows_name() {
+    let server = sender(b"\xff\xd8\xff".to_vec(), "screenshot.jpg", None);
+    let home = Home::new(&server.url);
+    let target = home.path("экран.JPG");
+    let r = home.run(&["--json", "screenshot", "--display", "2", "ноут", &target]);
+    assert_eq!(r.exit, 0, "{}", r.err);
+    let v: Value = serde_json::from_str(&r.out).unwrap();
+    assert_eq!(v, json!({"id": 7, "path": target, "size": 3}));
+    let args = json!({"format": "jpeg", "display": 2});
+    assert_eq!(server.body("POST /tasks")["args"], args);
+    assert_eq!(
+        home.run(&["screenshot", "ноут", &home.path("x.bmp")]).exit,
+        255
+    );
+}
+
+#[test]
+fn tables_and_call() {
+    let result = json!({"count": 1, "truncated": true, "entries": [
+        {"name": "отчёт\u{1b}.txt", "type": "file", "size": 2048, "modified": 0}]});
+    let server = simple(&["ok"], json!({ "result": result }));
+    let home = Home::new(&server.url);
+    let r = home.run(&["machines"]);
+    assert!(
+        r.out.contains("ноут") && r.out.contains("windows x86_64"),
+        "{}",
+        r.out
+    );
+    let r = home.run(&["ls", "ноут", "C:\\"]);
+    assert!(
+        r.out.contains("2.0 КиБ") && r.out.contains("1970-01-01 00:00"),
+        "{}",
+        r.out
+    );
+    assert!(r.out.contains("--after") && !r.out.contains('\u{1b}'));
+    let args = r#"{"pid":5,"started":6}"#;
+    let r = home.run(&["call", "--system", "ноут", "processes.kill", args]);
+    assert_eq!(r.exit, 0, "{}", r.err);
+    let log = server.log.lock().unwrap();
+    let last = log.iter().rfind(|s| s.what == "POST /tasks").unwrap();
+    let body: Value = serde_json::from_slice(&last.body).unwrap();
+    assert_eq!(
+        (&body["action"], &body["run_as"]),
+        (&json!("kill"), &json!("system"))
+    );
+    assert_eq!(body["args"], json!({"pid": 5, "started": 6}));
+}
+
+#[test]
+fn cancel_asks_server() {
+    let server = Server::start(|s, _| {
+        assert_eq!(s.what, "DELETE /tasks/7");
+        Reply::Json(202, json!({"id": 7, "state": "running"}))
+    });
+    assert_eq!(Home::new(&server.url).run(&["cancel", "7"]).exit, 0);
+}
+
+#[test]
+fn login_refuses_bad_input() {
+    let home = Home::new("http://127.0.0.1:1");
+    let old = fs::read(home.path("client.json")).unwrap();
+    let token = format!("{TOKEN}\n");
+    assert_eq!(
+        home.run_with(&["login", "https://a"], "не токен\n").exit,
+        255
+    );
+    assert_eq!(home.run_with(&["login", "ftp://a"], &token).exit, 255);
+    assert_eq!(fs::read(home.path("client.json")).unwrap(), old);
+    // Повторный вход заменяет настройки.
+    assert_eq!(home.run_with(&["login", "https://b"], &token).exit, 0);
+    assert_ne!(fs::read(home.path("client.json")).unwrap(), old);
+    assert!(home.files().is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = home.path("client.json");
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(home.run(&["machines"]).err.contains("chmod 600"));
+    }
+}

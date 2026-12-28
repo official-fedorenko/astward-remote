@@ -30,6 +30,13 @@ fn handle(task: Task, input: Inputs, out: &Out) -> Result<Done, Fail> {
         return Err(Fail::unknown_action(&task.action));
     }
     let path = args.path("path")?;
+    // Обращение к чужому серверу SMB выдаёт ему ответ NetNTLM, а эти действия
+    // выполняются без подтверждения.
+    if matches!(task.action.as_str(), "list" | "stat") && is_network(&path) {
+        return Err(Fail::bad_args(
+            "path: сетевые пути здесь не разрешены, подключите папку как диск",
+        ));
+    }
     match task.action.as_str() {
         "list" => list(
             &path,
@@ -87,17 +94,41 @@ impl<'a> Args<'a> {
     /// Только полный путь: рабочий каталог модуля пользователю неизвестен.
     fn path(&self, name: &str) -> Result<PathBuf, Fail> {
         let text = self.text(name)?.ok_or_else(|| Fail::bad_args(name))?;
-        let path = PathBuf::from(text);
-        let device = matches!(
-            path.components().next(),
-            Some(Component::Prefix(p))
-                if matches!(p.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
-        );
+        // Иначе `//?/GLOBALROOT` разбирается как сервер с именем `?`.
+        let text = if cfg!(windows) {
+            text.replace('/', "\\")
+        } else {
+            text.to_owned()
+        };
+        // Сборка из частей убирает черту в конце: `ссылка/` означала бы каталог за ссылкой,
+        // и `delete` стёр бы его содержимое.
+        let path: PathBuf = Path::new(&text).components().collect();
+        let device = match prefix(&path) {
+            Some(Prefix::DeviceNS(_) | Prefix::Verbatim(_)) => true,
+            Some(Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _)) => {
+                server == "?" || server == "."
+            }
+            _ => false,
+        };
         if !path.is_absolute() || device || text.contains('\0') {
             return Err(Fail::bad_args(format!("{name}: нужен полный путь")));
         }
         Ok(path)
     }
+}
+
+fn prefix(path: &Path) -> Option<Prefix<'_>> {
+    match path.components().next() {
+        Some(Component::Prefix(p)) => Some(p.kind()),
+        _ => None,
+    }
+}
+
+fn is_network(path: &Path) -> bool {
+    matches!(
+        prefix(path),
+        Some(Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    )
 }
 
 /// Ошибка ОС с путём и кодом протокола.
@@ -297,14 +328,25 @@ fn rename(from: &Path, to: &Path, overwrite: bool) -> Result<Done, Fail> {
     need_name(from)?;
     need_name(to)?;
     fs::symlink_metadata(from).map_err(at(from))?;
-    // В Windows при смене регистра имени файл сам себе кажется уже существующим.
-    let same = cfg!(windows)
-        && matches!((fs::canonicalize(from), fs::canonicalize(to)), (Ok(a), Ok(b)) if a == b);
-    if !same {
+    if !only_case_changes(from, to) {
         check_free(to, overwrite)?;
     }
     fs::rename(from, to).map_err(at(from))?;
     Ok(Done::code(0))
+}
+
+/// В Windows при смене регистра имени файл сам себе кажется уже существующим.
+/// `canonicalize` для сравнения не годится: он идёт по ссылкам, и ссылка совпала бы с целью.
+fn only_case_changes(from: &Path, to: &Path) -> bool {
+    let (Some(a), Some(b), Some(dir)) = (from.file_name(), to.file_name(), to.parent()) else {
+        return false;
+    };
+    let lower = |s: &std::ffi::OsStr| s.to_string_lossy().to_lowercase();
+    if !cfg!(windows) || from.parent() != Some(dir) || a == b || lower(a) != lower(b) {
+        return false;
+    }
+    // Каталог может различать регистр, и тогда `to` это другой файл.
+    fs::read_dir(dir).is_ok_and(|mut all| !all.any(|e| e.is_ok_and(|e| e.file_name() == b)))
 }
 
 /// Корень диска и пути на `..` не имеют имени: их нельзя удалить или переименовать.
@@ -364,6 +406,9 @@ mod tests {
                 "\\a",
                 "\\\\.\\PhysicalDrive0",
                 "\\\\?\\GLOBALROOT\\x",
+                "//?/GLOBALROOT/Device/Null",
+                "\\/?\\GLOBALROOT/Device/Null",
+                "//./PhysicalDrive0",
             ] {
                 assert!(!get(bad), "{bad}");
             }

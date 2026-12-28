@@ -134,12 +134,27 @@ fn sha(b: &[u8]) -> String {
 
 fn part(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
-    s.push(".part");
+    s.push(".homectl-part");
     s.into()
 }
 
 fn body(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+/// Ссылка на каталог. Junction не требует прав, в отличие от символической ссылки.
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success());
 }
 
 /// Начинает запись и возвращает модуль вместе с данными события `resume`.
@@ -348,22 +363,8 @@ fn delete_is_careful() {
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("keep"), "x").unwrap();
     fs::write(dir.join("x"), "x").unwrap();
-    let link = |to: &Path| {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, to).unwrap();
-        // Junction не требует прав, в отличие от символической ссылки.
-        #[cfg(windows)]
-        assert!(Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(to)
-            .arg(&outside)
-            .stdout(Stdio::null())
-            .status()
-            .unwrap()
-            .success());
-    };
-    link(&dir.join("link"));
-    link(&d.0.join("link2"));
+    link_dir(&outside, &dir.join("link"));
+    link_dir(&outside, &d.0.join("link2"));
     let s = ok(call("stat", json!({"path": dir.join("link")})));
     assert_eq!(s["type"], "symlink");
     failed(call("delete", json!({"path": dir})), "bad_args");
@@ -375,6 +376,136 @@ fn delete_is_careful() {
     ));
     assert!(!dir.exists() && !d.0.join("link2").exists());
     assert!(outside.join("keep").exists());
+}
+
+/// Черта в конце превращала ссылку в каталог за ней.
+#[test]
+fn trailing_slash_does_not_follow_link() {
+    let d = Dir::new();
+    let (home, link) = (d.0.join("home"), d.0.join("link"));
+    for tail in ["/", "//", "/.", "/./"] {
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("keep"), "x").unwrap();
+        link_dir(&home, &link);
+        let path = format!("{}{tail}", link.to_str().unwrap());
+        assert_eq!(ok(call("stat", json!({"path": path})))["type"], "symlink");
+        ok(call("delete", json!({"path": path, "recursive": true})));
+        assert!(home.join("keep").exists(), "{tail}");
+        assert!(fs::symlink_metadata(&link).is_err());
+    }
+}
+
+/// `.part` рядом принадлежит другой программе.
+#[test]
+fn foreign_part_file_survives() {
+    let d = Dir::new();
+    let (file, foreign) = (d.0.join("video"), d.0.join("video.part"));
+    fs::write(&foreign, "чужое").unwrap();
+    let (mut m, resume) = write(&file, b"new");
+    assert_eq!(resume["offset"], 0);
+    m.data(b"new");
+    ok(m.eof());
+    assert_eq!(fs::read(&file).unwrap(), b"new");
+    assert_eq!(fs::read(&foreign).unwrap(), "чужое".as_bytes());
+}
+
+#[cfg(windows)]
+#[test]
+fn safe_actions_refuse_network() {
+    for path in [
+        r"\\127.0.0.1\нет\x",
+        "//127.0.0.1/нет/x",
+        r"\\?\UNC\127.0.0.1\нет\x",
+    ] {
+        for action in ["list", "stat"] {
+            let v = call(action, json!({ "path": path }));
+            assert!(v["message"].as_str().unwrap().contains("сетевые"), "{v}");
+            failed(v, "bad_args");
+        }
+    }
+}
+
+/// Имя ссылки и имя цели указывают на одно и то же, но это разные файлы.
+#[cfg(windows)]
+#[test]
+fn rename_link_onto_its_target() {
+    let d = Dir::new();
+    let (target, link) = (d.0.join("target"), d.0.join("link"));
+    fs::create_dir(&target).unwrap();
+    link_dir(&target, &link);
+    failed(
+        call("rename", json!({"path": link, "to": target})),
+        "bad_args",
+    );
+    assert!(link.exists());
+    assert!(!fs::symlink_metadata(&target).unwrap().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn access_is_kept_and_part_is_private() {
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    let d = Dir::new();
+    let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o7777;
+    let set = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    let secret = d.0.join("secret");
+    fs::write(&secret, "old").unwrap();
+    set(&secret, 0o640);
+    // Другая из своих групп: сменить её можно и без root.
+    let own = fs::metadata(&secret).unwrap().gid();
+    let ids = Command::new("id").arg("-G").output().unwrap().stdout;
+    let ids = String::from_utf8(ids).unwrap();
+    let other = ids.split_whitespace().map(|g| g.parse().unwrap());
+    let gid = other.into_iter().find(|&g: &u32| g != own).unwrap_or(own);
+    chown(&secret, None, Some(gid)).unwrap();
+
+    let args = json!({"path": secret, "size": 3, "sha256": sha(b"new"), "overwrite": true});
+    let mut m = Module::start("write", args);
+    m.next();
+    assert_eq!(mode(&part(&secret)), 0o600);
+    m.data(b"new");
+    ok(m.eof());
+    assert_eq!(fs::read(&secret).unwrap(), b"new");
+    assert_eq!(
+        (mode(&secret), fs::metadata(&secret).unwrap().gid()),
+        (0o640, gid)
+    );
+
+    // Новый файл получает обычные права, как у любого другого.
+    let (plain, new) = (d.0.join("plain"), d.0.join("new"));
+    fs::write(&plain, "").unwrap();
+    let (mut m, _) = write(&new, b"x");
+    assert_eq!(mode(&part(&new)), 0o600);
+    m.data(b"x");
+    ok(m.eof());
+    assert_eq!(mode(&new), mode(&plain));
+}
+
+/// Испорченный `.homectl-part` удаляется, пока ещё заблокирован: иначе в промежутке его имя
+/// заняла бы другая загрузка. Порядок виден по событиям inotify.
+#[cfg(target_os = "linux")]
+#[test]
+fn bad_part_is_removed_under_lock() {
+    use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+    let d = Dir::new();
+    let file = d.0.join("f");
+    let (mut m, _) = write(&file, b"good");
+    let dir = std::ffi::CString::new(d.0.as_os_str().as_bytes()).unwrap();
+    // SAFETY: дескриптор проверен и дальше принадлежит `File`, строка жива до конца вызова.
+    let mut events = unsafe {
+        let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+        assert!(fd >= 0);
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_DELETE;
+        assert!(libc::inotify_add_watch(fd, dir.as_ptr(), mask) >= 0);
+        fs::File::from_raw_fd(fd)
+    };
+    m.data(b"evil");
+    failed(m.eof(), "bad_args");
+    let mut buf = [0u8; 4096];
+    let n = std::io::Read::read(&mut events, &mut buf).unwrap();
+    assert!(n >= 16);
+    let first = u32::from_ne_bytes(buf[4..8].try_into().unwrap());
+    assert_eq!(first & libc::IN_DELETE, libc::IN_DELETE, "{first:#x}");
 }
 
 #[test]
@@ -392,7 +523,7 @@ fn odd_targets_are_refused() {
             .success());
         failed(call("read", json!({"path": fifo})), "bad_args");
         // Ссылка на месте `.part` не должна увести запись в другой файл.
-        std::os::unix::fs::symlink(d.0.join("victim"), d.0.join("w.part")).unwrap();
+        std::os::unix::fs::symlink(d.0.join("victim"), d.0.join("w.homectl-part")).unwrap();
         let args = json!({"path": d.0.join("w"), "size": 0, "sha256": sha(b"")});
         assert_eq!(call("write", args)["t"], "fail");
         assert!(!d.0.join("victim").exists());

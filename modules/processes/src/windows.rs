@@ -190,7 +190,7 @@ pub fn parent() -> Option<u32> {
 }
 
 /// Мягкого завершения чужого процесса в Windows нет, поэтому `force` ничего не меняет.
-pub fn kill(pid: u32, started: Option<u64>, _force: bool) -> Result<bool, Fail> {
+pub fn kill(pid: u32, started: u64, _force: bool) -> Result<bool, Fail> {
     let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
     let explain = |e: io::Error| match e.raw_os_error().map(|c| c as u32) {
         Some(ERROR_INVALID_PARAMETER) => not_found(pid),

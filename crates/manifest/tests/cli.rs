@@ -163,12 +163,14 @@ fn passphrase_protects_key() {
     // Без пароля и без явного отказа от него ключ не создаётся.
     assert!(run(&["keygen", "--out", &key]).is_err());
     assert!(!Path::new(&key).exists());
-    let public = run_with(&["keygen", "--out", &key], "тайна\r\n").unwrap();
+    assert!(run_with(&["keygen", "--out", &key], "11 символов\n").is_err());
+    assert!(!Path::new(&key).exists());
+    let public = run_with(&["keygen", "--out", &key], "длинная тайна\r\n").unwrap();
     assert!(fs::read_to_string(&key)
         .unwrap()
         .starts_with("homectl-key-1:argon2id:65536:3:4:"));
     assert_eq!(
-        run_with(&["pubkey", "--key", &key], "тайна\n").unwrap(),
+        run_with(&["pubkey", "--key", &key], "длинная тайна\n").unwrap(),
         public
     );
     assert!(run(&["pubkey", "--key", &key]).is_err());

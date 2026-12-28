@@ -77,6 +77,11 @@ fn list_and_kill_own_child() {
     assert_eq!(v["code"], "bad_args");
     assert!(victim.0.try_wait().unwrap().is_none());
 
+    // Без времени запуска pid ничего не доказывает.
+    let v = call("kill", json!({"pid": pid}));
+    assert_eq!(v["code"], "bad_args");
+    assert!(victim.0.try_wait().unwrap().is_none());
+
     let v = call("kill", json!({"pid": pid, "started": started}));
     assert_eq!(v["result"], json!({"pid": pid, "exited": true}), "{v}");
     assert!(!victim.0.wait().unwrap().success());
@@ -86,11 +91,11 @@ fn list_and_kill_own_child() {
 fn refuses_parent_and_bad_args() {
     // Родитель модуля в этом тесте: сам тест, у агента это был бы агент.
     for args in [
-        json!({"pid": std::process::id()}),
-        json!({"pid": 0}),
-        json!({"pid": -1}),
+        json!({"pid": std::process::id(), "started": 1}),
+        json!({"pid": 0, "started": 1}),
+        json!({"pid": -1, "started": 1}),
         json!({}),
-        json!({"pid": 1, "force": true}),
+        json!({"pid": 1, "started": 1, "force": true}),
     ] {
         assert_eq!(call("kill", args.clone())["code"], "bad_args", "{args}");
     }

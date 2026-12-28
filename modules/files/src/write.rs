@@ -61,7 +61,7 @@ pub fn write(
             }
             Input::Event { .. } => {}
             Input::Eof => break,
-            // `.part` остаётся для докачки.
+            // `.homectl-part` остаётся для докачки.
             Input::Cancel => return Err(cancelled()),
         }
     }
@@ -69,16 +69,15 @@ pub fn write(
         return Err(Fail::bad_args(format!("получено {offset} байт из {size}")));
     }
     if !hex(&hash.finalize()).eq_ignore_ascii_case(sha256) {
-        // Докачивать испорченное бессмысленно.
-        drop(file);
+        // Докачивать испорченное бессмысленно. Удаляем до снятия блокировки:
+        // потом это имя может занять уже другая загрузка.
         let _ = fs::remove_file(&part);
+        drop(file);
         return Err(Fail::bad_args("sha256 не совпал, файл не записан"));
     }
     check_free(path, overwrite)?;
     #[cfg(unix)]
-    if let Ok(old) = fs::metadata(path) {
-        file.set_permissions(old.permissions()).map_err(at(&part))?;
-    }
+    inherit_access(&file, path)?;
     file.sync_all().map_err(at(&part))?;
     // Блокировка держится до конца переименования: второй писатель не вклинится.
     fs::rename(&part, path).map_err(at(path))?;
@@ -88,15 +87,56 @@ pub fn write(
 
 fn part_path(path: &Path) -> PathBuf {
     let mut p: OsString = path.into();
-    p.push(".part");
+    // Свой суффикс: простой `.homectl-part` используют браузеры и загрузчики.
+    p.push(".homectl-part");
     p.into()
+}
+
+/// Владелец и права как у заменяемого файла, у нового обычные. До этого файл закрыт для других.
+#[cfg(unix)]
+fn inherit_access(file: &File, path: &Path) -> Result<(), Fail> {
+    use std::os::unix::fs::{fchown, MetadataExt};
+    let mode = match fs::metadata(path) {
+        Ok(old) => {
+            let now = file.metadata().map_err(at(path))?;
+            if (old.uid(), old.gid()) != (now.uid(), now.gid()) {
+                // Сначала владелец: иначе прежние права достались бы не тем людям.
+                fchown(file, Some(old.uid()), Some(old.gid())).map_err(|e| {
+                    let name = path.display();
+                    Fail::new("no_privilege", format!("{name}: владелец не сохранён: {e}"))
+                })?;
+            }
+            // Без setuid и setgid: новое содержимое их не заслужило.
+            old.mode() & 0o777
+        }
+        Err(_) => {
+            // SAFETY: другие потоки модуля файлов не создают; маска сразу возвращается.
+            let mask = unsafe {
+                let mask = libc::umask(0o077);
+                libc::umask(mask);
+                mask
+            };
+            0o666 & !mask
+        }
+    };
+    set_mode(file, mode).map_err(at(path))
+}
+
+/// Своему файлу отказывают в правах только системы без прав вообще, например FAT.
+#[cfg(unix)]
+fn set_mode(file: &File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match file.set_permissions(fs::Permissions::from_mode(mode)) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        r => r,
+    }
 }
 
 fn busy(part: &Path) -> Fail {
     Fail::internal(format!("{}: файл уже записывается", part.display()))
 }
 
-/// Открывает `.part` монопольно и не идёт по ссылке, подложенной на его место.
+/// Открывает `.homectl-part` монопольно и не идёт по ссылке, подложенной на его место.
 #[cfg(unix)]
 fn open_locked(part: &Path) -> Result<File, Fail> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -105,6 +145,7 @@ fn open_locked(part: &Path) -> Result<File, Fail> {
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(part)
         .map_err(at(part))?;
@@ -117,6 +158,21 @@ fn open_locked(part: &Path) -> Result<File, Fail> {
     if !m.is_file() {
         return Err(Fail::bad_args(format!("{}: не файл", part.display())));
     }
+    // Файл, подложенный другим пользователем, тот мог бы менять и после сверки хеша.
+    // SAFETY: у geteuid нет предусловий.
+    // Владелец каталога и так может заменить в нём любой файл; на FAT он один на всех.
+    let mine = m.uid() == unsafe { libc::geteuid() }
+        || part
+            .parent()
+            .and_then(|d| fs::metadata(d).ok())
+            .is_some_and(|d| d.uid() == m.uid());
+    if !mine || m.nlink() > 1 {
+        return Err(Fail::bad_args(format!(
+            "{}: занято чужим файлом",
+            part.display()
+        )));
+    }
+    set_mode(&file, 0o600).map_err(at(part))?;
     // Пока открывали, прежний владелец мог дописать и переименовать этот самый файл.
     match fs::symlink_metadata(part) {
         Ok(now) if (now.dev(), now.ino()) == (m.dev(), m.ino()) => Ok(file),

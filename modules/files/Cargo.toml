@@ -11,5 +11,8 @@ sha2 = { version = "0.11", default-features = false }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 base64.workspace = true

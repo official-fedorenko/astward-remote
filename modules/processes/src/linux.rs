@@ -3,7 +3,10 @@ use homectl_module_sdk::Fail;
 use std::{
     collections::HashMap,
     fs, io,
-    os::unix::fs::MetadataExt,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::MetadataExt,
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -99,15 +102,36 @@ pub fn list() -> Result<Vec<Process>, Fail> {
     Ok(all)
 }
 
-pub fn kill(pid: u32, started: Option<u64>, force: bool) -> Result<bool, Fail> {
+/// Дескриптор держит именно этот процесс, даже если pid выдадут заново.
+/// `None` на ядрах старше 5.3.
+fn pidfd(pid: u32) -> Option<OwnedFd> {
+    // SAFETY: новый дескриптор больше никому не принадлежит.
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0);
+        (fd >= 0).then(|| OwnedFd::from_raw_fd(fd as i32))
+    }
+}
+
+pub fn kill(pid: u32, started: u64, force: bool) -> Result<bool, Fail> {
+    // Сначала дескриптор, потом проверка времени: между ней и сигналом pid уже не подменить.
+    let fd = pidfd(pid);
     let first = read_stat(pid).map_err(|_| not_found(pid))?;
     same_start(
         started,
         boot_time() + first.start / config(libc::_SC_CLK_TCK),
     )?;
     let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-    // SAFETY: pid положительный и помещается в i32, проверено вызывающим.
-    if unsafe { libc::kill(pid as i32, signal) } != 0 {
+    // SAFETY: дескриптор открыт; pid положительный и помещается в i32, проверено вызывающим.
+    let sent = unsafe {
+        match &fd {
+            Some(fd) => {
+                let none = std::ptr::null::<libc::siginfo_t>();
+                libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, none, 0)
+            }
+            None => libc::kill(pid as i32, signal).into(),
+        }
+    };
+    if sent != 0 {
         let e = io::Error::last_os_error();
         return Err(match e.raw_os_error() {
             Some(libc::ESRCH) => not_found(pid),

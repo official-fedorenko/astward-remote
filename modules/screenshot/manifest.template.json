@@ -1,10 +1,11 @@
 {
  "component": "module", "name": "screenshot", "api": 1, "title": "Снимок экрана",
  "actions": [
+  {"name": "list", "title": "Список мониторов", "dangerous": false, "args": []},
   {"name": "capture", "title": "Сделать снимок", "dangerous": true, "args": [
-    {"name": "display", "type": "int", "title": "Номер монитора"},
-    {"name": "format", "type": "string", "title": "Формат"},
-    {"name": "quality", "type": "int", "title": "Качество"}
+    {"name": "display", "type": "int", "title": "Номер монитора из списка; 0: все сразу; по умолчанию основной"},
+    {"name": "format", "type": "string", "title": "Формат: png (по умолчанию) или jpeg"},
+    {"name": "quality", "type": "int", "title": "Качество jpeg, 1-100, по умолчанию 80"}
   ]}
  ]
 }

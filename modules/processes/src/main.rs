@@ -66,10 +66,10 @@ fn kill(args: &Value) -> Result<Done, Fail> {
         .and_then(|p| u32::try_from(p).ok())
         .filter(|&p| p <= i32::MAX as u32)
         .ok_or_else(|| Fail::bad_args("pid"))?;
-    let started = match &args["started"] {
-        Value::Null => None,
-        v => Some(v.as_u64().ok_or_else(|| Fail::bad_args("started"))?),
-    };
+    // Обязательно: подтверждение приходит через минуты, а pid за это время мог смениться.
+    let started = args["started"]
+        .as_u64()
+        .ok_or_else(|| Fail::bad_args("нужен started из списка процессов"))?;
     let force = match &args["force"] {
         Value::Null => false,
         v => v.as_bool().ok_or_else(|| Fail::bad_args("force"))?,
@@ -85,11 +85,11 @@ fn kill(args: &Value) -> Result<Done, Fail> {
 }
 
 /// Часы и округление могут дать соседнюю секунду.
-fn same_start(expected: Option<u64>, actual: u64) -> Result<(), Fail> {
-    match expected {
-        Some(e) if e.abs_diff(actual) > 1 => Err(Fail::bad_args("под этим pid уже другой процесс")),
-        _ => Ok(()),
+fn same_start(expected: u64, actual: u64) -> Result<(), Fail> {
+    if expected.abs_diff(actual) > 1 {
+        return Err(Fail::bad_args("под этим pid уже другой процесс"));
     }
+    Ok(())
 }
 
 fn not_found(pid: u32) -> Fail {
@@ -114,8 +114,12 @@ mod tests {
             json!(std::process::id()),
             json!(os::parent().unwrap()),
         ] {
-            let e = kill(&json!({ "pid": pid })).unwrap_err();
+            let e = kill(&json!({"pid": pid, "started": 1})).unwrap_err();
             assert_eq!(e.code, "bad_args", "{pid}");
+            assert!(
+                !e.message.contains("другой"),
+                "{pid}: отказ до проверки времени"
+            );
         }
     }
 
@@ -159,8 +163,7 @@ mod tests {
 
     #[test]
     fn start_time_guards_reuse() {
-        assert!(same_start(None, 5).is_ok());
-        assert!(same_start(Some(5), 6).is_ok());
-        assert!(same_start(Some(5), 9).is_err());
+        assert!(same_start(5, 6).is_ok());
+        assert!(same_start(5, 9).is_err());
     }
 }

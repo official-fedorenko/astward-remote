@@ -1,0 +1,264 @@
+//! Передача файлов: `get`, `screenshot`, `put`.
+
+use crate::{
+    args::PutTarget,
+    http::{encode, Client, Request, Retry},
+    note, show,
+    task::{self, TaskOptions, What},
+    Failure, Output, Res,
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+/// Предел одного `PUT` в протоколе.
+const CHUNK: u64 = 4 * 1024 * 1024;
+
+fn failed(path: &Path) -> impl Fn(io::Error) -> Failure + '_ {
+    move |e| Failure::new("local_file", format!("{}: {e}", path.display()))
+}
+
+pub fn image_format(path: &Path) -> Res<&'static str> {
+    let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
+    match ext.to_str() {
+        Some("png") => Ok("png"),
+        Some("jpg" | "jpeg") => Ok("jpeg"),
+        _ => Err(Failure::usage("имя снимка кончается на .png или .jpg")),
+    }
+}
+
+/// Файл рядом с целью; удаляется, если дело не дошло до переименования.
+struct Temp {
+    path: PathBuf,
+    kept: bool,
+}
+
+impl Temp {
+    fn create(target: &Path) -> Res<(Self, File)> {
+        let mut path = target.as_os_str().to_owned();
+        path.push(format!(".homectl-{}", std::process::id()));
+        let path = PathBuf::from(path);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(failed(&path))?;
+        Ok((Self { path, kept: false }, file))
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn check_target(path: &Path, overwrite: bool) -> Res<()> {
+    let text = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(failed(path)(e)),
+        Ok(m) if m.is_dir() => "это каталог, укажите имя файла",
+        Ok(_) if overwrite => return Ok(()),
+        Ok(_) => "уже существует, нужен --overwrite",
+    };
+    let text = format!("{}: {text}", path.display());
+    Err(Failure::new("local_file", text))
+}
+
+/// Выполняет действие и сохраняет его единственный артефакт в `local`.
+/// Имя артефакта придумал удалённый компьютер, поэтому в путь оно не попадает.
+pub fn fetch(
+    api: &mut Client,
+    machine: &str,
+    what: What,
+    local: &Path,
+    overwrite: bool,
+    options: &TaskOptions,
+) -> Res<Output> {
+    // Место проверяется заранее, чтобы не беспокоить владельца подтверждением зря.
+    check_target(local, overwrite)?;
+    // `file` объявлен позже и закроется раньше: открытый файл Windows не удалит.
+    let (mut temp, mut file) = Temp::create(local)?;
+
+    let id = task::start(api, machine, what, None, options)?;
+    let t = task::wait(api, id)?;
+    task::check(&t)?;
+    let bad = || Failure::new("bad_reply", "сервер неверно описал файл");
+    let [artifact] = t["artifacts"].as_array().map_or(&[][..], Vec::as_slice) else {
+        return Err(bad());
+    };
+    let name = artifact["name"].as_str().ok_or_else(bad)?;
+    let size = artifact["size"].as_u64().ok_or_else(bad)?;
+    let path = format!("/tasks/{id}/artifacts/{}", encode(name));
+
+    let mut retry = Retry::new();
+    loop {
+        file.set_len(0)
+            .and_then(|()| file.seek(SeekFrom::Start(0)))
+            .map_err(failed(&temp.path))?;
+        match api.download(&path, &mut file, size) {
+            Ok(r) if r.status == 200 => break,
+            Ok(r) if r.temporary() => retry.pause(r.failure())?,
+            Ok(r) => return Err(r.failure()),
+            Err(e) => retry.pause(e.into())?,
+        }
+    }
+    let got = file.stream_position().map_err(failed(&temp.path))?;
+    if got != size {
+        let text = format!("получено {got} байт из {size}");
+        return Err(Failure::new("bad_reply", text));
+    }
+    file.sync_all().map_err(failed(&temp.path))?;
+    drop(file);
+    check_target(local, overwrite)?;
+    fs::rename(&temp.path, local).map_err(failed(local))?;
+    temp.kept = true;
+    let shown = local.display().to_string();
+    Ok(Output::new(
+        json!({"id": id, "path": shown, "size": size}),
+        format!("{shown}: {}\n", show::size(size)),
+    ))
+}
+
+pub fn put(
+    api: &mut Client,
+    target: PutTarget,
+    local: &Path,
+    overwrite: bool,
+    options: &TaskOptions,
+) -> Res<Output> {
+    let mut file = File::open(local).map_err(failed(local))?;
+    let meta = file.metadata().map_err(failed(local))?;
+    if !meta.is_file() {
+        let text = format!("{}: это не файл", local.display());
+        return Err(Failure::new("local_file", text));
+    }
+    let (id, size, from) = match target {
+        PutTarget::New { machine, remote } => {
+            let (size, sha256) = hash(&mut file).map_err(failed(local))?;
+            let args = json!({"path": remote, "overwrite": overwrite});
+            let input = json!({"size": size, "sha256": sha256});
+            let what = ("files", "write", args);
+            let id = task::start(api, &machine, what, Some(input), options)?;
+            (id, size, 0)
+        }
+        PutTarget::Resume(id) => (id, meta.len(), accepted(api, id)?),
+    };
+    upload(api, id, &mut file, local, size, from).map_err(|mut e| {
+        if e.code == "network" {
+            let name = local.display();
+            e.message += &format!(". Продолжить: homectl put --resume {id} \"{name}\"");
+        }
+        e
+    })?;
+    if options.no_wait {
+        return Ok(task::started(id));
+    }
+    let t = task::wait(api, id)?;
+    task::check(&t)?;
+    let text = format!("отправлено: {}\n", show::size(size));
+    Ok(Output::new(t, text))
+}
+
+fn hash(file: &mut File) -> io::Result<(u64, String)> {
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 256 * 1024];
+    let mut size = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hash.update(&buf[..n]);
+                size += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let hex = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((size, hex))
+}
+
+/// Сколько байт сервер уже принял.
+fn accepted(api: &mut Client, id: u64) -> Res<u64> {
+    api.get_patiently(&format!("/tasks/{id}/input"))?["offset"]
+        .as_u64()
+        .ok_or_else(|| Failure::new("bad_reply", "сервер не назвал смещение"))
+}
+
+fn upload(
+    api: &mut Client,
+    id: u64,
+    file: &mut File,
+    local: &Path,
+    size: u64,
+    mut offset: u64,
+) -> Res<()> {
+    let path = format!("/tasks/{id}/input");
+    let mut buf = Vec::new();
+    let mut retry = Retry::new();
+    // Куда нас поправил сервер. Второй раз подряд туда же: дело не движется.
+    let mut corrected = None;
+    while offset < size {
+        let len = CHUNK.min(size - offset);
+        buf.resize(len as usize, 0);
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.read_exact(&mut buf))
+            .map_err(failed(local))?;
+        let reply = api.send(&Request {
+            kind: Some("application/octet-stream"),
+            range: Some(format!("bytes {offset}-{}/{size}", offset + len - 1)),
+            body: &buf,
+            ..Request::new("PUT", &path)
+        });
+        offset = match reply {
+            Ok(r) if r.ok() => {
+                retry = Retry::new();
+                corrected = None;
+                offset + len
+            }
+            Ok(r) => {
+                let v = r.json();
+                match (r.status, v["offset"].as_u64(), v["error"]["code"].as_str()) {
+                    (409, Some(real), _) => {
+                        if corrected.replace(real) == Some(real) {
+                            let text = "сервер не принимает файл дальше";
+                            return Err(Failure::new("bad_reply", text));
+                        }
+                        real
+                    }
+                    // Задача уже не ждёт файл: почему, скажет её состояние.
+                    (409, _, Some("not_awaiting_input")) => return Ok(()),
+                    // Кусок с оборванного соединения сервер ещё дописывает.
+                    (409, _, Some("busy")) => {
+                        retry.pause(r.failure())?;
+                        accepted(api, id)?
+                    }
+                    _ if r.temporary() => {
+                        retry.pause(r.failure())?;
+                        accepted(api, id)?
+                    }
+                    _ => return Err(r.failure()),
+                }
+            }
+            Err(e) => {
+                retry.pause(e.into())?;
+                accepted(api, id)?
+            }
+        };
+        if size > 4 * CHUNK && offset < size {
+            note(&format!("{} из {}", show::size(offset), show::size(size)));
+        }
+    }
+    if offset > size {
+        let text = "на сервере больше байт, чем в файле: файл изменился?";
+        return Err(Failure::new("bad_reply", text));
+    }
+    Ok(())
+}
