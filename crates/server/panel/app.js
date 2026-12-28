@@ -1998,6 +1998,7 @@ function actionForm(m, mod, a, signal) {
 function infoTab({ id, m, signal }) {
   const name = h('input', { value: m.name, maxlength: 128, autocomplete: 'off' });
   const groups = h('input', { value: arr(m.groups).join(', '), autocomplete: 'off' });
+  const META = { domain: 'Домен', user: 'Пользователь', install_path: 'Программа', config_sha256: 'Хеш настроек' };
   const facts = h('dl', { class: 'facts' });
   const draw = () => {
     const x = machine(id);
@@ -2007,7 +2008,7 @@ function infoTab({ id, m, signal }) {
       row('Права агента', x.privileged ? 'системная служба' : 'обычный пользователь'), row('Вход в систему', x.user_session ? 'пользователь вошёл' : 'никто не вошёл'),
       row('Внешний адрес', clean(x.last_ip)), row('Добавлена', timeEl(x.created_at)), row('Последняя связь', timeEl(x.last_seen)),
       arr(x.net).filter(isObj).map((n) => row('Сеть', `${clean(n.ip)}/${clean(n.prefix)}, ${clean(n.mac)}`)),
-      Object.entries(isObj(x.meta) ? x.meta : {}).map(([k, v]) => row(clean(k), bdi(v))));
+      Object.entries(isObj(x.meta) ? x.meta : {}).map(([k, v]) => k === 'uptime_s' && v !== '' && Number.isFinite(Number(v)) ? row('Работала без перезагрузки', `${Math.floor(v / 86400)} д ${Math.floor(v / 3600) % 24} ч ${Math.floor(v / 60) % 60} мин, к моменту подключения`) : row(Object.hasOwn(META, k) ? META[k] : clean(k), bdi(v))));
   };
   const agent = h('div', { class: 'row' });
   const drawAgent = () => { const x = machine(id); const next = x && agentFor(x); fill(agent, next && button(`Обновить агента до ${clean(next.version)}`, () => updateAgent(x), 'primary')); };
@@ -2109,9 +2110,10 @@ function taskPage({ signal, params: [id] }) {
 
 const ACTIONS = {
   login: 'Вход в панель', 'login.failed': 'Неудачный вход', logout: 'Выход из панели', 'enroll.create': 'Выдана строка подключения', 'machine.enroll': 'Машина добавлена',
-  'machine.update': 'Машина изменена', 'machine.revoke': 'Доступ машины отозван', 'task.create': 'Задача создана', 'task.finish': 'Задача закончена', 'task.cancel': 'Задача отменена', 'task.input': 'Файл принят сервером', 'module.upload': 'Модуль загружен на сервер',
+  'machine.update': 'Машина изменена', 'machine.revoke': 'Доступ машины отозван', 'task.create': 'Задача создана', 'task.finish': 'Задача закончена', 'task.send': 'Задача отправлена на машину', 'task.cancel': 'Задача отменена', 'task.input': 'Файл принят сервером', 'module.upload': 'Модуль загружен на сервер',
   'agent.upload': 'Сборка агента загружена на сервер', 'machine.update_offer': 'Обновление агента отправлено', 'token.create': 'Токен создан', 'token.delete': 'Токен удалён', 'llm.mode': 'Режим ассистента изменён',
   'llm.stop': 'Стоп: доступ ассистента остановлен', 'llm.decision': 'Ответ на запрос ассистента', 'llm.rule.delete': 'Разрешение «всегда» отозвано', 'llm.grant.delete': 'Разрешение на 15 минут отозвано',
+  'admin.reset': 'Пароль и код панели сброшены', 'task.refused': 'Задача ассистента отклонена',
   'script.create': 'Сценарий создан', 'script.update': 'Сценарий изменён', 'script.delete': 'Сценарий удалён',
 };
 const ACTORS = { panel: 'панель', server: 'сервер', agent: 'агент', local: 'на самом сервере' };
