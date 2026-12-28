@@ -56,7 +56,6 @@ input, select, textarea { width: 100%; min-height: 34px; padding: 5px 9px; }
 textarea { resize: vertical; field-sizing: content; max-height: 50vh; display: block; }
 input[type=checkbox] { width: 18px; height: 18px; min-height: 0; margin: 2px 0 0; flex: none; accent-color: var(--accent); }
 input[type=file] { padding: 4px; }
-input.short { width: 7rem; }
 input.code { letter-spacing: .15em; }
 ::placeholder { color: var(--muted); opacity: 1; }
 label, legend { font-weight: 600; }
@@ -70,6 +69,7 @@ progress { width: 100%; height: 8px; accent-color: var(--accent); }
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .row.low { align-items: flex-start; }
 .row.low > button { margin-top: 26px; }
+.row.low > .field { flex: 0 1 15rem; }
 .end { justify-content: flex-end; }
 .grow { flex: 1 1 10rem; min-width: 0; }
 input.grow, .row > select { width: auto; }
@@ -98,8 +98,10 @@ aside { display: none; }
 .mhead { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .banners { position: sticky; top: 0; z-index: 4; margin: 0 -12px; }
 .banner { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; background: var(--bad-bg); border-bottom: 1px solid var(--bad); overflow-wrap: anywhere; }
+.banner.warn { background: var(--warn-bg); border-color: var(--warn); }
 .strip { position: sticky; bottom: calc(60px + env(safe-area-inset-bottom)); display: flex; gap: 8px; align-items: center; padding: 6px 12px; background: var(--panel); border: 1px solid var(--edge); border-radius: var(--r); }
 .note { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 12px 14px; max-width: 46rem; }
+.note.warn { background: var(--warn-bg); border-color: var(--warn); }
 .note button, .note .btn { margin-left: 4px; }
 .note p + button { margin: 10px 0 0; }
 
@@ -161,8 +163,8 @@ summary.line::-webkit-details-marker { display: none; }
 .fillh > .term:has(.plain) { display: flex; flex-direction: column; gap: 6px; }
 .term .plain { flex: 1; min-height: 0; max-height: none; border: 0; padding: 4px; }
 .xterm .xterm-viewport { background-color: transparent !important; }
-.keys { display: flex; flex-wrap: wrap; gap: 6px; }
-.keys button { min-width: 42px; padding: 4px 8px; }
+.keys { display: flex; flex-wrap: wrap; gap: 4px; }
+.keys button { flex: 1 0 auto; min-width: 36px; padding: 4px 6px; }
 
 .files > li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 0 10px; align-items: center; padding: 1px 0; }
 .files > li > p { grid-column: 1 / -1; padding: 8px 0; }

@@ -58,6 +58,25 @@ function stripAnsi(s) {
     .replace(/\x1b[ -/]*[0-~]/g, '');
 }
 
+/**
+ * Как это увидел бы терминал: после \r строка пишется заново, \b стирает знак. Строго за один проход:
+ * строка вывода бывает длиной в мегабайт, и регулярное выражение с возвратами вешает вкладку.
+ */
+function settleLines(text) {
+  return stripAnsi(text).split('\n').map((line) => {
+    let end = line.length;
+    while (end > 0 && line[end - 1] === '\r') end--;
+    line = line.slice(line.lastIndexOf('\r', end - 1) + 1, end);
+    if (!line.includes('\b')) return line;
+    const out = [];
+    for (const c of line) if (c === '\b') out.pop(); else out.push(c);
+    return out.join('');
+  }).join('\n');
+}
+
+/** Двоичный мусор в выводе: по одному значку на байт, иначе текст распухает в восемь раз. */
+const printable = (text) => clean(settleLines(text).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, (c) => (c === '\x07' ? '' : c === '\x7f' ? '\u2421' : String.fromCharCode(0x2400 + c.charCodeAt(0)))));
+
 const plural = new Intl.PluralRules('ru');
 function count(n, one, few, many) {
   return `${n} ${{ one, few }[plural.select(n)] ?? many}`;
@@ -147,6 +166,7 @@ function on(kind, fn, signal) {
 // ---------- API ----------
 
 const CODES = {
+  request_id_reused: 'Запрос с этим номером уже был. Отправьте его ещё раз.',
   unknown_module: 'На машине нет такого модуля.',
   unknown_action: 'Модуль не знает такого действия.',
   bad_args: 'Модуль не принял параметры.',
@@ -160,8 +180,39 @@ const CODES = {
   too_large: 'Слишком большой запрос.',
   no_node_url: 'Сервер запущен без адреса для машин (--public-node-url).',
   bad_origin: 'Панель открыта не по тому адресу, который указан в настройках сервера.',
-  busy: 'Машина сейчас не принимает сообщения. Повторите чуть позже.',
+  busy: 'Сейчас занято, повторите чуть позже.',
+  output_lost: 'Сервер не смог сохранить вывод.',
+  bad_artifact: 'Модуль передал файл-результат с ошибкой.',
+  artifact_quota: 'На сервере не осталось места для файлов-результатов. Они удаляются через сутки.',
+  bad_sha256: 'Файл дошёл до сервера повреждённым: контрольная сумма не совпала. Загрузите его ещё раз.',
+  quota: 'На сервере не осталось места для загружаемых файлов. Они удаляются через сутки.',
+  no_build: 'На сервере нет сборки для этой системы. Загрузите её в разделе «Модули».',
+  bad_module: 'Сервер не принял пакет.',
+  version_exists: 'Эта версия уже загружена с другим содержимым. Поднимите номер версии.',
+  no_neighbour: 'Будить некому: в той же домашней сети нет включённой машины с агентом.',
+  already_online: 'Машина уже в сети.',
+  no_terminal: 'Терминал уже закрыт.',
+  module_busy: 'Модуль занят идущей задачей. Дождитесь её конца или отмените её, затем повторите.',
+  not_awaiting_input: 'Задача больше не ждёт файл.',
+  bad_offset: 'Загрузка сбилась, повторите её.',
+  offline: 'Машина не в сети: она не вышла на связь вовремя.',
+  not_approved: 'Запрос не подтвердили вовремя, задача не выполнялась.',
+  already_decided: 'Запрос уже закрыт.',
+  up_to_date: 'На машине уже последняя версия агента.',
+  no_display: 'На машине не нашлось монитора.',
+  screen_locked: 'Экран заблокирован: снять его нельзя, пока пользователь не войдёт.',
+  black_screen: 'Экран полностью чёрный: он выключен или закрыт от захвата.',
+  too_many_attempts: 'Слишком много попыток входа. Подождите 15 минут.',
 };
+/** Коды, у которых подробности от сервера или модуля говорят больше, чем наш текст. */
+const DETAILED = new Set(['bad_args', 'internal', 'no_privilege', 'module_crashed', 'bad_result', 'bad_module', 'denied_by_local_policy', 'too_large', 'unknown_module', 'unknown_action']);
+
+function byCode(code, message) {
+  const known = CODES[code];
+  const own = clean(message ?? '');
+  if (!known) return own || clean(code);
+  return own && DETAILED.has(code) ? `${known} ${own}` : known;
+}
 
 class ApiError extends Error {
   constructor(status, code, message, body) {
@@ -180,9 +231,7 @@ function explain(e) {
   if (e?.name === 'AbortError') return 'Прервано.';
   if (!(e instanceof ApiError)) return e?.message || 'Неизвестная ошибка.';
   if (e.missing) return 'Пока недоступно: сервер этого ещё не умеет.';
-  const known = CODES[e.code];
-  const own = clean(e.message);
-  return known ? (own ? `${known} (${own})` : known) : own || `Ошибка ${e.status}`;
+  return e.code === 'http' ? `Сервер ответил ошибкой ${e.status}.` : e.code === 'offline' && e.status === 0 ? e.message : byCode(e.code, e.message);
 }
 
 let epoch = 0;
@@ -236,7 +285,7 @@ async function api(method, path, body, opt) {
 
 // ---------- Общие данные ----------
 
-const S = { machines: null, modules: null, approvals: null, tokens: null, rules: null, scripts: null };
+const S = { grants: null, updates: null, machines: null, modules: null, approvals: null, tokens: null, rules: null, scripts: null };
 const failed = {};
 const queue = {};
 
@@ -246,9 +295,11 @@ const loaders = {
   async approvals() {
     const r = await api('GET', '/approvals');
     S.rules = arr(r.rules);
+    S.grants = arr(r.grants).filter(isObj);
     return arr(r.approvals).filter(isObj);
   },
   async tokens() { return arr((await api('GET', '/tokens')).tokens).filter(isObj); },
+  async updates() { return arr((await api('GET', '/agent-updates')).updates).filter((x) => isObj(x) && typeof x.target === 'string'); },
   async scripts() { return arr((await api('GET', '/scripts')).scripts).filter(isObj); },
 };
 
@@ -372,7 +423,7 @@ function incoming(ev) {
   if (kind.startsWith('machine')) refresh('machines');
   else if (kind.startsWith('task')) emit('task', ev);
   else if (kind.startsWith('approval')) { refresh('approvals'); emit('task', ev); }
-  else if (kind.startsWith('token') || kind.startsWith('llm')) refresh('tokens');
+  else if (kind.startsWith('token') || kind.startsWith('llm')) { refresh('tokens'); refresh('approvals'); }
   else if (kind.startsWith('script')) refresh('scripts');
   else if (kind.startsWith('module')) { refresh('modules'); refresh('machines'); }
 }
@@ -563,18 +614,20 @@ const STATES = {
   awaiting_input: ['ждёт файл', 'wait'], pending_approval: ['ждёт подтверждения', 'wait'], queued: ['в очереди', 'wait'],
   sent: ['отправлена', 'run'], running: ['выполняется', 'run'], ok: ['готово', 'ok'], error: ['ошибка', 'bad'],
   cancelled: ['отменена', 'off'], timeout: ['не уложилась в срок', 'bad'], lost: ['связь с машиной оборвалась', 'bad'],
-  expired: ['машина не в сети', 'off'], denied: ['отклонена', 'off'],
+  expired: ['срок вышел', 'off'], denied: ['отклонена', 'off'],
 };
 
-const badge = (state) => {
-  const [text, cls] = STATES[state] ?? [clean(state), 'off'];
+const EXPIRED = { offline: 'машина не в сети', not_approved: 'не подтвердили вовремя' };
+const badge = (state, error) => {
+  let [text, cls] = STATES[state] ?? [clean(state), 'off'];
+  if (state === 'expired') text = EXPIRED[error?.code ?? error] ?? text;
   return h('span', { class: `badge ${cls}` }, text);
 };
 
 class TaskFailed extends Error {
   constructor(task) {
     const e = task.error;
-    const text = isObj(e) ? [CODES[e.code] ?? clean(e.code), clean(e.message)].filter(Boolean).join(' ') : `Задача: ${STATES[task.state]?.[0] ?? clean(task.state)}.`;
+    const text = isObj(e) ? byCode(e.code, e.message) : `Задача: ${STATES[task.state]?.[0] ?? clean(task.state)}.`;
     super(text);
     this.task = task;
   }
@@ -614,7 +667,18 @@ async function wake(id, ms, signal) {
   await Promise.race([hit, sleep(ms, signal)]).finally(() => done.abort());
 }
 
-const create = (spec, signal) => api('POST', '/tasks', spec, { signal });
+/** Ответ мог потеряться вместе со связью: с тем же `request_id` повтор не создаст вторую задачу. */
+async function create(spec, signal) {
+  const body = { ...spec, request_id: [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('') };
+  for (let pause = 1000; ; pause *= 2) {
+    try {
+      return await api('POST', '/tasks', body, { signal });
+    } catch (e) {
+      if (!e.offline || pause > 4000) throw e;
+      await sleep(pause, signal);
+    }
+  }
+}
 
 /** Создаёт задачу, ждёт и возвращает её; неудачный итог бросает `TaskFailed`. */
 async function run(machineId, module, action, args = {}, { signal, ...extra } = {}) {
@@ -670,7 +734,7 @@ function taskView(id, { signal, full, onend }) {
   const output = (t) => {
     const atEnd = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
     for (const s of ['stdout', 'stderr']) {
-      const text = clean(stripAnsi(String(t[s] ?? '').replace(/\r\n/g, '\n').replace(/[^\n]*\r(?!\n)/g, '')));
+      const text = printable(String(t[s] ?? ''));
       if (text === shown[s]) continue;
       if (text.startsWith(shown[s])) parts[s].append(document.createTextNode(text.slice(shown[s].length)));
       else parts[s].textContent = text;
@@ -682,7 +746,7 @@ function taskView(id, { signal, full, onend }) {
 
   const update = (t) => {
     const end = FINAL.has(t.state);
-    const kids = [badge(t.state)];
+    const kids = [badge(t.state, t.error)];
     if (end && Number.isInteger(t.exit_code) && t.exit_code !== 0) kids.push(h('span', { class: 'muted' }, `код ${t.exit_code}`));
     if (full) kids.push(h('span', { class: 'muted' }, timeEl(t.created_at)));
     kids.push(h('span', { class: 'grow' }));
@@ -740,14 +804,21 @@ const pending = () => arr(store('localStorage', PENDING)).filter((p) => isObj(p)
 
 function remember(u, on_) {
   const rest = pending().filter((p) => p.task !== u.task);
-  if (on_) rest.push({ task: u.task, machine: u.machine, path: u.path, name: u.file.name, size: u.file.size, mtime: u.file.lastModified, at: nowS() });
+  if (on_) rest.push({ task: u.task, machine: u.machine, path: u.path, name: u.file.name, size: u.file.size, mtime: u.file.lastModified, overwrite: u.args.overwrite === true, at: nowS() });
   store('localStorage', PENDING, rest);
 }
 
 function upload({ machine: m, module = 'files', action = 'write', args, label, file, run_as }) {
   // Тот же файл на тот же путь продолжает начатую загрузку, в том числе после перезагрузки страницы.
-  const old = module === 'files' && !run_as && pending().find((p) => p.machine === m && p.path === args.path && p.name === file.name
+  let old = module === 'files' && !run_as && pending().find((p) => p.machine === m && p.path === args.path && p.name === file.name
     && p.size === file.size && p.mtime === file.lastModified && !uploads.some((u) => u.task === p.task));
+  if (old && old.overwrite !== (args.overwrite === true)) {
+    // Ответ про замену изменился, а в начатой задаче остался прежний.
+    const { task } = old;
+    store('localStorage', PENDING, pending().filter((p) => p.task !== task));
+    api('DELETE', `/tasks/${task}`).catch(() => {});
+    old = null;
+  }
   const u = { machine: m, module, action, args, path: label, file, run_as, sent: 0, task: old ? old.task : null, busy: true, text: 'ждёт очереди', ac: new AbortController() };
   uploads.push(u);
   emit('uploads');
@@ -893,6 +964,7 @@ class Session {
       this.task = r.id;
       if (this.closed) return void api('DELETE', `/tasks/${r.id}`).catch(() => {});
       if (FINAL.has(r.state)) return this.ended();
+      this.newborn = true;
       this.connect();
     } catch (e) {
       this.set('error', explain(e));
@@ -903,6 +975,8 @@ class Session {
     const ws = (this.ws = new WebSocket(wsUrl(`/tasks/${this.task}/stream`)));
     ws.binaryType = 'arraybuffer';
     let fresh = true;
+    // На повтор xterm отвечать не должен, а запросы только что запущенной оболочки ждут ответа.
+    let replay = !this.newborn;
     ws.onopen = () => {
       this.lostAt = 0;
       this.tries = 0;
@@ -913,13 +987,15 @@ class Session {
       if (typeof e.data === 'string') {
         let m;
         try { m = JSON.parse(e.data); } catch { return; }
-        if (isObj(m) && m.t === 'done') this.ended(m);
+        if (!isObj(m)) return;
+        if (m.t === 'replayed') replay = false;
+        if (m.t === 'done') this.ended(m);
         return;
       }
-      const replay = fresh && this.logSize > 0;
       if (fresh) {
         // При повторном подключении сервер присылает последние 256 КиБ заново.
         fresh = false;
+        this.newborn = false;
         this.log = [];
         this.logSize = 0;
         this.sink?.reset();
@@ -937,8 +1013,21 @@ class Session {
       if (Date.now() - this.lostAt > 60000) return this.asked();
       this.set('retry', 'Связь оборвалась, подключаемся снова…');
       this.tries = (this.tries ?? 0) + 1;
-      this.timer = setTimeout(() => this.connect(), Math.min(5000, 400 * 2 ** this.tries));
+      this.later();
     };
+  }
+
+  later() {
+    this.timer = setTimeout(async () => {
+      // Пока связи не было, терминал мог закончиться: тогда подключаться уже не к чему.
+      const t = await api('GET', `/tasks/${this.task}`).catch((e) => e);
+      if (this.state !== 'retry') return;
+      if (FINAL.has(t.state)) return void this.ended(t);
+      if (!(t instanceof ApiError)) return this.connect();
+      if (!t.offline || Date.now() - this.lostAt > 60000) return this.set('error', explain(t));
+      this.tries++;
+      this.later();
+    }, Math.min(5000, 400 * 2 ** this.tries));
   }
 
   /** Почему закрылось, знает только сама задача. */
@@ -954,7 +1043,7 @@ class Session {
 
   async ended(m) {
     const t = m?.error || m?.state ? m : await api('GET', `/tasks/${this.task}`).catch(() => null);
-    this.set('ended', isObj(t?.error) ? new TaskFailed(t).message : t?.state === 'expired' ? 'Машина не в сети.' : 'Терминал закрыт.');
+    this.set('ended', isObj(t?.error) ? new TaskFailed(t).message : t?.state === 'expired' ? CODES.offline : 'Терминал закрыт.');
     this.ws?.close();
   }
 
@@ -1070,9 +1159,7 @@ function plainSink(session, box) {
     drawn = 0;
     // Незаконченная последовательность в хвосте дождётся следующего куска.
     const cut = raw.search(/\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*)?$/);
-    let s = stripAnsi(cut >= 0 ? raw.slice(0, cut) : raw).replace(/\r+\n/g, '\n').replace(/[^\n]*\r(?!$)/g, '');
-    while (/[^\n\b]\x08/.test(s)) s = s.replace(/[^\n\b]\x08/g, '');
-    text.textContent = clean(s.replace(/[\x07\x08\r]/g, ''));
+    text.textContent = printable(cut >= 0 ? raw.slice(0, cut) : raw);
     text.scrollTop = text.scrollHeight;
   };
   session.resize(Math.max(40, Math.min(120, Math.floor(box.clientWidth / 8))), 30);
@@ -1147,6 +1234,7 @@ async function addMachine() {
   const timer = setInterval(() => { tick(); if (!link.live && Math.round(nowS()) % 5 === 0) refresh('machines'); }, 1000);
   tick();
   const state = h('p', { role: 'status' }, 'Ждём подключения…');
+  refresh('updates');
   on('machines', () => {
     const m = arr(S.machines).find((x) => !before.has(x.id));
     if (m) fill(state, h('strong', null, 'Подключилась: '), h('a', { href: `#/m/${m.id}`, onclick() { this.closest('dialog').close(); } }, bdi(m.name)));
@@ -1154,12 +1242,14 @@ async function addMachine() {
   await dialog({
     title: 'Строка подключения', ok: null, cancel: 'Закрыть', wide: true,
     onclose() { clearInterval(timer); done.abort(); },
-    body: [line, h('div', { class: 'row' }, button('Скопировать', () => copy(r.connect), 'primary')), left, state,
+    body: [line, h('div', { class: 'row' }, button('Скопировать', () => copy(r.connect), 'primary')), left, r.warning && h('div', { class: 'note warn' }, h('strong', null, 'Внимание: '), clean(r.warning), '.'), state,
       h('h3', null, 'Windows'),
+      agentLinks('windows', done.signal),
       h('ol', null, h('li', null, 'Перенесите на компьютер файл ', h('code', null, 'homectl-agent.exe'), '.'),
         h('li', null, 'Запустите его двойным щелчком и вставьте строку, когда программа о ней спросит.')),
       h('p', { class: 'muted' }, 'Чтобы агент работал и до входа в систему, запустите его от имени администратора.'),
       h('h3', null, 'Linux'),
+      agentLinks('linux', done.signal),
       h('p', null, 'Сохраните строку в файл ', h('code', null, 'connect.txt'), ' рядом с программой и выполните:'),
       code('chmod +x homectl-agent\nsudo ./homectl-agent -install --connect-file connect.txt\nrm connect.txt'),
       h('p', { class: 'muted' }, 'Без sudo агент установится только для текущего пользователя.')],
@@ -1217,7 +1307,7 @@ function machineView(ctx) {
     if (mark !== last) {
       last = mark;
       fill(head, status(m), h('span', { class: 'muted' }, bdi(m.hostname), ', ', osName(m)));
-      fill(alert, m.needs_update ? note('Версия агента на этой машине не подходит серверу. Пока он не обновится, команды до неё не дойдут.')
+      fill(alert, m.needs_update ? note('Версия агента на этой машине не подходит серверу. Пока он не обновится, команды до неё не дойдут. ', button('Обновить агента', () => updateAgent(m)))
         : !m.online && note('Машина не в сети. ', button('Разбудить', () => wakeUp(m, signal))));
     }
     if (!shown) {
@@ -1231,13 +1321,51 @@ function machineView(ctx) {
   return { title: () => machineName(id), el: [h('div', { class: 'bar tight' }, h('a', { class: 'back', href: '#/machines' }, 'Машины'), title, head), alert, nav, body] };
 }
 
+/** Самая новая сборка агента для машины или null, если новее нет. */
+function agentFor(m) {
+  const best = arr(S.updates).filter((x) => fits(x.target, m)).reduce((a, b) => (!a || newer(String(b.version), String(a.version)) ? b : a), null);
+  return best && newer(String(best.version), String(m.agent_version)) ? best : null;
+}
+
+async function updateAgent(m) {
+  const ok = await confirmBox('Обновить агента?', h('p', null, 'Агент на машине ', h('strong', null, bdi(m.name)), ' скачает новую версию и перезапустится: задачи и терминалы на ней прервутся. Если новая версия не выйдет на связь за две минуты, вернётся прежняя.'), 'Обновить', () => api('POST', `/machines/${m.id}/update`));
+  if (ok) toast(`Версия ${clean(ok.version ?? '')} отправлена на машину. Через минуту-другую номер в сведениях сменится.`);
+}
+
+const platform = (target) => {
+  const os = target.includes('-windows') ? 'Windows' : target.includes('-linux') ? 'Linux' : clean(target);
+  const arch = { x86_64: '64 бит', aarch64: 'ARM64', i686: '32 бит' }[target.split('-')[0]] ?? clean(target.split('-')[0]);
+  return `${os}, ${arch}`;
+};
+
+/** Кнопки скачивания агента: по одной на платформу, сервер отдаёт самую новую сборку. */
+function agentLinks(os, signal) {
+  const el = h('div', { class: 'row' });
+  const draw = () => {
+    if (failed.updates && !S.updates) return void fill(el, h('span', { class: 'muted' }, absent(failed.updates) ? 'Скачать агента отсюда пока нельзя.' : explain(failed.updates)));
+    if (!S.updates) return void fill(el, h('span', { class: 'muted' }, 'Ищем программу…'));
+    const targets = [...new Set(S.updates.map((x) => x.target))].filter((t) => t.includes(`-${os}`));
+    fill(el, targets.length ? targets.map((t) => button(`Скачать агента: ${platform(t)}`, async () => {
+      const blob = await (await request('GET', `/agent-updates/${encodeURIComponent(t)}/download`, null, { timeout: 300000 })).blob();
+      const url = URL.createObjectURL(blob);
+      const a = h('a', { href: url, download: os === 'windows' ? 'homectl-agent.exe' : 'homectl-agent' });
+      el.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    })) : h('span', { class: 'muted' }, 'На сервере нет агента для этой системы. Его загружают в разделе «Модули».'));
+  };
+  on('updates', draw, signal);
+  draw();
+  return el;
+}
+
 async function wakeUp(m, signal) {
   try {
     await run(m.id, 'core', 'wol', {}, { signal });
     toast('Сигнал отправлен. Компьютер появится в сети через минуту-другую, если включён Wake-on-LAN.');
   } catch (e) {
-    if (e.code === 'no_neighbour') throw new Error('Будить некому: в той же домашней сети нет включённой машины с агентом.');
-    if (e.code === 'already_online') { refresh('machines'); throw new Error('Машина уже в сети.'); }
+    if (e.code === 'already_online') refresh('machines');
     throw e;
   }
 }
@@ -1628,7 +1756,27 @@ function psTab(ctx) {
 function shotTab(ctx) {
   return needs(ctx, 'screenshot', ({ id, m, signal }) => {
     const k = keep(id);
-    const display = h('input', { inputmode: 'numeric', autocomplete: 'off', class: 'short', value: k.display ?? '', oninput() { k.display = display.value; } });
+    const display = select([['', 'основной']], '', { onchange() { k.display = display.value; } });
+    const format = select([['', 'PNG, без потерь'], ['jpeg', 'JPEG, меньше размер']], k.format ?? '', { onchange() { k.format = format.value; } });
+    const hint = h('span', { class: 'muted' });
+    const options = () => {
+      const all = arr(k.displays).filter((d) => isObj(d) && Number.isInteger(d.display));
+      fill(display, h('option', { value: '' }, 'основной'), all.length > 1 && [all.map((d) => h('option', { value: d.display }, `${d.display}: ${Number(d.width)}×${Number(d.height)}${d.primary ? ', основной' : ''}${d.name ? `, ${clip(clean(d.name), 40)}` : ''}`)), h('option', { value: 0 }, 'все сразу')]);
+      display.value = k.display ?? '';
+      if (display.selectedIndex < 0) display.value = k.display = '';
+    };
+    const look = async () => {
+      try {
+        const t = await run(id, 'screenshot', 'list', {}, { signal });
+        k.displays = arr(t.result?.displays);
+        hint.textContent = '';
+        options();
+      } catch (e) {
+        if (e.name !== 'AbortError') hint.textContent = `Список мониторов не получен. ${explain(e)}`;
+      }
+    };
+    options();
+    if (m.online) look();
     const view = h('div', { class: 'stack' });
     let url = null;
     signal.addEventListener('abort', () => url && URL.revokeObjectURL(url));
@@ -1641,10 +1789,8 @@ function shotTab(ctx) {
     };
     const take = async () => {
       const args = {};
-      if (display.value.trim()) {
-        if (!/^\d{1,3}$/.test(display.value.trim())) throw new Error('Номер монитора: целое число.');
-        args.display = Number(display.value);
-      }
+      if (display.value) args.display = Number(display.value);
+      if (format.value) args.format = format.value;
       const t = await run(id, 'screenshot', 'capture', args, { signal });
       const a = arr(t.artifacts)[0];
       if (!a) throw new Error('Модуль не вернул картинку.');
@@ -1652,7 +1798,7 @@ function shotTab(ctx) {
       await show(...k.shot);
     };
     if (k.shot) show(...k.shot).catch(() => {});
-    return [h('div', { class: 'row low' }, field('Монитор', display, 'Пусто: основной'), button('Сделать снимок', take, 'primary')),
+    return [h('div', { class: 'row low' }, field('Монитор', display), field('Формат', format), button('Сделать снимок', take, 'primary')), hint,
       !m.user_session && m.online && note('На машине никто не вошёл в систему, снимок может не получиться.'), view];
   });
 }
@@ -1842,7 +1988,11 @@ function infoTab({ id, m, signal }) {
       arr(x.net).filter(isObj).map((n) => row('Сеть', `${clean(n.ip)}/${clean(n.prefix)}, ${clean(n.mac)}`)),
       Object.entries(isObj(x.meta) ? x.meta : {}).map(([k, v]) => row(clean(k), bdi(v))));
   };
-  on('machines', draw, signal);
+  const agent = h('div', { class: 'row' });
+  const drawAgent = () => { const x = machine(id); const next = x && agentFor(x); fill(agent, next && button(`Обновить агента до ${clean(next.version)}`, () => updateAgent(x), 'primary')); };
+  on('machines', () => { draw(); drawAgent(); }, signal);
+  on('updates', drawAgent, signal);
+  refresh('updates');
   draw();
   const saveInfo = async () => {
     if (!name.value.trim()) throw new Error('Введите имя.');
@@ -1851,16 +2001,16 @@ function infoTab({ id, m, signal }) {
     toast('Сохранено');
   };
   const revoke = async () => {
-    const ok = await confirmBox('Отозвать доступ машины?', [h('p', null, bdi(name.value), ' отключится и исчезнет из списка. Ключ отклоняется навсегда: чтобы вернуть машину, агента придётся поставить заново с новой строкой.'),
+    const ok = await confirmBox('Отозвать доступ машины?', [h('p', null, h('strong', null, bdi(machineName(id))), ' отключится и исчезнет из списка. Ключ отклоняется навсегда: чтобы вернуть машину, агента придётся поставить заново с новой строкой.'),
       h('p', null, 'Сам агент на компьютере останется, но связаться с сервером не сможет.')], 'Отозвать', () => api('DELETE', `/machines/${id}`));
     if (ok) { toast('Доступ отозван'); location.hash = '#/machines'; refresh('machines'); }
   };
   const uninstall = async () => {
-    const ok = await confirmBox('Удалить агента с компьютера?', h('p', null, 'Агент удалит себя, модули и настройки. Управлять этим компьютером через панель будет нельзя, пока вы не поставите агента заново прямо на нём.'), 'Удалить агента', () => run(id, 'core', 'uninstall'));
+    const ok = await confirmBox('Удалить агента с компьютера?', h('p', null, 'Агент на машине ', h('strong', null, bdi(machineName(id))), ' удалит себя, модули и настройки. Управлять этим компьютером через панель будет нельзя, пока вы не поставите агента заново прямо на нём.'), 'Удалить агента', () => run(id, 'core', 'uninstall'));
     if (ok) toast('Агент удаляется. Теперь можно отозвать доступ машины.');
   };
   return [h('form', { class: 'stack narrow', onsubmit(e) { e.preventDefault(); e.target.querySelector('button').click(); } }, field('Название', name), field('Группы', groups, 'Через запятую. Группе можно дать одну команду сразу.'), h('div', { class: 'row' }, button('Сохранить', saveInfo, 'primary'))),
-    h('h2', null, 'Сведения'), h('p', { class: 'muted' }, 'Их сообщает сама машина, сервер их не проверяет.'), facts,
+    h('h2', null, 'Сведения'), h('p', { class: 'muted' }, 'Их сообщает сама машина, сервер их не проверяет.'), facts, agent,
     h('h2', null, 'Питание и доступ'), h('div', { class: 'row' }, button('Разбудить', () => wakeUp(machine(id) ?? m)), button('Отозвать доступ', revoke, 'danger'), button('Удалить агента', uninstall, 'danger'))];
 }
 
@@ -1909,7 +2059,7 @@ function tasksView({ signal, params: [mid] }) {
       return arr((await api('GET', `/tasks?${q}`, null, { signal })).tasks).filter(isObj);
     },
     row: (t) => h('li', null, h('a', { class: 'line', href: `#/tasks/${Number(t.id)}` }, h('span', { class: 'grow' }, h('code', null, `${clean(t.module)}.${clean(t.action)}`), ' ', h('span', { class: 'muted wrap' }, clip(taskHint(t), 120))),
-      h('span', { class: 'muted' }, clip(machineName(t.machine), 50)), badge(t.state), h('span', { class: 'muted' }, timeEl(t.created_at)))),
+      h('span', { class: 'muted' }, clip(machineName(t.machine), 50)), badge(t.state, t.error), h('span', { class: 'muted' }, timeEl(t.created_at)))),
   });
   let timer = 0;
   // Пролистанный вглубь список не сбрасываем.
@@ -1939,6 +2089,9 @@ function taskPage({ signal, params: [id] }) {
 const ACTIONS = {
   login: 'Вход в панель', 'login.failed': 'Неудачный вход', logout: 'Выход из панели', 'enroll.create': 'Выдана строка подключения', 'machine.enroll': 'Машина добавлена',
   'machine.update': 'Машина изменена', 'machine.revoke': 'Доступ машины отозван', 'task.create': 'Задача создана', 'task.finish': 'Задача закончена', 'task.cancel': 'Задача отменена', 'task.input': 'Файл принят сервером', 'module.upload': 'Модуль загружен на сервер',
+  'agent.upload': 'Сборка агента загружена на сервер', 'machine.update_offer': 'Обновление агента отправлено', 'token.create': 'Токен создан', 'token.delete': 'Токен удалён', 'llm.mode': 'Режим ассистента изменён',
+  'llm.stop': 'Стоп: доступ ассистента остановлен', 'llm.decision': 'Ответ на запрос ассистента', 'llm.rule.delete': 'Разрешение «всегда» отозвано', 'llm.grant.delete': 'Разрешение на 15 минут отозвано',
+  'script.create': 'Сценарий создан', 'script.update': 'Сценарий изменён', 'script.delete': 'Сценарий удалён',
 };
 const ACTORS = { panel: 'панель', server: 'сервер', agent: 'агент', local: 'на самом сервере' };
 
@@ -1948,7 +2101,7 @@ function auditView({ signal }) {
     load: async (before) => arr((await api('GET', `/audit?limit=100${before ? `&before=${before}` : ''}`, null, { signal })).entries).filter(isObj),
     row(e) {
       const detail = isObj(e.detail) && Object.keys(e.detail).length ? e.detail : null;
-      const line = [h('span', { class: 'grow' }, ACTIONS[e.action] ?? clean(e.action), detail?.module && [' ', h('code', null, `${clean(detail.module)}.${clean(detail.action)}`)], detail?.state && [' ', badge(detail.state)]),
+      const line = [h('span', { class: 'grow' }, ACTIONS[e.action] ?? clean(e.action), detail?.module && [' ', h('code', null, `${clean(detail.module)}.${clean(detail.action)}`)], detail?.state && [' ', badge(detail.state, detail.error)]),
         h('span', { class: 'muted wrap' }, [e.machine && machineName(e.machine), ACTORS[e.actor] ?? clean(e.actor), e.ip && clean(e.ip)].filter(Boolean).join(', ')), h('span', { class: 'muted' }, timeEl(e.at))];
       return h('li', null, detail || e.task ? h('details', null, h('summary', { class: 'line' }, line), detail && argList(detail), e.task && h('a', { href: `#/tasks/${Number(e.task)}` }, `Задача ${Number(e.task)}`)) : h('div', { class: 'line' }, line));
     },
@@ -1984,7 +2137,7 @@ function approvalsView({ signal }) {
     const tick = () => { left.textContent = a.expires_at > nowS() ? `сгорит через ${span(a.expires_at - nowS())}` : 'срок вышел'; };
     if (a.expires_at) { tick(); const t = setInterval(tick, 1000); signal.addEventListener('abort', () => clearInterval(t)); }
     const say = (decision, done) => async () => {
-      try { await api('POST', `/approvals/${a.id}`, { decision }); } catch (e) { if (e.status !== 404 && e.status !== 409) throw e; done = 'Запрос уже закрыт.'; }
+      try { await api('POST', `/approvals/${a.id}`, { decision }); } catch (e) { if (e.status !== 404 && e.code !== 'already_decided') throw e; done = CODES.already_decided; }
       toast(done);
       await refresh('approvals');
     };
@@ -2029,12 +2182,12 @@ function llmView({ signal }) {
     sig = mark;
     fill(list, S.tokens.length ? S.tokens.map(tokenCard) : h('li', null, note('Токенов нет. Токен даёт ассистенту доступ к выбранным машинам; на опасные действия он по умолчанию спрашивает разрешение.')));
   };
-  const setMode = async (t, mid, mode, ttl) => { await api('PUT', `/tokens/${t.id}/modes/${mid}`, mode === 'full' ? { mode, ttl_s: ttl } : { mode }); await refresh('tokens'); };
+  const setMode = async (t, mid, mode, ttl) => { await api('PUT', `/tokens/${t.id}/modes/${mid}`, mode === 'full' ? { mode, ttl_s: ttl } : { mode }); refresh('approvals'); await refresh('tokens'); };
   const tokenCard = (t) => h('li', { class: 'card' },
     h('div', { class: 'row' }, h('h2', { class: 'grow' }, bdi(t.name)), button('Удалить', async () => {
-      if (await confirmBox('Удалить токен?', h('p', null, bdi(t.name), ' сразу потеряет доступ. Вернуть этот же токен нельзя, только создать новый.'), 'Удалить', () => api('DELETE', `/tokens/${t.id}`))) refresh('tokens');
+      if (await confirmBox('Удалить токен?', h('p', null, bdi(t.name), ' сразу потеряет доступ. Вернуть этот же токен нельзя, только создать новый.'), 'Удалить', () => api('DELETE', `/tokens/${t.id}`))) { refresh('tokens'); refresh('approvals'); }
     }, 'quiet danger')),
-    h('p', { class: 'muted wrap' }, 'Действия: ', Array.isArray(t.actions) ? t.actions.map(clean).join(', ') || 'никакие' : 'любые'),
+    h('p', { class: 'muted wrap' }, 'Действия: ', Array.isArray(t.actions) ? t.actions.includes('*') ? 'любые' : t.actions.map(clean).join(', ') || 'никакие' : 'любые'),
     h('ul', { class: 'list' }, arr(t.machines).map((mid) => {
       const now = modeOf(t, mid);
       const s = select(MODES, now.mode, { 'aria-label': `Режим: ${machineName(mid)}`, async onchange() {
@@ -2177,14 +2330,23 @@ function packagesView({ signal }) {
       try { await api('POST', path, data, { timeout: 600000 }); } finally { state.textContent = ''; }
       for (const p of parts) p.input.value = '';
       toast(done);
-      refresh('modules');
+      refresh(path === '/modules' ? 'modules' : 'updates');
     }, 'primary')), state);
   };
+  const agents = h('ul', { class: 'list' });
+  const drawAgents = () => {
+    const wait = stateOf('updates', 'Обновления агента появятся позже.');
+    fill(agents, wait ? h('li', null, wait) : S.updates.length ? S.updates.map((x) => h('li', null, h('div', { class: 'row' }, h('span', { class: 'grow wrap' }, clean(x.version), ' ', h('span', { class: 'muted' }, `${platform(x.target)}, ${bytes(x.size)}`)), h('span', { class: 'muted' }, timeEl(x.added_at)))))
+      : h('li', null, h('p', { class: 'muted' }, 'На сервере нет ни одной сборки агента: новым машинам её придётся переносить самим.')));
+  };
+  on('updates', drawAgents, signal);
+  refresh('updates');
+  drawAgents();
   on('modules', draw, signal);
   refresh('modules');
   draw();
   return { title: 'Модули', el: [h('h1', { tabindex: -1 }, 'Модули на сервере'), h('p', { class: 'muted' }, 'Отсюда машины берут модули. Поставить модуль можно на странице машины.'), list,
-    h('details', { class: 'action' }, h('summary', null, 'Загрузить модуль'), form('/modules', 'Модуль загружен')), h('details', { class: 'action' }, h('summary', null, 'Загрузить обновление агента'), form('/agent-updates', 'Обновление загружено'))] };
+    h('details', { class: 'action' }, h('summary', null, 'Загрузить модуль'), form('/modules', 'Модуль загружен')), h('h2', null, 'Агент'), h('p', { class: 'muted' }, 'Эти сборки сервер отдаёт новым машинам и ставит на прежние по кнопке на странице машины.'), agents, h('details', { class: 'action' }, h('summary', null, 'Загрузить обновление агента'), form('/agent-updates', 'Обновление загружено'))] };
 }
 
 // ---------- Каркас и переходы ----------
@@ -2230,12 +2392,15 @@ function drawChrome() {
 let bannerMark = '';
 function drawBanner() {
   const full = arr(S.tokens).flatMap((t) => arr(t.modes).filter((x) => isObj(x) && x.mode === 'full' && !(x.expires_at && x.expires_at < nowS())).map((x) => [t, x]));
-  const mark = JSON.stringify([link.state, link.live, full.map(([t, x]) => [t.id, x])]);
+  const grants = arr(S.grants).filter((g) => g.expires_at > nowS());
+  const mark = JSON.stringify([link.state, link.live, full.map(([t, x]) => [t.id, x]), grants, [...full.map(([, x]) => x), ...grants].map((x) => machineName(x.machine)), grants.map((g) => tokenName(g.token))]);
   if (mark === bannerMark) return;
   bannerMark = mark;
   fill(banner,
     link.state === 'down' && h('div', { class: 'banner bad', role: 'alert' }, h('span', { class: 'grow' }, 'Нет связи с сервером. На экране последние полученные данные, подключаемся снова.'), button('Повторить сейчас', () => { link.retry(); refresh('machines'); })),
-    full.length > 0 && h('div', { class: 'banner bad' }, h('span', { class: 'grow' }, 'Полный доступ без вопросов: ', full.map(([t, x], i) => [i > 0 && '; ', bdi(t.name), ' на ', machineName(x.machine), x.expires_at ? ` до ${when(x.expires_at)}` : ' бессрочно'])), stopButton()));
+    full.length > 0 && h('div', { class: 'banner bad' }, h('span', { class: 'grow' }, 'Полный доступ без вопросов: ', full.map(([t, x], i) => [i > 0 && '; ', bdi(t.name), ' на ', machineName(x.machine), x.expires_at ? ` до ${when(x.expires_at)}` : ' бессрочно'])), stopButton()),
+    grants.map((g) => h('div', { class: 'banner warn' }, h('span', { class: 'grow' }, 'Разрешено всё до ', fmtTime.format(new Date(g.expires_at * 1000)), ': ', bdi(tokenName(g.token)), ' на ', bdi(machineName(g.machine))),
+      button('Отозвать', async () => { await api('DELETE', `/approvals/grants/${g.token}/${g.machine}`); await refresh('approvals'); toast('Разрешение отозвано'); }))));
 }
 
 function drawStrip() {
@@ -2270,7 +2435,7 @@ function route(first) {
 }
 
 async function boot() {
-  on('approvals', drawChrome);
+  on('approvals', () => { drawChrome(); drawBanner(); });
   on('machines', () => { drawChrome(); drawBanner(); });
   on('tokens', drawBanner);
   on('link', drawBanner);
