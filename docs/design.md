@@ -46,6 +46,8 @@
 `homectl-server --data DIR [--panel 127.0.0.1:7080] [--agents 127.0.0.1:7081] [--public-node-url URL] [--public-panel-url URL]`
 
 - `homectl-server init --data DIR` создаёт ключ, базу и администратора: пароль читает из stdin, печатает секрет TOTP и `otpauth://` один раз.
+- `homectl-server enroll --data DIR --name ИМЯ [--ttl-h 1..24] [--token-file ФАЙЛ]`: регистрация с самого сервера, работает и при запущенном.
+- `server.key`: base64 закрытого ключа X25519 и перевод строки; существующий файл не заменяется.
 - Панель и агенты на разных портах. Порт агентов отдаёт только `/agent`.
 - SQLite в одном потоке-владельце, запросы через канал. WAL. Миграции по `user_version`.
 - Проверка `Origin` сравнивает с `--public-panel-url`. `Secure` у cookie снимается, только если этот URL `http://` на loopback.

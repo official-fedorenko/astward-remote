@@ -1,1 +1,148 @@
-fn main() {}
+use homectl_server::{enroll, init, start, Config, Enrolled, KdfParams, Res};
+use std::{collections::HashMap, io::BufRead, path::Path, process::ExitCode, time::Duration};
+
+const USAGE: &str = "\
+homectl-server init --data DIR
+    создать ключ, базу и администратора (пароль из stdin)
+homectl-server enroll --data DIR --name ИМЯ [--ttl-h 1..24] [--token-file ФАЙЛ]
+    зарегистрировать машину; без --ttl-h токен живёт 15 минут
+homectl-server --data DIR [--panel 127.0.0.1:7080] [--agents 127.0.0.1:7081]
+    [--public-node-url wss://node.example.com/agent] [--public-panel-url https://panel.example.com]";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct Flags(HashMap<String, String>);
+
+impl Flags {
+    fn parse(mut args: impl Iterator<Item = String>, known: &[&str]) -> Res<Self> {
+        let mut map = HashMap::new();
+        while let Some(flag) = args.next() {
+            if !known.contains(&flag.as_str()) {
+                return Err(format!("незнакомый параметр {flag}\n{USAGE}").into());
+            }
+            let value = args.next().ok_or_else(|| format!("{flag}: нет значения"))?;
+            map.insert(flag, value);
+        }
+        Ok(Self(map))
+    }
+
+    fn need(&self, flag: &str) -> Res<&str> {
+        let value = self.0.get(flag).map(String::as_str);
+        Ok(value.ok_or_else(|| format!("нужен {flag}\n{USAGE}"))?)
+    }
+}
+
+fn run() -> Res<()> {
+    let mut args = std::env::args().skip(1).peekable();
+    match args.peek().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some("init") => {
+            let flags = Flags::parse(args.skip(1), &["--data"])?;
+            eprintln!("Пароль администратора:");
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+            let password = line.trim_end_matches(['\r', '\n']);
+            let admin = init(
+                Path::new(flags.need("--data")?),
+                password,
+                KdfParams::default(),
+            )?;
+            println!("Секрет TOTP: {}", admin.secret_base32());
+            println!("{}", admin.otpauth());
+            println!("Больше он показан не будет.");
+            Ok(())
+        }
+        Some("enroll") => cmd_enroll(&Flags::parse(
+            args.skip(1),
+            &["--data", "--name", "--ttl-h", "--token-file"],
+        )?),
+        _ => serve(&Flags::parse(
+            args,
+            &[
+                "--data",
+                "--panel",
+                "--agents",
+                "--public-node-url",
+                "--public-panel-url",
+            ],
+        )?),
+    }
+}
+
+fn cmd_enroll(flags: &Flags) -> Res<()> {
+    let ttl = match flags.0.get("--ttl-h") {
+        None => Duration::from_secs(15 * 60),
+        Some(v) => match v.parse::<u64>() {
+            Ok(h @ 1..=24) => Duration::from_secs(h * 3600),
+            _ => return Err("--ttl-h: от 1 до 24".into()),
+        },
+    };
+    let token = match flags.0.get("--token-file") {
+        Some(path) => Some(std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?),
+        None => None,
+    };
+    let token = token.as_deref().map(str::trim);
+    match enroll(
+        Path::new(flags.need("--data")?),
+        flags.need("--name")?,
+        ttl,
+        token,
+    )? {
+        Enrolled::Connect(line) => println!("{line}"),
+        Enrolled::OwnToken { server_key } => {
+            println!("Токен принят. Ключ сервера: {server_key}")
+        }
+    }
+    Ok(())
+}
+
+fn serve(flags: &Flags) -> Res<()> {
+    let mut config = Config::new(flags.need("--data")?);
+    if let Some(v) = flags.0.get("--panel") {
+        config.panel = v.parse().map_err(|e| format!("--panel: {e}"))?;
+    }
+    if let Some(v) = flags.0.get("--agents") {
+        config.agents = v.parse().map_err(|e| format!("--agents: {e}"))?;
+    }
+    config.public_node_url = flags.0.get("--public-node-url").cloned();
+    config.public_panel_url = flags.0.get("--public-panel-url").cloned();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let server = start(config).await?;
+            eprintln!(
+                "панель {}, агенты {}",
+                server.panel_addr, server.agents_addr
+            );
+            stop_signal().await;
+            server.stop().await;
+            Ok(())
+        })
+}
+
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}

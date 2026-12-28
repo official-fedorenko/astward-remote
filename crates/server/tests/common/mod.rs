@@ -1,0 +1,409 @@
+//! Сервер в процессе, HTTP-клиент на голом TCP и поддельный агент.
+#![allow(dead_code)]
+
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
+use futures_util::{SinkExt, StreamExt};
+use hmac::{Hmac, Mac};
+use homectl_noise::{generate_keypair, Initiator, Keypair, Session};
+use homectl_proto::{
+    msg::{Done, Status},
+    Control, Frame,
+};
+use homectl_server::{init, start, Config, KdfParams, Running, Timing};
+use serde_json::{json, Value};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+
+pub const PASSWORD: &str = "правильный пароль";
+const WAIT: Duration = Duration::from_secs(10);
+
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new() -> Self {
+        let mut id = [0u8; 8];
+        getrandom::fill(&mut id).unwrap();
+        let name = format!("homectl-test-{}", URL_SAFE_NO_PAD.encode(id));
+        Self(std::env::temp_dir().join(name))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // Windows не удалит базу, пока её поток не закрыл файл.
+        for _ in 0..50 {
+            if !self.0.exists() || std::fs::remove_dir_all(&self.0).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+pub struct Server {
+    // Порядок важен: сервер закрывает базу раньше, чем удаляется каталог.
+    pub run: Running,
+    pub secret: Vec<u8>,
+    pub cookie: String,
+    pub dir: TempDir,
+}
+
+pub fn weak_kdf() -> KdfParams {
+    KdfParams::new(8, 1, 1, None).unwrap()
+}
+
+pub fn quick() -> Timing {
+    Timing {
+        login_delay: Duration::from_millis(300),
+        ..Timing::default()
+    }
+}
+
+pub async fn run_in(dir: &Path, timing: Timing) -> Running {
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    start(Config {
+        panel: any,
+        agents: any,
+        timing,
+        ..Config::new(dir)
+    })
+    .await
+    .unwrap()
+}
+
+impl Server {
+    /// Без входа в панель.
+    pub async fn bare(timing: Timing) -> Self {
+        let dir = TempDir::new();
+        let secret = init(&dir.0, PASSWORD, weak_kdf()).unwrap().totp_secret;
+        Self {
+            run: run_in(&dir.0, timing).await,
+            secret,
+            cookie: String::new(),
+            dir,
+        }
+    }
+
+    pub async fn with(timing: Timing) -> Self {
+        let mut s = Self::bare(timing).await;
+        let r = s.login(PASSWORD, &totp(&s.secret, 0), &[]).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        s.cookie = r.session();
+        s
+    }
+
+    pub async fn new() -> Self {
+        Self::with(quick()).await
+    }
+
+    pub fn origin(&self) -> String {
+        format!("http://{}", self.run.panel_addr)
+    }
+
+    pub async fn login(&self, password: &str, code: &str, extra: &[(&str, &str)]) -> Response {
+        let origin = self.origin();
+        let mut headers = vec![("Origin", origin.as_str())];
+        headers.extend_from_slice(extra);
+        let body = json!({"password": password, "totp": code}).to_string();
+        http(
+            self.run.panel_addr,
+            "POST",
+            "/api/v1/login",
+            &headers,
+            &body,
+        )
+        .await
+    }
+
+    pub async fn api(&self, method: &str, path: &str, body: Value) -> Response {
+        let (origin, cookie) = (self.origin(), format!("hc_session={}", self.cookie));
+        let body = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        http(
+            self.run.panel_addr,
+            method,
+            &format!("/api/v1{path}"),
+            &[("Origin", &origin), ("Cookie", &cookie)],
+            &body,
+        )
+        .await
+    }
+
+    /// Токен регистрации из строки подключения.
+    pub async fn token(&self, name: &str) -> String {
+        let r = self.api("POST", "/enroll", json!({"name": name})).await;
+        assert_eq!(r.status, 201, "{}", r.body);
+        let c = decode_connect(r.body["connect"].as_str().unwrap());
+        assert_eq!(c["e"][0]["k"], self.run.server_key);
+        assert_eq!(
+            c["e"][0]["u"],
+            format!("ws://{}/agent", self.run.agents_addr)
+        );
+        c["t"].as_str().unwrap().to_owned()
+    }
+
+    /// Новая машина, уже на связи.
+    pub async fn machine(&self, name: &str) -> (Agent, Keypair, i64) {
+        let key = generate_keypair().unwrap();
+        let token = self.token(name).await;
+        let mut agent = self.connect(&key).await;
+        assert!(matches!(
+            agent.hello(Some(&token)).await,
+            Control::Welcome(_)
+        ));
+        let id = self.wait_online(name).await;
+        (agent, key, id)
+    }
+
+    pub async fn connect(&self, key: &Keypair) -> Agent {
+        Agent::connect(self.run.agents_addr, &self.run.server_key, key).await
+    }
+
+    pub async fn machines(&self) -> Vec<Value> {
+        let r = self.api("GET", "/machines", Value::Null).await;
+        r.body["machines"].as_array().unwrap().clone()
+    }
+
+    pub async fn wait_online(&self, name: &str) -> i64 {
+        for _ in 0..500 {
+            for m in self.machines().await {
+                if m["name"] == name && m["online"] == true {
+                    return m["id"].as_i64().unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{name} не на связи");
+    }
+
+    pub async fn run_task(&self, machine: i64) -> i64 {
+        let r = self
+            .api(
+                "POST",
+                "/tasks",
+                json!({"machine": machine, "module": "exec", "action": "run", "args": {"cmd": "x"}}),
+            )
+            .await;
+        assert_eq!((r.status, &r.body["state"]), (201, &json!("sent")));
+        r.body["id"].as_i64().unwrap()
+    }
+
+    pub async fn task(&self, id: i64) -> Value {
+        let r = self.api("GET", &format!("/tasks/{id}"), Value::Null).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        r.body
+    }
+
+    pub async fn wait_state(&self, id: i64, state: &str) -> Value {
+        let mut last = Value::Null;
+        for _ in 0..500 {
+            last = self.task(id).await;
+            if last["state"] == state {
+                return last;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("ждали {state}, есть {}", last["state"]);
+    }
+}
+
+pub fn decode_connect(line: &str) -> Value {
+    let body = line.strip_prefix("hc1.").unwrap();
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap()
+}
+
+pub fn totp(secret: &[u8], shift: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret).unwrap();
+    mac.update(&(now / 30 + shift).to_be_bytes());
+    let h = mac.finalize().into_bytes();
+    let at = (h[19] & 15) as usize;
+    let n = u32::from_be_bytes(h[at..at + 4].try_into().unwrap()) & 0x7fff_ffff;
+    format!("{:06}", n % 1_000_000)
+}
+
+pub struct Response {
+    pub status: u16,
+    pub head: String,
+    pub body: Value,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().find_map(|l| {
+            let (k, v) = l.split_once(": ")?;
+            k.eq_ignore_ascii_case(name).then_some(v)
+        })
+    }
+
+    pub fn session(&self) -> String {
+        let cookie = self.header("set-cookie").unwrap();
+        let value = cookie.strip_prefix("hc_session=").unwrap();
+        value.split(';').next().unwrap().to_owned()
+    }
+}
+
+pub async fn http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Response {
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let mut text = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        text += &format!("{k}: {v}\r\n");
+    }
+    text += &format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    // На слишком большое тело сервер отвечает, не дочитав, и запись может сорваться.
+    let _ = tcp.write_all(text.as_bytes()).await;
+    let mut raw = Vec::new();
+    let _ = timeout(WAIT, tcp.read_to_end(&mut raw)).await.unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").expect("нет ответа");
+    Response {
+        status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        head: head.to_owned(),
+        body: serde_json::from_str(body).unwrap_or(Value::Null),
+    }
+}
+
+pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub async fn raw_ws(addr: SocketAddr) -> Ws {
+    connect_async(format!("ws://{addr}/agent")).await.unwrap().0
+}
+
+/// `None`: сервер закрыл соединение.
+pub async fn next_wire(ws: &mut Ws) -> Option<Vec<u8>> {
+    loop {
+        match timeout(WAIT, ws.next()).await.expect("сервер молчит") {
+            Some(Ok(Message::Binary(b))) => return Some(b.to_vec()),
+            Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+pub struct Agent {
+    pub ws: Ws,
+    pub session: Session,
+}
+
+impl Agent {
+    pub async fn connect(addr: SocketAddr, server_key: &str, key: &Keypair) -> Self {
+        let server: [u8; 32] = STANDARD.decode(server_key).unwrap().try_into().unwrap();
+        let mut ws = raw_ws(addr).await;
+        let (noise, first) = Initiator::start(&key.private, &server).unwrap();
+        ws.send(Message::Binary(first.into())).await.unwrap();
+        let reply = next_wire(&mut ws).await.unwrap();
+        Self {
+            ws,
+            session: noise.finish(&reply).unwrap(),
+        }
+    }
+
+    pub async fn hello(&mut self, token: Option<&str>) -> Control {
+        self.hello_proto(token, 1).await
+    }
+
+    pub async fn hello_proto(&mut self, token: Option<&str>, proto: u32) -> Control {
+        self.json(json!({
+            "t": "hello", "proto_min": proto, "proto_max": proto, "agent_version": "0.1.0",
+            "hostname": "test", "os": "linux", "arch": "x86_64", "enroll_token": token,
+            "meta": {"user": "anna"},
+        }))
+        .await;
+        self.recv().await.expect("нет ответа на hello")
+    }
+
+    pub async fn plain(&mut self, plain: &[u8]) {
+        let wire = self.session.encrypt(plain).unwrap();
+        // Сервер мог уже закрыть соединение, это проверит чтение.
+        let _ = self.ws.send(Message::Binary(wire.into())).await;
+    }
+
+    pub async fn json(&mut self, value: Value) {
+        self.plain(
+            &Frame::Control(value.to_string().as_bytes())
+                .encode()
+                .unwrap(),
+        )
+        .await;
+    }
+
+    pub async fn data(&mut self, id: i64, stream: u8, bytes: &[u8]) {
+        let id = id as u64;
+        self.plain(&Frame::Data { id, stream, bytes }.encode().unwrap())
+            .await;
+    }
+
+    pub async fn recv(&mut self) -> Option<Control> {
+        let wire = next_wire(&mut self.ws).await?;
+        let plain = self.session.decrypt(&wire).unwrap();
+        match Frame::decode(&plain).unwrap() {
+            Frame::Control(json) => Some(Control::parse(json).unwrap()),
+            Frame::Data { .. } => panic!("данных от сервера не ждали"),
+        }
+    }
+
+    pub async fn expect_task(&mut self, id: i64) {
+        match self.recv().await {
+            Some(Control::Task(t)) => assert_eq!(t.id, id as u64),
+            other => panic!("ждали задачу, пришло {other:?}"),
+        }
+    }
+
+    pub async fn done(&mut self, id: i64, status: Status) {
+        let done = Done {
+            id: id as u64,
+            status,
+            exit_code: Some(0),
+            result: Value::Null,
+            error: None,
+        };
+        let json = Control::Done(done).to_json().unwrap();
+        self.plain(&Frame::Control(&json).encode().unwrap()).await;
+    }
+
+    /// Соединение живо: сервер отвечает на ping, и до ответа ничего другого не пришло.
+    pub async fn assert_alive(&mut self) {
+        self.json(json!({"t": "ping", "seq": 77})).await;
+        match self.recv().await {
+            Some(Control::Pong(p)) => assert_eq!(p.seq, 77),
+            other => panic!("ждали pong, пришло {other:?}"),
+        }
+    }
+
+    pub async fn assert_closed(&mut self) {
+        if let Some(msg) = self.recv().await {
+            panic!("ждали разрыва, пришло {msg:?}");
+        }
+    }
+}
+
+pub fn reject_code(msg: Control) -> String {
+    match msg {
+        Control::Reject(r) => r.code,
+        other => panic!("ждали reject, пришло {other:?}"),
+    }
+}

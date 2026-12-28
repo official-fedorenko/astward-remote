@@ -9,3 +9,21 @@ homectl-noise.workspace = true
 homectl-manifest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+base64.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio", "ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
+hmac = "0.12"
+sha1 = "0.10"
+subtle = "2"
+# Тот же крейт, что у homectl-noise: открытый ключ из закрытого.
+snow = "0.10"
+
+[dev-dependencies]
+# Уже есть в дереве через axum; тестам нужен клиент.
+tokio-tungstenite = "0.28"
+tokio = { version = "1", features = ["io-util"] }
