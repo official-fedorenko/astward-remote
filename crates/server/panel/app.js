@@ -1362,7 +1362,8 @@ function agentFor(m) {
 
 async function updateAgent(m) {
   const ok = await confirmBox('Обновить агента?', h('p', null, 'Агент на машине ', h('strong', null, bdi(m.name)), ' скачает новую версию и перезапустится: задачи и терминалы на ней прервутся. Если новая версия не выйдет на связь за две минуты, вернётся прежняя.'), 'Обновить', () => api('POST', `/machines/${m.id}/update`));
-  if (ok) toast(`Версия ${clean(ok.version ?? '')} отправлена на машину. Через минуту-другую номер в сведениях сменится.`);
+  if (ok) toast(`Версия ${clean(ok.version ?? '')} отправлена на машину. Результат появится в сведениях о машине.`);
+  if (ok) refresh('machines');
 }
 
 const platform = (target) => {
@@ -1370,6 +1371,26 @@ const platform = (target) => {
   const arch = { x86_64: '64 бит', aarch64: 'ARM64', i686: '32 бит' }[target.split('-')[0]] ?? clean(target.split('-')[0]);
   return `${os}, ${arch}`;
 };
+
+const REFUSED = {
+  busy: 'агент уже занят другим обновлением', bad_signature: 'подпись не подошла: сборка и агент из разных выпусков', bad_manifest: 'сборка не подходит этой машине или её описание повреждено',
+  not_newer: 'на машине такая же версия или новее', too_soon: 'эта сборка недавно не прижилась, повторить можно через 10 минут после неудачи',
+  failed_3_times: 'эта сборка не прижилась три раза, нужна новая версия', download: 'сборка не загрузилась на машину, попробуйте ещё раз',
+  not_available: 'агент запущен без установки, такого обновляют вручную',
+};
+
+/** Чем закончилось последнее обновление; `u` приходит со слов агента. */
+function updateText(u) {
+  const version = clean(u.version ?? '');
+  const why = u.reason && (Object.hasOwn(REFUSED, u.reason) ? REFUSED[u.reason] : clean(u.reason));
+  switch (u.state) {
+    case 'offered': return `Обновление до ${version} отправлено, ждём результата. Агент сначала закончит идущие задачи, потом до двух минут проверяет новую версию.`;
+    case 'refused': return `Обновление до ${version} отклонено${why ? `: ${why}` : ''}.`;
+    case 'failed': return `Версия ${version} не прижилась, машина вернулась к прежней${why ? `: ${why}` : ''}.`;
+    case 'done': return `Обновление до ${version} установлено.`;
+    default: return `Обновление до ${version}: ${clean(u.state)}${why ? `, ${why}` : ''}.`;
+  }
+}
 
 /** Кнопки скачивания агента: по одной на платформу, сервер отдаёт самую новую сборку. */
 function agentLinks(os, signal) {
@@ -2023,11 +2044,22 @@ function infoTab({ id, m, signal }) {
       Object.entries(isObj(x.meta) ? x.meta : {}).map(([k, v]) => k === 'uptime_s' && v !== '' && Number.isFinite(Number(v)) ? row('Работала без перезагрузки', `${Math.floor(v / 86400)} д ${Math.floor(v / 3600) % 24} ч ${Math.floor(v / 60) % 60} мин, к моменту подключения`) : row(Object.hasOwn(META, k) ? META[k] : clean(k), bdi(v))));
   };
   const agent = h('div', { class: 'row' });
-  const drawAgent = () => { const x = machine(id); const next = x && agentFor(x); fill(agent, next && button(`Обновить агента до ${clean(next.version)}`, () => updateAgent(x), 'primary')); };
+  const last = h('p', { class: 'wrap', role: 'status', hidden: true });
+  const drawAgent = () => { const x = machine(id); const next = x && agentFor(x); fill(agent, next && button(`Обновить агента до ${clean(next.version)}`, () => updateAgent(x), 'primary'));
+    const u = isObj(x?.update) ? x.update : null;
+    const mark = JSON.stringify(u);
+    // Без перемен не перерисовываем: программа чтения с экрана повторяла бы строку.
+    if (mark === last.dataset.mark) return;
+    last.dataset.mark = mark;
+    last.hidden = !u;
+    last.classList.toggle('error', u?.state === 'refused' || u?.state === 'failed');
+    fill(last, u && [updateText(u), ' ', h('span', { class: 'muted' }, timeEl(u.at))]);
+  };
   on('machines', () => { draw(); drawAgent(); }, signal);
   on('updates', drawAgent, signal);
   refresh('updates');
   draw();
+  drawAgent();
   const saveInfo = async () => {
     if (!name.value.trim()) throw new Error('Введите имя.');
     await api('PATCH', `/machines/${id}`, { name: name.value.trim(), groups: [...new Set(groups.value.split(',').map((g) => g.trim()).filter(Boolean))] });
@@ -2044,7 +2076,7 @@ function infoTab({ id, m, signal }) {
     if (ok) toast('Агент удаляется. Теперь можно отозвать доступ машины.');
   };
   return [h('form', { class: 'stack narrow', onsubmit(e) { e.preventDefault(); e.target.querySelector('button').click(); } }, field('Название', name), field('Группы', groups, 'Через запятую. Группе можно дать одну команду сразу.'), h('div', { class: 'row' }, button('Сохранить', saveInfo, 'primary'))),
-    h('h2', null, 'Сведения'), h('p', { class: 'muted' }, 'Их сообщает сама машина, сервер их не проверяет.'), facts, agent,
+    h('h2', null, 'Сведения'), h('p', { class: 'muted' }, 'Их сообщает сама машина, сервер их не проверяет.'), facts, last, agent,
     h('h2', null, 'Питание и доступ'), h('div', { class: 'row' }, button('Разбудить', () => wakeUp(machine(id) ?? m)), button('Отозвать доступ', revoke, 'danger'), button('Удалить агента', uninstall, 'danger'))];
 }
 
@@ -2123,7 +2155,7 @@ function taskPage({ signal, params: [id] }) {
 const ACTIONS = {
   login: 'Вход в панель', 'login.failed': 'Неудачный вход', logout: 'Выход из панели', 'enroll.create': 'Выдана строка подключения', 'machine.enroll': 'Машина добавлена',
   'machine.update': 'Машина изменена', 'machine.revoke': 'Доступ машины отозван', 'task.create': 'Задача создана', 'task.finish': 'Задача закончена', 'task.send': 'Задача отправлена на машину', 'task.cancel': 'Задача отменена', 'task.input': 'Файл принят сервером', 'module.upload': 'Модуль загружен на сервер',
-  'agent.upload': 'Сборка агента загружена на сервер', 'machine.update_offer': 'Обновление агента отправлено', 'token.create': 'Токен создан', 'token.delete': 'Токен удалён', 'llm.mode': 'Режим ассистента изменён',
+  'agent.upload': 'Сборка агента загружена на сервер', 'machine.update_offer': 'Обновление агента отправлено', 'machine.update_result': 'Результат обновления агента', 'token.create': 'Токен создан', 'token.delete': 'Токен удалён', 'llm.mode': 'Режим ассистента изменён',
   'llm.stop': 'Стоп: доступ ассистента остановлен', 'llm.decision': 'Ответ на запрос ассистента', 'llm.rule.delete': 'Разрешение «всегда» отозвано', 'llm.grant.delete': 'Разрешение на 15 минут отозвано',
   'admin.reset': 'Пароль и код панели сброшены', 'task.refused': 'Задача ассистента отклонена',
   'script.create': 'Сценарий создан', 'script.update': 'Сценарий изменён', 'script.delete': 'Сценарий удалён',
@@ -2136,7 +2168,7 @@ function auditView({ signal }) {
     load: async (before) => arr((await api('GET', `/audit?limit=100${before ? `&before=${before}` : ''}`, null, { signal })).entries).filter(isObj),
     row(e) {
       const detail = isObj(e.detail) && Object.keys(e.detail).length ? e.detail : null;
-      const line = [h('span', { class: 'grow' }, ACTIONS[e.action] ?? clean(e.action), detail?.module && [' ', h('code', null, `${clean(detail.module)}.${clean(detail.action)}`)], detail?.state && [' ', badge(detail.state, detail.error)]),
+      const line = [h('span', { class: 'grow' }, ACTIONS[e.action] ?? clean(e.action), detail?.module && [' ', h('code', null, `${clean(detail.module)}.${clean(detail.action)}`)], e.action === 'machine.update_result' ? [': ', updateText(detail ?? {})] : detail?.state && [' ', badge(detail.state, detail.error)]),
         h('span', { class: 'muted wrap' }, [e.machine && machineName(e.machine), ACTORS[e.actor] ?? clean(e.actor), e.ip && clean(e.ip)].filter(Boolean).join(', ')), h('span', { class: 'muted' }, timeEl(e.at))];
       return h('li', null, detail || e.task ? h('details', null, h('summary', { class: 'line' }, line), detail && argList(detail), e.task && h('a', { href: `#/tasks/${Number(e.task)}` }, `Задача ${Number(e.task)}`)) : h('div', { class: 'line' }, line));
     },
