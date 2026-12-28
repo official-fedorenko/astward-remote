@@ -2218,7 +2218,7 @@ function stopButton() {
 
 const modeOf = (t, mid) => {
   const x = arr(t.modes).find((r) => isObj(r) && r.machine === mid);
-  return x && !(x.expires_at && x.expires_at < nowS()) ? x : { mode: 'ask' };
+  return x && !(x.expires_at && x.expires_at < nowS()) ? x : { mode: x?.after ?? 'ask' };
 };
 
 function llmView({ signal }) {

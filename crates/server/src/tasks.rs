@@ -13,7 +13,7 @@ use crate::{
     scripts,
     storage::{self, quota_left},
     terminal::{close_if_abandoned, Terminal},
-    util::{clip, lock, log, now, sha256, valid_label},
+    util::{clip, hex, lock, log, now, sha256, valid_label},
     wol, App, Shared,
 };
 use axum::{
@@ -36,6 +36,8 @@ const MAX_TIMEOUT_MS: u64 = 24 * 3600 * 1000;
 /// Вместе с остальными полями сообщение `task` должно поместиться в один кадр.
 const MAX_ARGS: usize = 60 * 1024;
 const MAX_RESULT: usize = 32 * 1024;
+/// Примерный размер строки задачи без аргументов и вывода.
+const ROW_BYTES: usize = 512;
 const KEEP_S: i64 = 30 * 24 * 3600;
 const MAX_TTL_S: i64 = 7 * 24 * 3600;
 /// Столько сервер помнит `request_id`.
@@ -346,11 +348,13 @@ async fn launch(app: Shared, actor: Actor, order: Order, target: Target) -> Resu
             "pending_approval" => app.events.approval(id),
             "queued" => {
                 let terminal = interactive.then(|| Terminal::new(actor.session.clone()));
-                let (a, t) = (app.clone(), terminal.clone());
-                let sent = app.db.call(move |c| queue::send(&a, c, id, t, now()));
+                let t = terminal.clone();
+                let sent = queue::call(&app, move |app, c, at, out| {
+                    queue::send(app, c, id, t, at, out)
+                });
                 // Ошибка базы уже в логе, остальные задачи группы она не останавливает.
-                if let Ok(new) = sent.await {
-                    *state = new;
+                if let Ok((new, sent)) = sent.await {
+                    *state = sent.into_iter().next().map_or(new, |(_, s)| s);
                 }
                 if let (Some(terminal), "sent") = (terminal, state.as_str()) {
                     close_if_abandoned(app.clone(), id as u64, terminal);
@@ -424,6 +428,18 @@ fn record(
                 interactive: false,
                 empty_input: false,
             }));
+        }
+    }
+    let day_over = || {
+        Ok(Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "daily_limit",
+            "суточный предел токена исчерпан, он обновится в 00:00 UTC",
+        )))
+    };
+    if let Some(token) = who.token {
+        if !llm::within_day(c, token, 1, at)? {
+            return day_over();
         }
     }
     let group = matches!(target, Target::Group(_));
@@ -502,6 +518,7 @@ fn record(
                         ..who.audit("task.refused")
                     };
                     db::audit(c, at, audit)?;
+                    llm::spend(c, token, 1, 0, at)?;
                     return Ok(Err(ApiError::new(StatusCode::FORBIDDEN, "denied", why)));
                 }
             }
@@ -554,6 +571,9 @@ fn record(
                 "у токена слишком много незаконченных задач",
             )));
         }
+        if !llm::within_day(c, token, plan.len() as i64, at)? {
+            return day_over();
+        }
     }
     if let Some(input) = &spec.input {
         if quota_left(c, "inputs", limits)? < input.size {
@@ -571,8 +591,8 @@ fn record(
         c.execute(
             "INSERT INTO tasks (machine_id, module, action, args, run_as, timeout_ms, state,
                                 created_by, created_at, token_id, script_id, ttl_s, expires_at,
-                                approval_until, wakes)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                approval_until, wakes, bytes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 p.machine,
                 spec.module,
@@ -589,9 +609,13 @@ fn record(
                 at + ttl_s,
                 (p.state == "pending_approval").then_some(at + APPROVAL_S),
                 p.wakes,
+                (ROW_BYTES + text.len()) as i64,
             ],
         )?;
         let id = c.last_insert_rowid();
+        if let Some(token) = who.token {
+            llm::spend(c, token, 1, ROW_BYTES + text.len(), at)?;
+        }
         if let Some(input) = &spec.input {
             c.execute(
                 "INSERT INTO inputs (task_id, size, sha256, touched_at) VALUES (?, ?, ?, ?)",
@@ -602,7 +626,8 @@ fn record(
             machine: Some(p.machine),
             task: Some(id),
             detail: json!({"module": spec.module, "action": spec.action, "run_as": run_as,
-                           "args": db::audit_args(&text), "wakes": p.wakes, "script": script,
+                           "args": db::audit_args(&text, who.token.is_some()),
+                           "args_sha256": hex(&sha256(text.as_bytes())), "wakes": p.wakes, "script": script,
                            "state": p.state}),
             ..who.audit("task.create")
         };
@@ -785,7 +810,7 @@ pub async fn expire_input(app: &Shared, id: i64) {
 
 /// Итоги, которые база не приняла: без них задача навсегда осталась бы выполняющейся.
 #[derive(Default)]
-pub struct Unsaved(Mutex<Vec<(i64, Outcome)>>);
+pub struct Unsaved(pub Mutex<Vec<(i64, Outcome)>>);
 
 impl Unsaved {
     pub fn has(&self, id: i64) -> bool {
@@ -845,12 +870,16 @@ fn store(
     at: i64,
 ) -> rusqlite::Result<()> {
     let (code, message) = outcome.error.clone().unzip();
-    let machine: Option<i64> = c
+    let more = outcome.result.as_ref().map_or(0, String::len)
+        + message.as_ref().map_or(0, String::len)
+        + output.stdout.data.len()
+        + output.stderr.data.len();
+    let found: Option<(i64, Option<i64>)> = c
         .query_row(
             &format!(
                 "UPDATE tasks SET state = ?, finished_at = ?, exit_code = ?, result = ?,
-                                  error_code = ?, error_message = ?
-                 WHERE id = ? AND state NOT IN {FINAL} RETURNING machine_id"
+                                  error_code = ?, error_message = ?, bytes = bytes + ?
+                 WHERE id = ? AND state NOT IN {FINAL} RETURNING machine_id, token_id"
             ),
             params![
                 outcome.state,
@@ -859,12 +888,13 @@ fn store(
                 outcome.result,
                 code,
                 message,
+                more as i64,
                 id
             ],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(machine) = machine else {
+    let Some((machine, token)) = found else {
         return Ok(());
     };
     for (stream, buf) in [(1, &output.stdout), (2, &output.stderr)] {
@@ -874,6 +904,10 @@ fn store(
                 params![id, stream, buf.data, buf.truncated],
             )?;
         }
+    }
+    if let Some(token) = token {
+        llm::spend(c, token, 0, more, at)?;
+        llm::trim_history(c, token)?;
     }
     db::audit(
         c,
@@ -913,6 +947,7 @@ pub fn purge(c: &Connection, at: i64) -> rusqlite::Result<()> {
         "DELETE FROM requests WHERE created_at <= ?",
         [at - REPEAT_S],
     )?;
+    llm::forget_usage(c, at)?;
     Ok(())
 }
 

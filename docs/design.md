@@ -38,7 +38,8 @@
 
 Публичный ключ подписи вшивается при сборке из переменной `HOMECTL_SIGN_PUBKEY` (base64). Без неё сборка идёт,
 но любая подпись считается неверной. Закрытый ключ агента и токены в логи не пишутся.
-Конфиг агента `config.json`: `endpoints`, `disabled_modules`, `allow_unsigned_modules`, `mdns`, `service_name`, `bin_name`.
+Конфиг агента `config.json`: `endpoints`, `disabled_modules`, `allow_unsigned_modules`, `run_user`, `mdns`.
+Имена `service_name` и `bin_name` лежат в `install.json` рядом с программой (protocol.md, 10а).
 Запись всех файлов состояния: временный файл, fsync, переименование.
 
 ## Сервер
@@ -81,9 +82,9 @@
 
 Точный вид (панель написана под него):
 
-- `GET /approvals`: `{"approvals":[{"id","token","machine","module","action","args","run_as","expires_at","input":{"size","sha256"}}],"rules":[{"id","token","machine","module","action","args","run_as"}],"grants":[{"token","machine","expires_at"}]}`; `token` и `machine` это id, `grants` это действующие «15 минут».
+- `GET /approvals`: `{"approvals":[{"id","token","machine","module","action","args","run_as","expires_at","input":{"size","sha256"},"online","ttl_s"}],"rules":[{"id","token","machine","module","action","args","run_as"}],"grants":[{"token","machine","expires_at"}]}`; `token` и `machine` это id, `grants` это действующие «15 минут». `online`: на связи ли машина-исполнитель (у `core.wol` это сосед, а `machine` та, которую будят); `ttl_s`: сколько задача может ждать её после подтверждения.
 - `DELETE /approvals/rules/{id}` отзывает «всегда»; `DELETE /approvals/grants/{token}/{machine}` отзывает «15 минут».
-- `GET /tokens`: `{"tokens":[{"id","name","machines":[id],"actions":["exec.run"],"modes":[{"machine","mode","expires_at"}]}]}`; нет записи в `modes` значит `ask`. `POST` отвечает `{"id","token"}`. `actions` пустой: никаких, `"*"`: все.
+- `GET /tokens`: `{"tokens":[{"id","name","machines":[id],"actions":["exec.run"],"modes":[{"machine","mode","expires_at","after"}]}]}`; `after` есть только у `full`: режим, который вернётся после срока и после «Стоп»; нет записи в `modes` значит `ask`. `POST` отвечает `{"id","token"}`. `actions` пустой: никаких, `"*"`: все.
 - `PUT .../modes/{machine}`: `ttl_s` только для `full`; `null` бессрочно, без поля 3600.
 - `GET /scripts`: `{"scripts":[{"id","name","module","action","args","run_as","machines":[id]}]}`.
 - `/events`: `{"t","id"}`, `t`: `machine`, `task`, `approval`, `token`, `script`, `module`.
@@ -109,7 +110,17 @@
 ## Агент
 
 - Потоки: соединение (владеет сокетом), на задачу читатель stdout и писатель stdin модуля. Общение через ограниченные каналы.
-- Обновление: см. protocol.md, раздел 9. Отметка о пробном запуске лежит в `update.json`.
+- Обновление (protocol.md, разделы 9 и 13). Автозапуск всегда ведёт на `<bin>`. Новая программа `<bin>.new` испытывается
+  дочерним процессом прежней (`-trial`); прежняя держит блокировку данных и ведёт `update.json`.
+  - Удача: `welcome` за 120 с и 10 с непрерывной связи. Тогда файлы меняются местами: на Linux одним `rename`, на Windows
+    одной транзакцией NTFS, прежняя до перезапуска лежит в `<bin>.old`. Служба перезапускается, когда не останется задач.
+  - Начало испытания тоже ждёт конца идущих задач. Испытание, прерванное три раза (перезагрузкой), считается неудачным.
+  - Между процессами строки: новый пишет `online`, `offline`, `uninstall`, прежний `finish`; закрытый stdin значит «выйти».
+    Эти слова менять нельзя: прежней может быть любая старая версия.
+  - Серверу агент шлёт `error` с кодом `update_refused` (`ref`: `busy`, `bad_signature`, `bad_manifest`, `not_newer`,
+    `too_soon`, `failed_3_times`, `download`, `not_available`) или `update_failed` (`ref`: версия, вернулась прежняя).
+- Задачи установленного агента получают переменную `HOMECTL_TASK_OF` (его каталог данных): `-install` и `-uninstall` при ней
+  отказываются, иначе остановка агента прервала бы и их. Отсоединённые программы (`exec.spawn`) её не получают.
 - Режимы: `-install`, `-uninstall`, `-status`, `-run` (обычная работа в консоли), `-service` (запуск службой).
   Двойной клик без конфига: установка с запросом строки подключения.
 

@@ -351,3 +351,72 @@ async fn sent_before_crash_is_lost_not_repeated() {
     agent.hello(None).await;
     agent.assert_alive().await;
 }
+
+#[tokio::test]
+async fn sent_is_committed_before_sending() {
+    let s = Server::with(Timing {
+        task_grace: Duration::from_millis(300),
+        ..quick()
+    })
+    .await;
+    let (key, m) = offline(&s, "pc").await;
+    let task = id(&s.api("POST", "/tasks", queued(m)).await);
+    // Запись отметки удаётся, а вся транзакция нет: как при сбое питания или полном диске.
+    let db = s.db();
+    db.execute_batch(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (p REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER late AFTER UPDATE OF state ON tasks WHEN new.state = 'sent'
+         BEGIN INSERT INTO child VALUES (1); END",
+    )
+    .unwrap();
+    let mut agent = s.connect(&key).await;
+    agent.hello(None).await;
+    s.wait_online("pc").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    agent.assert_alive().await;
+    assert_eq!(s.task(task).await["state"], "queued");
+    db.execute_batch("DROP TRIGGER late").unwrap();
+    agent.expect_task(task).await;
+    agent.assert_alive().await;
+}
+
+#[tokio::test]
+async fn tokens_leave_room_for_owner() {
+    let s = Server::with(Timing {
+        task_grace: Duration::from_millis(300),
+        ..quick()
+    })
+    .await;
+    let (machine_key, m) = offline(&s, "pc").await;
+    let mut ids = Vec::new();
+    // Предел общий для всех токенов.
+    for _ in 0..2 {
+        let (t, key) = s.new_token(&[m], &["*"]).await;
+        s.mode(t, m, json!({"mode": "full"})).await;
+        for _ in 0..20 {
+            ids.push(id(&s.llm(&key, "POST", "/tasks", queued(m)).await));
+        }
+    }
+    let mut agent = s.connect(&machine_key).await;
+    agent.hello(None).await;
+    for id in &ids[..32] {
+        agent.expect_task(*id).await;
+    }
+    agent.assert_alive().await;
+    assert_eq!(s.task(ids[32]).await["state"], "queued");
+    let (t, key) = s.new_token(&[m], &["*"]).await;
+    s.mode(t, m, json!({"mode": "full"})).await;
+    let now = json!({"machine": m, "module": "exec", "action": "run"});
+    let r = s.llm(&key, "POST", "/tasks", now.clone()).await;
+    let refused = s.task(id(&r)).await;
+    assert_eq!(refused["error"]["code"], "too_many_tasks");
+
+    let mut shell = now;
+    shell["action"] = "shell".into();
+    let r = s.api("POST", "/tasks", shell).await;
+    assert_eq!(r.body["state"], "sent");
+    agent.expect_task(id(&r)).await;
+    agent.done(ids[0], Status::Ok).await;
+    agent.expect_task(ids[32]).await;
+}

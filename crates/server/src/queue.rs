@@ -3,18 +3,22 @@
 //! Всё это выполняется в потоке базы, и отправка агенту тоже. Поэтому «Стоп», подтверждение,
 //! удаление токена и отправка идут строго по одному: право не может исчезнуть между проверкой
 //! и отправкой.
+//!
+//! Отметка `sent` фиксируется раньше, чем задача уходит агенту. Если сервер упадёт между ними,
+//! задача станет `lost`, но не выполнится дважды.
 
 use crate::{
     api::stored_json,
     auth::Actor,
-    db::{self, Audit},
+    db::{self, Audit, DbError},
     hub::Dispatch,
     inputs::Input,
     llm::{self, Verdict},
     machines,
     tasks::{self, Outcome},
     terminal::Terminal,
-    App,
+    util::{lock, log, now},
+    App, Shared,
 };
 use axum::http::StatusCode;
 use homectl_proto::msg::{RunAsWire, TaskMsg};
@@ -26,6 +30,109 @@ use std::sync::Arc;
 pub const APPROVAL_S: i64 = 600;
 /// Задача без `ttl_s` отправляется сразу. Если этого не случилось, помешала ошибка.
 const STALE_S: i64 = 5;
+
+/// Задача с уже записанной отметкой `sent`: уйдёт агенту после фиксации транзакции.
+pub struct Ready {
+    id: i64,
+    machine: i64,
+    message: TaskMsg,
+    input: Option<Input>,
+    terminal: Option<Arc<Terminal>>,
+    waits: bool,
+    llm: bool,
+}
+
+/// Единственный способ отправить задачи: сначала `work` одной транзакцией, затем, если она
+/// записалась, отправка того, что `work` положила в список. Всё без перерыва в потоке базы.
+/// Вместе с ответом возвращает состояния отправленных задач.
+pub async fn call<T: Send + 'static>(
+    app: &Shared,
+    work: impl FnOnce(&App, &Connection, i64, &mut Vec<Ready>) -> rusqlite::Result<T> + Send + 'static,
+) -> Result<(T, Vec<(i64, String)>), DbError> {
+    let a = app.clone();
+    app.db
+        .run(move |conn| {
+            let at = now();
+            let mut ready = Vec::new();
+            let value = db::with_tx(conn, |c| work(&a, c, at, &mut ready))?;
+            Ok((value, deliver(&a, conn, ready, at)))
+        })
+        .await
+}
+
+fn deliver(app: &App, conn: &mut Connection, ready: Vec<Ready>, at: i64) -> Vec<(i64, String)> {
+    let mut states = Vec::new();
+    let mut noted = Vec::new();
+    // Не ушли: `None` вернётся в очередь.
+    let mut back: Vec<(i64, Option<Outcome>)> = Vec::new();
+    for r in ready {
+        let Ready { id, machine, .. } = r;
+        let sent = app
+            .hub
+            .dispatch(machine, r.message, r.input, r.terminal, r.llm);
+        let state = match sent {
+            Dispatch::Sent => {
+                app.events.task(id, "sent");
+                if r.waits || r.llm {
+                    noted.push((id, machine));
+                }
+                "sent"
+            }
+            _ if r.waits => {
+                back.push((id, None));
+                "queued"
+            }
+            no => {
+                let end = refused(no);
+                let state = end.state;
+                back.push((id, Some(end)));
+                state
+            }
+        };
+        states.push((id, state.to_owned()));
+    }
+    if noted.is_empty() && back.is_empty() {
+        return states;
+    }
+    let saved = db::with_tx(conn, |c| {
+        for (id, end) in &back {
+            match end {
+                Some(end) => tasks::close(app, c, *id, end.clone(), at)?,
+                None => {
+                    c.execute("UPDATE tasks SET state = 'queued' WHERE id = ?", [id])?;
+                }
+            }
+        }
+        for (id, machine) in noted {
+            let audit = Audit {
+                actor: "server",
+                action: "task.send",
+                machine: Some(machine),
+                task: Some(id),
+                ..Default::default()
+            };
+            db::audit(c, at, audit)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = saved {
+        log!("после отправки задач: ошибка базы: {e}");
+        // В базе они отправлены, хотя агент их не видел: закроет повторная запись итога.
+        let ends = back
+            .into_iter()
+            .map(|(id, end)| (id, end.unwrap_or_else(offline)));
+        lock(&app.unsaved.0).extend(ends);
+    }
+    states
+}
+
+/// Почему задача без очереди не ушла.
+fn refused(no: Dispatch) -> Outcome {
+    match no {
+        Dispatch::Busy => Outcome::error("too_many_tasks", "у машины слишком много задач"),
+        _ => offline(),
+    }
+}
 
 struct Row {
     machine: i64,
@@ -129,6 +236,7 @@ pub fn input_ready(
     c: &Connection,
     id: i64,
     at: i64,
+    out: &mut Vec<Ready>,
 ) -> rusqlite::Result<Option<String>> {
     let Some(task) = load(c, id)?.filter(|t| t.state == "awaiting_input") else {
         return Ok(None);
@@ -138,16 +246,18 @@ pub fn input_ready(
         Verdict::Ask => ask(app, c, id, at)?,
         Verdict::Deny(why) => tasks::close(app, c, id, denied(why), at)?,
     }
-    send(app, c, id, None, at).map(Some)
+    send(app, c, id, None, at, out).map(Some)
 }
 
-/// Отправляет задачу из очереди, если права целы и машина на связи. Возвращает состояние.
+/// Готовит задачу из очереди к отправке, если права целы и машина на связи. Возвращает
+/// состояние; `sent` уточнит `call`.
 pub fn send(
     app: &App,
     c: &Connection,
     id: i64,
     terminal: Option<Arc<Terminal>>,
     at: i64,
+    out: &mut Vec<Ready>,
 ) -> rusqlite::Result<String> {
     let Some(task) = load(c, id)? else {
         return Ok("lost".into());
@@ -171,7 +281,11 @@ pub fn send(
     if waits && at >= task.expires_at {
         return end(offline());
     }
-    if !app.hub.online().contains(&task.machine) {
+    let llm = task.token.is_some();
+    let same = || out.iter().filter(|r| r.machine == task.machine);
+    let more = (same().count(), same().filter(|r| r.llm).count());
+    let room = app.hub.room(task.machine, llm, more.0, more.1);
+    if room == Dispatch::Offline {
         return if waits {
             Ok(task.state)
         } else {
@@ -189,16 +303,18 @@ pub fn send(
         Verdict::Deny(why) => return end(denied(why)),
     }
 
-    let mark = |state: &str| {
-        c.execute(
-            "UPDATE tasks SET state = ? WHERE id = ?",
-            params![state, id],
-        )
-    };
+    if room == Dispatch::Busy {
+        return if waits {
+            Ok(task.state)
+        } else {
+            end(refused(room))
+        };
+    }
+
     // Без отметки задача из очереди после перезапуска ушла бы второй раз. Задачу без очереди
     // отправляем и так: перезапуск её не повторит.
-    if let Err(e) = mark("sent") {
-        crate::util::log!("задача {id}: отметка об отправке не записана: {e}");
+    if let Err(e) = c.execute("UPDATE tasks SET state = 'sent' WHERE id = ?", [id]) {
+        log!("задача {id}: отметка об отправке не записана: {e}");
         if waits {
             return Ok(task.state);
         }
@@ -225,35 +341,16 @@ pub fn send(
             RunAsWire::User
         },
     };
-    match app.hub.dispatch(task.machine, message, input, terminal) {
-        Dispatch::Sent => {
-            app.events.task(id, "sent");
-            if waits || task.token.is_some() {
-                // Ошибка журнала не должна откатить отметку: задача уже у агента.
-                let _ = db::audit(
-                    c,
-                    at,
-                    Audit {
-                        actor: "server",
-                        action: "task.send",
-                        machine: Some(task.machine),
-                        task: Some(id),
-                        ..Default::default()
-                    },
-                );
-            }
-            Ok("sent".into())
-        }
-        Dispatch::Offline | Dispatch::Busy if waits => {
-            mark("queued")?;
-            Ok("queued".into())
-        }
-        Dispatch::Offline => end(offline()),
-        Dispatch::Busy => end(Outcome::error(
-            "too_many_tasks",
-            "у машины слишком много задач",
-        )),
-    }
+    out.push(Ready {
+        id,
+        machine: task.machine,
+        message,
+        input,
+        terminal,
+        waits,
+        llm,
+    });
+    Ok("sent".into())
 }
 
 fn ids(
@@ -269,16 +366,22 @@ fn ids(
 }
 
 /// Машина вышла на связь.
-pub fn pump(app: &App, c: &Connection, machine: i64, at: i64) -> rusqlite::Result<()> {
+pub fn pump(
+    app: &App,
+    c: &Connection,
+    machine: i64,
+    at: i64,
+    out: &mut Vec<Ready>,
+) -> rusqlite::Result<()> {
     let waiting = "state = 'queued' AND ttl_s > 0 AND machine_id = ?";
     for (id, _) in ids(c, waiting, [machine])? {
-        send(app, c, id, None, at)?;
+        send(app, c, id, None, at, out)?;
     }
     Ok(())
 }
 
 /// Сроки очереди и подтверждений. Заодно уходят задачи, которым не хватило места у машины.
-pub fn tick(app: &App, c: &Connection, at: i64) -> rusqlite::Result<()> {
+pub fn tick(app: &App, c: &Connection, at: i64, out: &mut Vec<Ready>) -> rusqlite::Result<()> {
     let silent = "state = 'pending_approval' AND approval_until <= ?";
     for (id, _) in ids(c, silent, [at])? {
         let end = Outcome::refused("expired", "not_approved", "владелец не ответил вовремя");
@@ -286,7 +389,7 @@ pub fn tick(app: &App, c: &Connection, at: i64) -> rusqlite::Result<()> {
         app.events.approval(id);
     }
     for (id, _) in ids(c, "state = 'queued' AND ttl_s > 0", [])? {
-        send(app, c, id, None, at)?;
+        send(app, c, id, None, at, out)?;
     }
     let stale = "state = 'queued' AND ttl_s = 0 AND expires_at < ?";
     for (id, _) in ids(c, stale, [at - STALE_S])? {
@@ -309,10 +412,17 @@ pub fn pending(c: &Connection, id: i64, at: i64) -> rusqlite::Result<bool> {
 }
 
 /// Решение владельца по запросу, который ещё ждёт.
-pub fn decide(app: &App, c: &Connection, id: i64, allow: bool, at: i64) -> rusqlite::Result<()> {
+pub fn decide(
+    app: &App,
+    c: &Connection,
+    id: i64,
+    allow: bool,
+    at: i64,
+    out: &mut Vec<Ready>,
+) -> rusqlite::Result<()> {
     if allow {
         enqueue(c, id, true, at)?;
-        send(app, c, id, None, at)?;
+        send(app, c, id, None, at, out)?;
     } else {
         tasks::close(app, c, id, denied("владелец отклонил запрос"), at)?;
     }
@@ -321,7 +431,13 @@ pub fn decide(app: &App, c: &Connection, id: i64, allow: bool, at: i64) -> rusql
 }
 
 /// Права токена изменились: ждать должно только то, о чём ещё надо спрашивать.
-pub fn review(app: &App, c: &Connection, token: i64, at: i64) -> rusqlite::Result<()> {
+pub fn review(
+    app: &App,
+    c: &Connection,
+    token: i64,
+    at: i64,
+    out: &mut Vec<Ready>,
+) -> rusqlite::Result<()> {
     let waiting = "token_id = ? AND state IN ('awaiting_input','pending_approval','queued')";
     for (id, state) in ids(c, waiting, [token])? {
         let Some(task) = load(c, id)? else { continue };
@@ -332,7 +448,7 @@ pub fn review(app: &App, c: &Connection, token: i64, at: i64) -> rusqlite::Resul
             Verdict::Deny(why) => tasks::close(app, c, id, denied(why), at)?,
             Verdict::Run if state == "pending_approval" => {
                 enqueue(c, id, false, at)?;
-                send(app, c, id, None, at)?;
+                send(app, c, id, None, at, out)?;
             }
             _ => continue,
         }
@@ -387,7 +503,12 @@ pub fn cancel(
     let Some(task) = load(c, id)? else {
         return Ok(None);
     };
+    let again = app.hub.cancelled(id as u64);
     let (status, state) = match app.hub.cancel(id as u64) {
+        // Повторами токен мог бы раздувать журнал без конца.
+        Some(true) if again && who.token.is_some() => {
+            return Ok(Some((StatusCode::ACCEPTED, task.state)))
+        }
         Some(true) => (StatusCode::ACCEPTED, task.state),
         Some(false) => return Ok(Some((StatusCode::SERVICE_UNAVAILABLE, task.state))),
         None => match task.state.as_str() {

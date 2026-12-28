@@ -35,13 +35,20 @@ async fn approvals(s: &Server) -> Value {
 
 /// Какие задачи агент получил и какие ему велели отменить.
 async fn received(agent: &mut Agent) -> (BTreeSet<u64>, BTreeSet<u64>) {
-    agent.json(json!({"t": "ping", "seq": 5})).await;
     let (mut tasks, mut cancels) = (BTreeSet::new(), BTreeSet::new());
+    agent.json(json!({"t": "ping", "seq": 5})).await;
+    let mut again = true;
     loop {
         match agent.recv().await.expect("соединение закрыто") {
             Control::Task(t) => assert!(tasks.insert(t.id), "задача {} пришла дважды", t.id),
             Control::Cancel(c) => {
                 cancels.insert(c.id);
+            }
+            // Первый ответ мог обогнать команды, которые сервер уже поставил в очередь соединения.
+            Control::Pong(_) if again => {
+                again = false;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                agent.json(json!({"t": "ping", "seq": 6})).await;
             }
             Control::Pong(_) => return (tasks, cancels),
             other => panic!("{other:?}"),
@@ -713,4 +720,210 @@ async fn everything_is_in_the_audit() {
         let secret = &key.as_bytes()[4..];
         assert!(!bytes.windows(secret.len()).any(|w| w == secret));
     }
+}
+
+#[tokio::test]
+async fn daily_limit() {
+    let s = Server::new().await;
+    let (mut agent, _, m) = s.machine("pc").await;
+    let (t, key) = s.new_token(&[m], &["exec.run"]).await;
+    let (_, other) = s.new_token(&[m], &["exec.run"]).await;
+    s.mode(t, m, json!({"mode": "full"})).await;
+    let mut body = run(m, "x");
+    body["request_id"] = "раз".into();
+    let r = s.llm(&key, "POST", "/tasks", body.clone()).await;
+    agent.expect_task(id(&r)).await;
+    // Отказ тоже пишется в журнал, поэтому тоже считается.
+    let mut denied = run(m, "x");
+    denied["action"] = "kill".into();
+    let r = s.llm(&key, "POST", "/tasks", denied.clone()).await;
+    assert_eq!(code(&r), (403, "denied"));
+    let db = s.db();
+    let used = || -> (i64, i64) {
+        let sql = "SELECT tasks, bytes FROM usage WHERE token_id = ?";
+        db.query_row(sql, [t], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    };
+    let (tasks, bytes) = used();
+    assert_eq!(tasks, 2);
+    agent
+        .data(
+            id(&s.llm(&key, "POST", "/tasks", body.clone()).await),
+            1,
+            b"0123456789",
+        )
+        .await;
+    let first = s.llm(&key, "GET", "/tasks", Value::Null).await.body["tasks"][0]["id"]
+        .as_i64()
+        .unwrap();
+    agent.done(first, Status::Ok).await;
+    s.wait_state(first, "ok").await;
+    assert_eq!(used(), (2, bytes + 10), "вывод тоже считается");
+
+    let audited = || -> i64 {
+        let sql = "SELECT count(*) FROM audit";
+        db.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    for (tasks, bytes) in [(3000, 0), (0, 512 << 20)] {
+        db.execute("UPDATE usage SET tasks = ?, bytes = ?", [tasks, bytes])
+            .unwrap();
+        let before = audited();
+        for body in [run(m, "x"), denied.clone()] {
+            let r = s.llm(&key, "POST", "/tasks", body).await;
+            assert_eq!(code(&r), (429, "daily_limit"));
+        }
+        assert_eq!(audited(), before);
+    }
+    let r = s.llm(&key, "POST", "/tasks", body).await;
+    assert_eq!((r.status, id(&r)), (200, first), "повтор ничего не создаёт");
+    let r = s.llm(&other, "POST", "/tasks", run(m, "x")).await;
+    assert_eq!(r.status, 202, "у каждого токена свой предел");
+    agent.expect_task(s.run_task(m).await).await;
+
+    // Последняя задача суток ещё проходит.
+    db.execute("UPDATE usage SET tasks = 2999, bytes = 0", [])
+        .unwrap();
+    let r = s.llm(&key, "POST", "/tasks", run(m, "x")).await;
+    assert_eq!(r.status, 201);
+    db.execute("UPDATE usage SET day = day - 1, tasks = 3000", [])
+        .unwrap();
+    let r = s.llm(&key, "POST", "/tasks", run(m, "x")).await;
+    assert_eq!(r.status, 201, "новые сутки");
+}
+
+#[tokio::test]
+async fn history_of_token_is_bounded() {
+    let s = Server::new().await;
+    let (mut agent, _, m) = s.machine("pc").await;
+    let (t, key) = s.new_token(&[m], &["*"]).await;
+    s.mode(t, m, json!({"mode": "full"})).await;
+    let owners = s.run_task(m).await;
+    agent.expect_task(owners).await;
+    agent.done(owners, Status::Ok).await;
+    s.wait_state(owners, "ok").await;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let task = id(&s.llm(&key, "POST", "/tasks", run(m, "x")).await);
+        agent.expect_task(task).await;
+        ids.push(task);
+    }
+    // Первая ещё идёт, вторая и третья закончены.
+    for task in &ids[1..3] {
+        agent.done(*task, Status::Ok).await;
+        s.wait_state(*task, "ok").await;
+    }
+    let db = s.db();
+    db.execute("UPDATE tasks SET bytes = 100 << 20", [])
+        .unwrap();
+    db.execute("UPDATE tasks SET bytes = 900 << 20 WHERE id = ?", [owners])
+        .unwrap();
+    agent.done(ids[3], Status::Ok).await;
+    s.wait_state(ids[3], "ok").await;
+    let left: Vec<i64> = db
+        .prepare("SELECT id FROM tasks ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(left, [owners, ids[0], ids[2], ids[3]]);
+    let kept: i64 = db
+        .query_row(
+            "SELECT count(*) FROM audit WHERE task_id = ?",
+            [ids[1]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(kept >= 3, "журнал остаётся");
+}
+
+#[tokio::test]
+async fn audit_of_token_is_short() {
+    let s = Server::new().await;
+    let (mut agent, _, m) = s.machine("pc").await;
+    let (t, key) = s.new_token(&[m], &["*"]).await;
+    s.mode(t, m, json!({"mode": "full"})).await;
+    let long = "я".repeat(20_000);
+    let task = id(&s.llm(&key, "POST", "/tasks", run(m, &long)).await);
+    agent.expect_task(task).await;
+    for _ in 0..5 {
+        let path = format!("/tasks/{task}");
+        let r = s.llm(&key, "DELETE", &path, Value::Null).await;
+        assert_eq!(r.status, 202);
+    }
+    let owners = id(&s.api("POST", "/tasks", run(m, &long)).await);
+    let audit = s.api("GET", "/audit", Value::Null).await.body;
+    let of = |action: &str, task: i64| -> Vec<Value> {
+        let all = audit["entries"].as_array().unwrap().iter();
+        all.filter(|e| e["action"] == action && e["task"] == task)
+            .map(|e| e["detail"].clone())
+            .collect()
+    };
+    assert_eq!(of("task.cancel", task).len(), 1);
+    let whole = format!("{{\"cmd\":\"{long}\"}}");
+    for (task, most) in [(task, 512), (owners, 4096)] {
+        let detail = &of("task.create", task)[0];
+        let args = detail["args"].as_str().unwrap();
+        assert!(args.len() <= most && args.len() > most - 8);
+        assert!(whole.starts_with(args));
+        assert_eq!(detail["args_sha256"], sha(whole.as_bytes()));
+    }
+}
+
+#[tokio::test]
+async fn full_gives_way_to_previous_mode() {
+    let s = Server::new().await;
+    let (_agent, _, m) = s.machine("pc").await;
+    let (t, key) = s.new_token(&[m], &["*"]).await;
+    let db = s.db();
+    let expire = || {
+        let n = db
+            .execute("UPDATE modes SET expires_at = 1 WHERE mode = 'full'", [])
+            .unwrap();
+        assert_eq!(n, 1);
+    };
+    let shown = || async {
+        s.api("GET", "/tokens", Value::Null).await.body["tokens"][0]["modes"][0].clone()
+    };
+    for (mode, status) in [("off", 403), ("readonly", 403), ("ask", 202)] {
+        for stop in [false, true] {
+            s.mode(t, m, json!({"mode": mode})).await;
+            // Продление и бессрочный `full` прежний режим не забывают.
+            s.mode(t, m, json!({"mode": "full", "ttl_s": null})).await;
+            s.mode(t, m, json!({"mode": "full"})).await;
+            assert_eq!(shown().await["after"], mode);
+            let r = s.llm(&key, "POST", "/tasks", run(m, "x")).await;
+            assert_eq!(r.status, 201);
+            if stop {
+                s.api("POST", "/llm/stop", Value::Null).await;
+            } else {
+                expire();
+            }
+            let now = json!({"machine": m, "mode": mode, "expires_at": null, "after": null});
+            assert_eq!(shown().await, now);
+            let r = s.llm(&key, "POST", "/tasks", run(m, "x")).await;
+            assert_eq!(r.status, status, "{mode}, stop {stop}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn approval_shows_the_wait() {
+    let s = Server::new().await;
+    let (agent, _, m) = s.machine("pc").await;
+    let (_, key) = s.new_token(&[m], &["*"]).await;
+    let mut body = run(m, "x");
+    body["ttl_s"] = 7200.into();
+    s.llm(&key, "POST", "/tasks", body).await;
+    let one = approvals(&s).await["approvals"][0].clone();
+    assert_eq!(
+        (&one["online"], &one["ttl_s"]),
+        (&json!(true), &json!(7200))
+    );
+    drop(agent);
+    while s.machines().await[0]["online"] == true {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let one = approvals(&s).await["approvals"][0].clone();
+    assert_eq!(one["online"], false);
 }

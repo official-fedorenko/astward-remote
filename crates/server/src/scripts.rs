@@ -159,7 +159,7 @@ async fn save(app: Shared, actor: Actor, id: Option<i64>, s: Script) -> Result<J
             let audit = Audit {
                 detail: json!({"script": id, "name": s.name, "module": s.module,
                                "action": s.action, "run_as": run_as,
-                               "args": db::audit_args(&args), "machines": s.machines}),
+                               "args": db::audit_args(&args, false), "machines": s.machines}),
                 ..actor.audit(if created {
                     "script.create"
                 } else {

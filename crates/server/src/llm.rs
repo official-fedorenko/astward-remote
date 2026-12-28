@@ -7,7 +7,7 @@ use crate::{
     machines, modules, queue, scripts,
     tasks::present,
     util::{lock, now, random_token, sha256, valid_label},
-    Shared,
+    App, Shared,
 };
 use axum::{
     extract::{Path, State},
@@ -29,6 +29,14 @@ const FULL_S: i64 = 3600;
 const MAX_FULL_S: i64 = 366 * 24 * 3600;
 /// Незаконченные задачи одного токена: иначе он завалил бы владельца запросами.
 pub const MAX_OPEN: i64 = 100;
+// Пределы на токен: на том же диске живут журнал и задачи владельца.
+/// Задачи и отказы за сутки (UTC): каждая оставляет строки в вечном журнале.
+const DAY_TASKS: i64 = 3000;
+/// Аргументы, вывод и результаты за сутки.
+const DAY_BYTES: i64 = 512 << 20;
+/// История задач: сверх этого старые удаляются раньше срока.
+const HISTORY: i64 = 256 << 20;
+const DAY_S: i64 = 24 * 3600;
 
 // Хватает на загрузку файла в 2 ГиБ кусками по 4 МиБ через гигабитную сеть.
 const BURST: f64 = 200.0;
@@ -130,12 +138,77 @@ pub enum Verdict {
     Deny(&'static str),
 }
 
+/// `true`: ещё `tasks` задач сегодня можно.
+pub fn within_day(c: &Connection, token: i64, tasks: i64, at: i64) -> rusqlite::Result<bool> {
+    let spent: Option<(i64, i64)> = c
+        .query_row(
+            "SELECT tasks, bytes FROM usage WHERE token_id = ? AND day = ?",
+            [token, at / DAY_S],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (have, bytes) = spent.unwrap_or_default();
+    Ok(have + tasks <= DAY_TASKS && bytes < DAY_BYTES)
+}
+
+pub fn spend(
+    c: &Connection,
+    token: i64,
+    tasks: i64,
+    bytes: usize,
+    at: i64,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO usage (token_id, day, tasks, bytes) VALUES (?, ?, ?, ?)
+         ON CONFLICT DO UPDATE SET tasks = tasks + excluded.tasks, bytes = bytes + excluded.bytes",
+        [token, at / DAY_S, tasks, bytes as i64],
+    )?;
+    Ok(())
+}
+
+pub fn forget_usage(c: &Connection, at: i64) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM usage WHERE day < ?", [at / DAY_S])?;
+    Ok(())
+}
+
+/// Удаляет самые старые законченные задачи токена, если история не помещается в предел.
+pub fn trim_history(c: &Connection, token: i64) -> rusqlite::Result<()> {
+    let total: i64 = c.query_row(
+        "SELECT coalesce(sum(bytes), 0) FROM tasks WHERE token_id = ?",
+        [token],
+        |r| r.get(0),
+    )?;
+    if total > HISTORY {
+        c.execute(
+            &format!(
+                "DELETE FROM tasks WHERE state IN {} AND id IN
+                   (SELECT id FROM (SELECT id, sum(bytes) OVER (ORDER BY id DESC) AS total
+                                    FROM tasks WHERE token_id = ?)
+                    WHERE total > ?)",
+                crate::tasks::FINAL
+            ),
+            [token, HISTORY],
+        )?;
+    }
+    Ok(())
+}
+
+/// Возвращает прежние режимы вместо `full`: истёкших к `at`, а без него всех.
+pub fn end_full(c: &Connection, at: Option<i64>) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE modes SET mode = before, expires_at = NULL
+         WHERE mode = 'full' AND (?1 IS NULL OR expires_at <= ?1)",
+        [at],
+    )?;
+    Ok(())
+}
+
 fn mode_of(c: &Connection, token: i64, machine: i64, at: i64) -> rusqlite::Result<String> {
     let mode = c
         .query_row(
-            "SELECT mode FROM modes WHERE token_id = ? AND machine_id = ?
-             AND (expires_at IS NULL OR expires_at > ?)",
-            [token, machine, at],
+            "SELECT iif(expires_at <= ?, before, mode) FROM modes
+             WHERE token_id = ? AND machine_id = ?",
+            [at, token, machine],
             |r| r.get(0),
         )
         .optional()?;
@@ -206,14 +279,19 @@ pub async fn tokens(State(app): State<Shared>) -> Result<Json, ApiError> {
             for (id, name, actions) in rows {
                 let modes: Vec<Value> = c
                     .prepare(
-                        "SELECT machine_id, mode, expires_at FROM modes WHERE token_id = ?
-                         AND (expires_at IS NULL OR expires_at > ?) ORDER BY machine_id",
+                        "SELECT machine_id, iif(expires_at <= ?1, before, mode),
+                                iif(expires_at <= ?1, NULL, expires_at), before
+                         FROM modes WHERE token_id = ?2 ORDER BY machine_id",
                     )?
-                    .query_map([id, at], |r| {
+                    .query_map([at, id], |r| {
+                        let mode: String = r.get(1)?;
+                        let after: Option<String> =
+                            (mode == "full").then(|| r.get(3)).transpose()?;
                         Ok(json!({
                             "machine": r.get::<_, i64>(0)?,
-                            "mode": r.get::<_, String>(1)?,
+                            "mode": mode,
                             "expires_at": r.get::<_, Option<i64>>(2)?,
+                            "after": after,
                         }))
                     })?
                     .collect::<Result<_, _>>()?;
@@ -292,10 +370,11 @@ pub async fn create_token(
 /// Изменение прав: одной транзакцией вместе с последствиями для задач. `false` значит `404`.
 async fn change(
     app: Shared,
-    work: impl FnOnce(&Shared, &Connection, i64) -> rusqlite::Result<bool> + Send + 'static,
+    work: impl FnOnce(&App, &Connection, i64, &mut Vec<queue::Ready>) -> rusqlite::Result<bool>
+        + Send
+        + 'static,
 ) -> Result<Json, ApiError> {
-    let a = app.clone();
-    if app.db.call(move |c| work(&a, c, now())).await? {
+    if queue::call(&app, work).await?.0 {
         Ok(Json(StatusCode::OK, json!({"ok": true})))
     } else {
         Err(ApiError::not_found())
@@ -308,7 +387,7 @@ pub async fn delete_token(
     Path(id): IdPath,
 ) -> Result<Json, ApiError> {
     let id = parse_id(&id)?;
-    change(app, move |app, c, at| {
+    change(app, move |app, c, at, _| {
         if c.execute("DELETE FROM tokens WHERE id = ?", [id])? == 0 {
             return Ok(false);
         }
@@ -357,14 +436,15 @@ pub async fn set_mode(
     } else {
         None
     };
-    change(app, move |app, c, at| {
+    change(app, move |app, c, at, out| {
         if !machines_of(c, token)?.contains(&machine) {
             return Ok(false);
         }
         let expires = ttl.map(|t| at + t);
         c.execute(
-            "INSERT OR REPLACE INTO modes (token_id, machine_id, mode, expires_at)
-             VALUES (?, ?, ?, ?)",
+            "INSERT INTO modes (token_id, machine_id, mode, expires_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET before = iif(mode = 'full', before, mode),
+                                       mode = excluded.mode, expires_at = excluded.expires_at",
             params![token, machine, mode, expires],
         )?;
         // Явно выбранный режим отменяет и прежние «15 минут».
@@ -378,21 +458,22 @@ pub async fn set_mode(
             ..actor.audit("llm.mode")
         };
         db::audit(c, at, audit)?;
-        queue::review(app, c, token, at)?;
+        queue::review(app, c, token, at, out)?;
         app.events.token(token);
         Ok(true)
     })
     .await
 }
 
-/// «Стоп». Более строгие режимы (`off`, `readonly`) остаются: иначе он дал бы новые права.
+/// «Стоп». Вместо `full` возвращается прежний режим, остальные не меняются: сбросив `off` или
+/// `readonly` в `ask`, он дал бы новые права.
 pub async fn stop(
     State(app): State<Shared>,
     Extension(actor): Extension<Actor>,
 ) -> Result<Json, ApiError> {
-    change(app, move |app, c, at| {
+    change(app, move |app, c, at, _| {
         c.execute("DELETE FROM grants", [])?;
-        c.execute("DELETE FROM modes WHERE mode = 'full'", [])?;
+        end_full(c, None)?;
         let tasks = queue::halt(app, c, None, at)?;
         let audit = Audit {
             detail: json!({"cancelled": tasks}),
@@ -407,14 +488,15 @@ pub async fn stop(
 }
 
 pub async fn approvals(State(app): State<Shared>) -> Result<Json, ApiError> {
+    let online = app.hub.online();
     let body = app
         .db
-        .call(|c| {
+        .call(move |c| {
             let at = now();
             let approvals: Vec<Value> = c
                 .prepare(
                     "SELECT id, token_id, coalesce(wakes, machine_id), module, action, args,
-                            run_as, approval_until, size, sha256
+                            run_as, approval_until, size, sha256, machine_id, ttl_s
                      FROM tasks LEFT JOIN inputs ON task_id = id
                      WHERE state = 'pending_approval' AND approval_until > ? ORDER BY id",
                 )?
@@ -431,6 +513,9 @@ pub async fn approvals(State(app): State<Shared>) -> Result<Json, ApiError> {
                         "run_as": r.get::<_, String>(6)?,
                         "expires_at": r.get::<_, i64>(7)?,
                         "input": size.map(|s| json!({"size": s, "sha256": sha256})),
+                        // Исполнитель: у `core.wol` это сосед, а не та машина, что в `machine`.
+                        "online": online.contains(&r.get(10)?),
+                        "ttl_s": r.get::<_, i64>(11)?,
                     }))
                 })?
                 .collect::<Result<_, _>>()?;
@@ -489,58 +574,54 @@ pub async fn decide(
             "decision: once, always, 15m или deny",
         ));
     }
-    let a = app.clone();
-    let found = app
-        .db
-        .call(move |c| {
-            let at = now();
-            let task: Option<(i64, i64)> = c
-                .query_row(
-                    "SELECT token_id, coalesce(wakes, machine_id) FROM tasks
+    let (found, _) = queue::call(&app, move |app, c, at, out| {
+        let task: Option<(i64, i64)> = c
+            .query_row(
+                "SELECT token_id, coalesce(wakes, machine_id) FROM tasks
                      WHERE id = ? AND token_id IS NOT NULL",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((token, machine)) = task else {
-                return Ok(None);
-            };
-            // Опоздавшее нажатие не должно оставить после себя «всегда».
-            if !queue::pending(c, id, at)? {
-                return Ok(Some(false));
-            }
-            match decision.as_str() {
-                "always" => {
-                    c.execute(
-                        "INSERT OR IGNORE INTO rules
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((token, machine)) = task else {
+            return Ok(None);
+        };
+        // Опоздавшее нажатие не должно оставить после себя «всегда».
+        if !queue::pending(c, id, at)? {
+            return Ok(Some(false));
+        }
+        match decision.as_str() {
+            "always" => {
+                c.execute(
+                    "INSERT OR IGNORE INTO rules
                          (token_id, machine_id, module, action, args, run_as, sha256)
                          SELECT token_id, coalesce(wakes, machine_id), module, action, args,
                                 run_as, coalesce(sha256, '')
                          FROM tasks LEFT JOIN inputs ON task_id = id WHERE id = ?",
-                        [id],
-                    )?;
-                }
-                "15m" => {
-                    c.execute(
-                        "INSERT OR REPLACE INTO grants (token_id, machine_id, expires_at)
-                         VALUES (?, ?, ?)",
-                        [token, machine, at + GRANT_S],
-                    )?;
-                }
-                _ => {}
+                    [id],
+                )?;
             }
-            queue::decide(&a, c, id, decision != "deny", at)?;
-            let audit = Audit {
-                machine: Some(machine),
-                task: Some(id),
-                detail: json!({"token": token, "decision": decision}),
-                ..actor.audit("llm.decision")
-            };
-            db::audit(c, at, audit)?;
-            queue::review(&a, c, token, at)?;
-            Ok(Some(true))
-        })
-        .await?;
+            "15m" => {
+                c.execute(
+                    "INSERT OR REPLACE INTO grants (token_id, machine_id, expires_at)
+                         VALUES (?, ?, ?)",
+                    [token, machine, at + GRANT_S],
+                )?;
+            }
+            _ => {}
+        }
+        queue::decide(app, c, id, decision != "deny", at, out)?;
+        let audit = Audit {
+            machine: Some(machine),
+            task: Some(id),
+            detail: json!({"token": token, "decision": decision}),
+            ..actor.audit("llm.decision")
+        };
+        db::audit(c, at, audit)?;
+        queue::review(app, c, token, at, out)?;
+        Ok(Some(true))
+    })
+    .await?;
     match found {
         Some(true) => Ok(Json(StatusCode::OK, json!({"ok": true}))),
         Some(false) => Err(ApiError::new(
@@ -558,7 +639,7 @@ pub async fn delete_rule(
     Path(id): IdPath,
 ) -> Result<Json, ApiError> {
     let id = parse_id(&id)?;
-    change(app, move |app, c, at| {
+    change(app, move |app, c, at, _| {
         let found: Option<(i64, i64, String, String)> = c
             .query_row(
                 "DELETE FROM rules WHERE id = ? RETURNING token_id, machine_id, module, action",
@@ -587,7 +668,7 @@ pub async fn delete_grant(
     Path((token, machine)): Path<(String, String)>,
 ) -> Result<Json, ApiError> {
     let (token, machine) = (parse_id(&token)?, parse_id(&machine)?);
-    change(app, move |app, c, at| {
+    change(app, move |app, c, at, _| {
         let n = c.execute(
             "DELETE FROM grants WHERE token_id = ? AND machine_id = ?",
             [token, machine],

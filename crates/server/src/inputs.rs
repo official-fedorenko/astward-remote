@@ -275,27 +275,26 @@ async fn check_and_send(app: &Shared, actor: &Actor, id: i64) -> Result<String, 
         .await;
         return Ok("error".into());
     }
-    let (who, a) = (actor.clone(), app.clone());
-    app.db
-        .call(move |c| {
-            c.execute(
-                "UPDATE inputs SET sha256 = ? WHERE task_id = ?",
-                params![sha256, id],
-            )?;
-            let at = now();
-            let state = queue::input_ready(&a, c, id, at)?;
-            if state.is_some() {
-                let audit = Audit {
-                    task: Some(id),
-                    detail: json!({"size": size, "sha256": sha256}),
-                    ..who.audit("task.input")
-                };
-                db::audit(c, at, audit)?;
-            }
-            Ok(state)
-        })
-        .await?
-        .ok_or_else(not_waiting)
+    let who = actor.clone();
+    let (state, sent) = queue::call(app, move |app, c, at, out| {
+        c.execute(
+            "UPDATE inputs SET sha256 = ? WHERE task_id = ?",
+            params![sha256, id],
+        )?;
+        let state = queue::input_ready(app, c, id, at, out)?;
+        if state.is_some() {
+            let audit = Audit {
+                task: Some(id),
+                detail: json!({"size": size, "sha256": sha256}),
+                ..who.audit("task.input")
+            };
+            db::audit(c, at, audit)?;
+        }
+        Ok(state)
+    })
+    .await?;
+    let state = state.ok_or_else(not_waiting)?;
+    Ok(sent.into_iter().next().map_or(state, |(_, s)| s))
 }
 
 /// Готовый входной файл отправленной задачи.

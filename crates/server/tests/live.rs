@@ -270,6 +270,17 @@ async fn wake_on_lan_goes_through_neighbour() {
         .body;
     assert_eq!(hidden["tasks"], json!([]));
 
+    // На подтверждении видно ту, кого будят, а `online` относится к соседу, который это сделает.
+    let mut system = wake.clone();
+    system["run_as"] = "system".into();
+    assert_eq!(s.llm(&key, "POST", "/tasks", system).await.status, 202);
+    let asked = s.api("GET", "/approvals", Value::Null).await.body;
+    let one = &asked["approvals"][0];
+    assert_eq!(
+        (&one["machine"], &one["online"], &one["ttl_s"]),
+        (&json!(sleeping), &json!(true), &json!(0))
+    );
+
     let r = s.api("POST", "/tasks", wake).await;
     assert_eq!(r.status, 201, "{}", r.body);
     let Some(Control::Task(task)) = helper.recv().await else {

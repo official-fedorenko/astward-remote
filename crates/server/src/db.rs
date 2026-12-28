@@ -179,6 +179,22 @@ CREATE TABLE agent_updates (
   added_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 ",
+    // `before`: что действует после срока `full` и после «Стоп».
+    "
+ALTER TABLE modes ADD COLUMN before TEXT NOT NULL DEFAULT 'ask';
+ALTER TABLE tasks ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0;
+UPDATE tasks SET bytes = 512 + length(CAST(args AS BLOB)) + coalesce(length(CAST(result AS BLOB)), 0)
+  + (SELECT coalesce(sum(length(data)), 0) FROM task_output WHERE task_id = id);
+DROP INDEX tasks_token;
+CREATE INDEX tasks_history ON tasks(token_id, id, bytes);
+CREATE TABLE usage (
+  token_id INTEGER NOT NULL,
+  day INTEGER NOT NULL,
+  tasks INTEGER NOT NULL,
+  bytes INTEGER NOT NULL,
+  PRIMARY KEY (token_id, day)
+) WITHOUT ROWID;
+",
 ];
 
 #[derive(Debug)]
@@ -230,9 +246,18 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&Transaction) -> rusqlite::Result<T> + Send + 'static,
     {
+        self.run(move |conn| with_tx(conn, f)).await
+    }
+
+    /// То же для работы, которая сама делится на транзакции.
+    pub async fn run<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
         let (tx, rx) = oneshot::channel();
         let job: Job = Box::new(move |conn| {
-            let result = with_tx(conn, f);
+            let result = f(conn);
             if let Err(e) = &result {
                 log!("ошибка базы: {e}");
             }
@@ -304,10 +329,11 @@ pub fn audit(conn: &Connection, at: i64, a: Audit) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Аргументы для журнала: он хранится бессрочно, поэтому обрезаем.
-pub fn audit_args(args: &str) -> Value {
+/// Аргументы для журнала: он хранится бессрочно, поэтому обрезаем. У токена LLM короче:
+/// размер его журнала не должен зависеть от того, что он шлёт.
+pub fn audit_args(args: &str, llm: bool) -> Value {
     let mut args = args.to_owned();
-    clip(&mut args, 4096);
+    clip(&mut args, if llm { 512 } else { 4096 });
     Value::String(args)
 }
 
@@ -325,6 +351,33 @@ mod tests {
         let conn = migrate(memory()).unwrap();
         conn.pragma_update(None, "user_version", 999).unwrap();
         assert!(matches!(migrate(conn), Err(DbError::TooNew(999))));
+    }
+
+    #[test]
+    fn sizes_and_modes_of_old_base() {
+        let old = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..3] {
+            old.execute_batch(sql).unwrap();
+        }
+        old.execute_batch(
+            "INSERT INTO machines (id, name, public_key, created_at, last_seen, last_ip, hello)
+             VALUES (1, 'pc', x'01', 0, 0, '', '{}');
+             INSERT INTO tasks (id, machine_id, module, action, args, run_as, state, created_by,
+                                created_at, result)
+             VALUES (1, 1, 'exec', 'run', '{}', 'user', 'ok', 'panel', 0, '\"я\"');
+             INSERT INTO task_output VALUES (1, 1, x'0102', 0), (1, 2, x'03', 0);
+             INSERT INTO tokens VALUES (1, 'x', x'01', '[1]', '[]', 0);
+             INSERT INTO modes VALUES (1, 1, 'full', NULL);
+             PRAGMA user_version = 3",
+        )
+        .unwrap();
+        let conn = migrate(old).unwrap();
+        let found: (i64, String) = conn
+            .query_row("SELECT bytes, before FROM tasks, modes", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(found, (512 + 2 + 4 + 3, "ask".into()));
     }
 
     #[test]

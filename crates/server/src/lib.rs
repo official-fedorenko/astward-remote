@@ -273,7 +273,7 @@ async fn housekeeping(app: Shared, stopped: watch::Receiver<bool>) {
                     [at],
                 )?;
                 c.execute("DELETE FROM grants WHERE expires_at <= ?", [at])?;
-                c.execute("DELETE FROM modes WHERE expires_at <= ?", [at])?;
+                llm::end_full(c, Some(at))?;
                 tasks::purge(c, at)
             })
             .await;
@@ -299,7 +299,6 @@ async fn watchdog(app: Shared, stopped: watch::Receiver<bool>) {
         }
         tasks::lose(&app, app.hub.overdue(Instant::now())).await;
         tasks::save_again(&app).await;
-        let a = app.clone();
-        let _ = app.db.call(move |c| queue::tick(&a, c, now())).await;
+        let _ = queue::call(&app, queue::tick).await;
     }
 }

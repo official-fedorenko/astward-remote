@@ -23,6 +23,8 @@ pub const MAX_OUTPUT: usize = 1024 * 1024;
 /// Вывод всех живых задач вместе: сервер работает и на маленьком VPS.
 const MAX_HELD: usize = 64 * 1024 * 1024;
 const MAX_ACTIVE_PER_CONN: usize = 64;
+/// Из них задачи токенов LLM: остальное место всегда есть у владельца.
+const MAX_LLM_PER_CONN: usize = 32;
 /// С запасом на все `credit` всех задач соединения: терять их нельзя.
 const COMMANDS: usize = 1024;
 /// `credit` выдаётся четвертями окна: протокол требует не позже половины.
@@ -58,6 +60,9 @@ struct Conn {
 struct Active {
     conn: u64,
     machine: i64,
+    llm: bool,
+    /// Отмена уже ушла агенту.
+    cancelled: bool,
     running: bool,
     /// Итог уже пишется в базу, новые сообщения об этой задаче игнорируются.
     ending: bool,
@@ -217,6 +222,19 @@ impl Hub {
             .is_some_and(|c| c.tx.try_send(message).is_ok())
     }
 
+    /// Примет ли машина ещё задачу, если перед ней уйдут `more`, из них `more_llm` от токенов.
+    pub fn room(&self, machine: i64, llm: bool, more: usize, more_llm: usize) -> Dispatch {
+        lock(&self.inner).room(machine, llm, more, more_llm)
+    }
+
+    /// Отмену этой задачи агенту уже отправляли.
+    pub fn cancelled(&self, id: u64) -> bool {
+        lock(&self.inner)
+            .active
+            .get(&id)
+            .is_some_and(|t| t.cancelled)
+    }
+
     /// Отправка и учёт под одной блокировкой: иначе задача, попавшая в момент обрыва,
     /// осталась бы без хозяина.
     pub fn dispatch(
@@ -225,15 +243,16 @@ impl Hub {
         task: TaskMsg,
         input: Option<Input>,
         terminal: Option<Arc<Terminal>>,
+        llm: bool,
     ) -> Dispatch {
         let mut h = lock(&self.inner);
-        let conn = h.conns.get(&machine).filter(|c| c.full);
-        let Some((conn, tx)) = conn.map(|c| (c.id, c.tx.clone())) else {
+        match h.room(machine, llm, 0, 0) {
+            Dispatch::Sent => {}
+            no => return no,
+        }
+        let Some((conn, tx)) = h.conns.get(&machine).map(|c| (c.id, c.tx.clone())) else {
             return Dispatch::Offline;
         };
-        if h.active.values().filter(|t| t.conn == conn).count() >= MAX_ACTIVE_PER_CONN {
-            return Dispatch::Busy;
-        }
         let id = task.id;
         let limit = task.timeout_ms.map(Duration::from_millis);
         match tx.try_send(Control::Task(task)) {
@@ -246,6 +265,8 @@ impl Hub {
             Active {
                 conn,
                 machine,
+                llm,
+                cancelled: false,
                 running: false,
                 ending: false,
                 artifact: false,
@@ -400,6 +421,23 @@ impl Hub {
 }
 
 impl Inner {
+    /// `Sent`: место есть.
+    fn room(&self, machine: i64, llm: bool, more: usize, more_llm: usize) -> Dispatch {
+        let Some(conn) = self.conns.get(&machine).filter(|c| c.full) else {
+            return Dispatch::Offline;
+        };
+        let (mut all, mut of_llm) = (more, more_llm);
+        for t in self.active.values().filter(|t| t.conn == conn.id) {
+            all += 1;
+            of_llm += usize::from(t.llm);
+        }
+        if all >= MAX_ACTIVE_PER_CONN || (llm && of_llm >= MAX_LLM_PER_CONN) {
+            Dispatch::Busy
+        } else {
+            Dispatch::Sent
+        }
+    }
+
     /// Чужая, закрытая и неизвестная задача неразличимы: `None`.
     fn own(&mut self, conn: u64, id: u64) -> Option<&mut Active> {
         self.active
@@ -415,7 +453,9 @@ impl Inner {
             .filter(|c| c.id == task.conn)?;
         let until = Instant::now() + grace;
         task.overdue = Some(task.overdue.map_or(until, |at| at.min(until)));
-        Some(conn.tx.try_send(Control::Cancel(Id { id })).is_ok())
+        let sent = conn.tx.try_send(Control::Cancel(Id { id })).is_ok();
+        task.cancelled |= sent;
+        Some(sent)
     }
 }
 
@@ -461,7 +501,7 @@ mod tests {
             timeout_ms: Some(1000),
             run_as: RunAsWire::User,
         };
-        hub.dispatch(machine, task, None, None)
+        hub.dispatch(machine, task, None, None, false)
     }
 
     #[test]

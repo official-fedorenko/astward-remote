@@ -1,6 +1,9 @@
 //! Файлы на диске сервера: только под внутренними именами, с квотой и сроком хранения.
 
-use crate::{util::log, App, Res};
+use crate::{
+    util::{hex, log},
+    App, Res,
+};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::{
@@ -168,7 +171,7 @@ pub fn hash_prefix(path: &Path, len: u64) -> io::Result<String> {
     if io::copy(&mut file, &mut hash)? != len {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex(&hash.finalize()))
 }
 
 pub fn valid_sha256(s: &str) -> bool {

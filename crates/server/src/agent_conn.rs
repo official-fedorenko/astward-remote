@@ -208,11 +208,10 @@ async fn serve(app: &Shared, ready: Ready) {
         let (out, wires) = mpsc::channel(OUT_QUEUE);
         let mut writer = tokio::spawn(write_all(sink, wires, app.timing.dead_after));
         if full {
-            let a = app.clone();
-            let _ = app
-                .db
-                .call(move |c| queue::pump(&a, c, machine, now()))
-                .await;
+            let _ = queue::call(app, move |app, c, at, out| {
+                queue::pump(app, c, machine, at, out)
+            })
+            .await;
         }
         let mut link = Link {
             app,
