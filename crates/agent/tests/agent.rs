@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use homectl_proto::{
-    msg::{ErrorMsg, ModuleName, Status},
+    msg::{ErrorMsg, ModuleInfo, ModuleName, Status, UpdateGet},
     Control, INITIAL_WINDOW,
 };
 use serde_json::{json, Value};
@@ -220,7 +220,7 @@ fn refused_tasks() {
         (1, "test", "echo", "denied_by_local_policy"),
         (2, "off", "echo", "denied_by_local_policy"),
         (3, "none", "x", "unknown_module"),
-        (4, "core", "wol", "unknown_action"),
+        (4, "core", "zzz", "unknown_action"),
     ] {
         p.start(id, module, action, Value::Null, Some(1000));
         assert_eq!(p.finish(id).error(), code);
@@ -338,4 +338,284 @@ fn protocol_errors() {
     p.frame(&homectl_proto::Frame::Control(bad).encode().unwrap());
     while p.try_recv().is_some() {}
     s.welcome();
+}
+
+fn install(p: &mut Peer, id: u64, manifest: &str) {
+    let args = json!({"manifest": manifest, "signature": null});
+    p.task(id, "core", "module_install", args, Some(60_000));
+}
+
+fn update_get(p: &mut Peer) -> UpdateGet {
+    match p.recv() {
+        Msg::Control(Control::UpdateGet(m)) => m,
+        m => panic!("{m:?}"),
+    }
+}
+
+/// Отдаёт файл, соблюдая окно.
+fn serve(p: &mut Peer, bytes: &[u8]) {
+    let get = update_get(p);
+    assert_eq!(get.sha256, homectl_manifest::sha256_hex(bytes));
+    assert!(get.id >= homectl_proto::frame::AGENT_ID_BASE);
+    let mut window = INITIAL_WINDOW as usize;
+    for part in bytes.chunks(32 * 1024) {
+        while window < part.len() {
+            match p.recv() {
+                Msg::Control(Control::Credit(c)) => {
+                    assert_eq!((c.id, c.stream), (get.id, 3));
+                    window += c.bytes as usize;
+                }
+                m => panic!("{m:?}"),
+            }
+        }
+        p.file(get.id, part);
+        window -= part.len();
+    }
+    p.update_end(get.id);
+}
+
+/// `modules` приходит до `done`; лишние `credit` за хвост файла пропускаются.
+fn modules(p: &mut Peer) -> Vec<ModuleInfo> {
+    loop {
+        match p.recv() {
+            Msg::Control(Control::Credit(_)) => {}
+            Msg::Control(Control::Modules(m)) => return m.modules,
+            m => panic!("{m:?}"),
+        }
+    }
+}
+
+fn versions(p: &mut Peer) -> Vec<(String, String)> {
+    modules(p)
+        .into_iter()
+        .map(|m| (m.name, m.version))
+        .collect()
+}
+
+fn pair(name: &str, version: &str) -> (String, String) {
+    (name.into(), version.into())
+}
+
+#[test]
+fn modules_are_installed_replaced_and_removed_without_restart() {
+    let (_s, dir, _a, mut p) = setup();
+    let bytes = std::fs::read(testmod()).unwrap();
+    assert!(bytes.len() > 2 * INITIAL_WINDOW as usize);
+
+    install(
+        &mut p,
+        1,
+        &common::manifest("extra", "1.0.0", &bytes, ACTIONS),
+    );
+    serve(&mut p, &bytes);
+    let both = [pair("extra", "1.0.0"), pair("test", "0.1.0")];
+    assert_eq!(versions(&mut p), both);
+    assert_eq!(p.finish(1).done().result["changed"], true);
+    p.task(2, "extra", "flood", json!({"bytes": 5}), Some(60_000));
+    assert_eq!(p.finish(2).streams[&1], body(5));
+
+    // Та же версия второй раз не скачивается, старая не ставится.
+    install(
+        &mut p,
+        3,
+        &common::manifest("extra", "1.0.0", &bytes, ACTIONS),
+    );
+    assert_eq!(p.finish(3).done().result["changed"], false);
+    install(
+        &mut p,
+        4,
+        &common::manifest("extra", "0.9.0", &bytes, ACTIONS),
+    );
+    assert_eq!(p.finish(4).error(), "bad_args");
+
+    // Другой бинарник: к концу файла просто дописан байт.
+    let mut newer = bytes.clone();
+    newer.push(0);
+    let text = common::manifest("extra", "1.1.0", &newer, ACTIONS);
+    install(&mut p, 5, &text);
+    serve(&mut p, &newer);
+    assert_eq!(versions(&mut p)[0], pair("extra", "1.1.0"));
+    assert_eq!(p.finish(5).done().status, Status::Ok);
+    p.send(Control::ModuleDescribe(ModuleName {
+        name: "extra".into(),
+    }));
+    let Msg::Control(Control::ModuleManifest(m)) = p.recv() else {
+        panic!()
+    };
+    assert_eq!(m.manifest, text);
+    p.task(6, "extra", "flood", json!({"bytes": 5}), Some(60_000));
+    p.finish(6);
+
+    p.task(
+        7,
+        "core",
+        "module_remove",
+        json!({"name": "extra"}),
+        Some(60_000),
+    );
+    assert_eq!(versions(&mut p), [pair("test", "0.1.0")]);
+    assert_eq!(p.finish(7).done().status, Status::Ok);
+    p.start(8, "extra", "flood", json!({"bytes": 5}), Some(60_000));
+    assert_eq!(p.finish(8).error(), "unknown_module");
+    for (id, name) in [(9, "extra"), (10, "../x")] {
+        p.task(
+            id,
+            "core",
+            "module_remove",
+            json!({"name": name}),
+            Some(60_000),
+        );
+        assert_eq!(p.finish(id).done().status, Status::Error);
+    }
+    assert_eq!(entries(&dir), ["test"]);
+}
+
+fn entries(dir: &TempDir) -> Vec<String> {
+    let list = std::fs::read_dir(dir.0.join("modules")).unwrap();
+    let mut names: Vec<_> = list
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn failed_install_changes_nothing() {
+    let (s, dir, _a, mut p) = setup();
+    let bytes = std::fs::read(testmod()).unwrap();
+    let text = common::manifest("test", "2.0.0", &bytes, ACTIONS);
+    let sent = |p: &mut Peer, id: u64| {
+        let f = p.finish(id);
+        assert_eq!((f.done().status, f.error()), (Status::Error, "internal"));
+    };
+    // Файла на сервере нет.
+    install(&mut p, 1, &text);
+    let id = update_get(&mut p).id;
+    p.update_end(id);
+    sent(&mut p, 1);
+    // Обрезан, подменён, длиннее обещанного.
+    let mut other = bytes.clone();
+    other[0] ^= 1;
+    let small = common::manifest("test", "2.0.0", b"1234", ACTIONS);
+    for (id, manifest, part) in [
+        (2, &small, &b"123"[..]),
+        (3, &small, b"4321"),
+        (4, &small, b"12345"),
+    ] {
+        install(&mut p, id, manifest);
+        let get = update_get(&mut p).id;
+        p.file(get, part);
+        p.update_end(get);
+        sent(&mut p, id);
+    }
+    // Отмена посередине.
+    install(&mut p, 5, &text);
+    let get = update_get(&mut p).id;
+    p.file(get, &bytes[..1000]);
+    p.cancel(5);
+    assert_eq!(p.finish(5).done().status, Status::Cancelled);
+    // Обрыв посередине.
+    install(&mut p, 6, &text);
+    let get = update_get(&mut p).id;
+    p.file(get, &bytes[..1000]);
+    p.drop_connection();
+    let (mut p, hello) = s.welcome();
+    assert_eq!(hello.modules[0].version, "0.1.0");
+    p.task(7, "test", "flood", json!({"bytes": 5}), Some(60_000));
+    assert_eq!(p.finish(7).streams[&1], body(5));
+    let until = Instant::now() + Duration::from_secs(5);
+    while entries(&dir) != ["test"] {
+        assert!(Instant::now() < until, "{:?}", entries(&dir));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn busy_module_is_replaced_or_refused() {
+    let (_s, _d, _a, mut p) = setup();
+    p.task(1, "test", "echo", Value::Null, Some(60_000));
+    p.data(1, b"x");
+    assert_eq!(p.recv(), Msg::Data(1, 1, b"x".to_vec()));
+    p.task(
+        2,
+        "core",
+        "module_remove",
+        json!({"name": "test"}),
+        Some(60_000),
+    );
+    if cfg!(windows) {
+        // Windows не даёт переименовать каталог работающей программы.
+        assert_eq!(p.finish(2).error(), "module_busy");
+    } else {
+        assert!(versions(&mut p).is_empty());
+        assert_eq!(p.finish(2).done().status, Status::Ok);
+    }
+    p.data(1, b"y");
+    assert_eq!(p.recv(), Msg::Data(1, 1, b"y".to_vec()));
+}
+
+#[test]
+fn install_obeys_local_policy() {
+    let server = Server::new();
+    let dir = TempDir::new();
+    dir.config(json!({"endpoints": [server.endpoint(0)], "disabled_modules": ["off", "core.wol"]}));
+    let _agent = TestAgent::start(&dir);
+    let (mut p, _) = server.welcome();
+    for (id, name) in [(1, "off"), (2, "extra")] {
+        install(&mut p, id, &common::manifest(name, "1.0.0", b"x", ACTIONS));
+        assert_eq!(p.finish(id).error(), "denied_by_local_policy");
+    }
+    p.start(
+        3,
+        "core",
+        "wol",
+        json!({"mac": "02:00:00:00:00:01"}),
+        Some(1000),
+    );
+    assert_eq!(p.finish(3).error(), "denied_by_local_policy");
+}
+
+#[test]
+fn interrupted_replace_is_rolled_back_at_start() {
+    let server = Server::new();
+    let dir = dir(&server);
+    let modules = dir.0.join("modules");
+    std::fs::rename(modules.join("test"), modules.join(".old-test")).unwrap();
+    std::fs::create_dir(modules.join(".new-test")).unwrap();
+    let _agent = TestAgent::start(&dir);
+    let (_p, hello) = server.welcome();
+    assert_eq!(hello.modules.len(), 1);
+    assert_eq!(entries(&dir), ["test"]);
+}
+
+#[test]
+fn wol_checks_arguments() {
+    let (_s, _d, _a, mut p) = setup();
+    let mac = "02:00:00:00:00:01";
+    for (id, args) in [
+        (1, json!({"mac": "xx"})),
+        (2, json!({"mac": mac, "broadcast": "8.8.8.8"})),
+        (3, json!({"mac": mac, "broadcast": 5})),
+    ] {
+        p.task(id, "core", "wol", args, Some(60_000));
+        assert_eq!(p.finish(id).error(), "bad_args");
+    }
+}
+
+#[test]
+fn silent_interactive_task_is_closed() {
+    let server = Server::new();
+    let dir = dir(&server);
+    let _agent = TestAgent::with_idle(&dir, Duration::from_millis(1500));
+    let (mut p, _) = server.welcome();
+    p.task(1, "test", "echo", Value::Null, None);
+    let start = Instant::now();
+    // Ввод отодвигает срок.
+    for _ in 0..4 {
+        p.data(1, b"x");
+        assert_eq!(p.recv(), Msg::Data(1, 1, b"x".to_vec()));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(p.finish(1).done().status, Status::Timeout);
+    assert!(start.elapsed() > Duration::from_secs(3));
 }

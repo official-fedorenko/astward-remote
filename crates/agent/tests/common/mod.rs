@@ -133,6 +133,16 @@ impl Peer {
         self.send(Control::Eof(Eof { id, stream: 0 }));
     }
 
+    /// Данные передачи, начатой агентом.
+    pub fn file(&mut self, id: u64, bytes: &[u8]) {
+        let stream = 3;
+        self.frame(&Frame::Data { id, stream, bytes }.encode().unwrap());
+    }
+
+    pub fn update_end(&mut self, id: u64) {
+        self.send(Control::UpdateEnd(Id { id }));
+    }
+
     pub fn cancel(&mut self, id: u64) {
         self.send(Control::Cancel(Id { id }));
     }
@@ -267,6 +277,17 @@ impl Finished {
     }
 }
 
+/// Манифест без подписи для бинарника этой платформы.
+pub fn manifest(name: &str, version: &str, binary: &[u8], actions: &[&str]) -> String {
+    let actions: Vec<Value> = actions.iter().map(|a| json!({"name": a})).collect();
+    let v = json!({
+        "component": "module", "name": name, "version": version, "api": 1,
+        "target": homectl_manifest::host_target(), "size": binary.len(),
+        "sha256": homectl_manifest::sha256_hex(binary), "actions": actions,
+    });
+    v.to_string()
+}
+
 /// Временный каталог данных, удаляется в конце.
 pub struct TempDir(pub PathBuf);
 
@@ -289,15 +310,8 @@ impl TempDir {
         let dir = self.0.join("modules").join(name);
         fs::create_dir_all(&dir).unwrap();
         let bytes = fs::read(binary).unwrap();
-        let actions: Vec<Value> = actions.iter().map(|a| json!({"name": a})).collect();
-        let target = homectl_manifest::host_target();
-        let manifest = json!({
-            "component": "module", "name": name, "version": "0.1.0", "api": 1,
-            "target": target, "size": bytes.len(),
-            "sha256": homectl_manifest::sha256_hex(&bytes),
-            "actions": actions,
-        });
-        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        let manifest = manifest(name, "0.1.0", &bytes, actions);
+        fs::write(dir.join("manifest.json"), manifest).unwrap();
         // copy, а не write: на Linux нужен бит запуска.
         let to = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         fs::copy(binary, to).unwrap();
@@ -335,8 +349,13 @@ pub struct TestAgent {
 
 impl TestAgent {
     pub fn start(dir: &TempDir) -> Self {
+        Self::with_idle(dir, Duration::from_secs(1800))
+    }
+
+    pub fn with_idle(dir: &TempDir, idle: Duration) -> Self {
         let mut agent = Agent::new(Data::open(dir.0.clone()).unwrap()).unwrap();
         agent.backoff_min = Duration::from_millis(20);
+        agent.idle_limit = idle;
         let stopper = agent.stopper();
         let thread = Some(std::thread::spawn(move || agent.run()));
         Self { stopper, thread }

@@ -15,6 +15,8 @@
 //! Закрытый stdin означает, что агента больше нет: это то же самое, что отмена.
 
 pub mod line;
+#[cfg(target_os = "linux")]
+pub mod session;
 
 pub use line::{MAX_DATA, MAX_LINE, MAX_RESULT};
 pub use serde_json::{json, Value};

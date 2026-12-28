@@ -8,7 +8,9 @@ use crate::{
     net::{self, Notifier},
     session::{self, random_up_to},
     state::{Config, Data, Status},
-    sysinfo, VERSION,
+    sysinfo,
+    transfer::Transfers,
+    VERSION,
 };
 use homectl_proto::{
     msg::{Hello, Reject},
@@ -35,9 +37,12 @@ pub struct Agent {
     key: [u8; 32],
     registry: Registry,
     notifier: Arc<Notifier>,
+    transfers: Arc<Transfers>,
     stop: Arc<AtomicBool>,
     /// Первая пауза переподключения; тесты её уменьшают.
     pub backoff_min: Duration,
+    /// Интерактивная задача без ввода и вывода; тесты уменьшают.
+    pub idle_limit: Duration,
 }
 
 /// Останавливает агента из другого потока.
@@ -65,15 +70,18 @@ impl Agent {
         config.endpoints.sort_by_key(|e| e.priority);
         let key = data.key()?;
         let notifier = Arc::new(Notifier::new()?);
-        let registry = Registry::load(&data.modules(), &config, &notifier);
+        let transfers = Arc::new(Transfers::new(notifier.clone()));
+        let registry = Registry::load(data.modules(), &config, &notifier, &transfers);
         Ok(Self {
             data,
             config,
             key,
             registry,
             notifier,
+            transfers,
             stop: Arc::default(),
             backoff_min: Duration::from_secs(1),
+            idle_limit: Duration::from_secs(30 * 60),
         })
     }
 
@@ -157,6 +165,9 @@ impl Agent {
             Ok(l) => l,
             Err(e) => return Attempt::Failed(e),
         };
+        // На просьбы прошлого соединения ответа не будет. Убирать их до `hello`:
+        // изменение списка модулей после него должно дойти отдельным `modules`.
+        self.transfers.take();
         match link.greet(self.hello(), HANDSHAKE) {
             Ok(Greeting::Welcome(_)) => {}
             Ok(Greeting::Reject(r)) => {
@@ -173,7 +184,13 @@ impl Agent {
         log!("{}: на связи", ep.url);
         self.status("online", ep, String::new());
         let since = Instant::now();
-        let end = session::run(link, &self.registry, &self.stop);
+        let end = session::run(
+            link,
+            &self.registry,
+            &self.transfers,
+            self.idle_limit,
+            &self.stop,
+        );
         let reason = end
             .err()
             .unwrap_or_else(|| io::Error::other("агент остановлен"));

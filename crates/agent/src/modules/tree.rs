@@ -1,5 +1,7 @@
 //! Дерево процессов модуля: Job Object на Windows, группа процессов на Linux.
 
+#[cfg(unix)]
+use homectl_module_sdk::session;
 use std::{
     io,
     process::{Child, Command},
@@ -85,8 +87,11 @@ impl Tree {
 
     fn kill_locked(&self, reaped: bool) {
         if !reaped {
+            // Искать до убийства: потом терминал уже не связать с модулем.
+            let terminals = session::terminals_of(self.pgid);
             // SAFETY: группа создана нами, её лидер ещё не собран, номер не переиспользован.
             unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+            terminals.into_iter().for_each(session::destroy);
         }
     }
 

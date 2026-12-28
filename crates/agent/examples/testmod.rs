@@ -53,8 +53,8 @@ fn main() {
             Ok(Done::code(0))
         }
         "stderr" => {
-            let line = [b'e'; 1023];
-            for _ in 0..1024 {
+            let line = [b'e'; 63];
+            for _ in 0..16 * 1024 {
                 let mut e = std::io::stderr();
                 e.write_all(&line)?;
                 e.write_all(b"\n")?;

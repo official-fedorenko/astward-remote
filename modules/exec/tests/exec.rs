@@ -15,7 +15,7 @@ fn setup() -> (Server, TempDir, TestAgent, Peer) {
     let server = Server::new();
     let dir = TempDir::new();
     dir.config(json!({"endpoints": [server.endpoint(0)], "allow_unsigned_modules": true}));
-    dir.install("exec", &built("exec"), &["run", "spawn"]);
+    dir.install("exec", &built("exec"), &["run", "spawn", "shell"]);
     let agent = TestAgent::start(&dir);
     let (peer, _) = server.welcome();
     (server, dir, agent, peer)
@@ -176,5 +176,161 @@ fn spawned_process_outlives_task_and_connection() {
         assert!(Instant::now() < until, "процесс не дожил");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert_dies(pid);
+}
+
+/// Терминал: копит вывод и ждёт в нём строку.
+struct Screen<'a> {
+    p: &'a mut Peer,
+    text: String,
+    /// Весь вывод, для поиска pid.
+    seen: String,
+}
+
+impl Screen<'_> {
+    fn open(p: &mut Peer) -> Screen<'_> {
+        let args = json!({"cols": 90, "rows": 30, "env": {"HC_TEST": "знач"}});
+        p.task(1, "exec", "shell", args, None);
+        Screen {
+            p,
+            text: String::new(),
+            seen: String::new(),
+        }
+    }
+
+    fn wait(&mut self, what: &str) {
+        let mut tail = Vec::new();
+        while !self.text.contains(what) {
+            match self.p.recv() {
+                Msg::Data(1, 1, b) => {
+                    self.p.credit(1, 1, b.len() as u64);
+                    tail.extend(b);
+                    // Символ мог попасть на границу кусков.
+                    let good = match std::str::from_utf8(&tail) {
+                        Ok(t) => t.len(),
+                        Err(e) => e.valid_up_to(),
+                    };
+                    let rest = tail.split_off(good);
+                    self.text.push_str(&String::from_utf8(tail).unwrap());
+                    tail = rest;
+                }
+                m => panic!("{m:?}, ждали {what:?}, было {:?}", self.text),
+            }
+        }
+        self.text.clear();
+    }
+
+    fn enter(&mut self, line: &str) {
+        self.p.data(1, format!("{line}\r").as_bytes());
+    }
+}
+
+/// Команда, чей вывод не совпадает с её же эхом на экране.
+fn joined(a: &str, b: &str) -> String {
+    if cfg!(windows) {
+        format!("Write-Output ('{a}' + '{b}')")
+    } else {
+        format!("echo '{a}''{b}'")
+    }
+}
+
+#[test]
+fn shell_is_interactive() {
+    let (_s, _d, _a, mut p) = setup();
+    let mut t = Screen::open(&mut p);
+    t.enter(&joined("при", "вет €"));
+    t.wait("привет €");
+    let (env, size) = if cfg!(windows) {
+        (
+            "('<' + $env:HC_TEST + '>')",
+            "('w=' + [Console]::WindowWidth + ';')",
+        )
+    } else {
+        (
+            "echo \"<$HC_TEST>\"",
+            "echo w=$(stty size | cut -d' ' -f2)';'",
+        )
+    };
+    t.enter(env);
+    t.wait("<знач>");
+    t.enter(size);
+    t.wait("w=90;");
+    let data = json!({"cols": 71, "rows": 20});
+    t.p.send(homectl_proto::Control::Event(homectl_proto::msg::Event {
+        id: 1,
+        name: "resize".into(),
+        data,
+    }));
+    std::thread::sleep(Duration::from_millis(300));
+    t.enter(size);
+    t.wait("w=71;");
+    t.enter("exit 5");
+    let f = p.finish(1);
+    assert_eq!((f.done().status, f.done().exit_code), (Status::Ok, Some(5)));
+    assert_eq!(f.eofs, [1]);
+}
+
+/// Запускает в терминале долгую фоновую программу и узнаёт её pid.
+fn background(t: &mut Screen) -> u32 {
+    let cmd = if cfg!(windows) {
+        "$p = Start-Process ping -ArgumentList '-n 60 127.0.0.1' -NoNewWindow -PassThru; \
+         ('pid' + '=' + $p.Id + ';')"
+    } else {
+        "nohup sleep 60 >/dev/null 2>&1 & echo 'pid'\"=$!;\""
+    };
+    t.enter(cmd);
+    loop {
+        let Msg::Data(1, 1, b) = t.p.recv() else {
+            panic!()
+        };
+        t.p.credit(1, 1, b.len() as u64);
+        t.seen.push_str(&String::from_utf8_lossy(&b));
+        let Some((_, rest)) = t.seen.split_once("pid=") else {
+            continue;
+        };
+        if let Some((pid, _)) = rest.split_once(';') {
+            if let Ok(pid) = pid.parse() {
+                return pid;
+            }
+        }
+    }
+}
+
+#[test]
+fn closing_the_terminal_ends_the_whole_session() {
+    let (s, _d, _a, mut p) = setup();
+    let pid = background(&mut Screen::open(&mut p));
+    assert!(alive(pid));
+    p.cancel(1);
+    assert_eq!(p.finish(1).done().status, Status::Cancelled);
+    assert_dies(pid);
+
+    let pid = background(&mut Screen::open(&mut p));
+    p.drop_connection();
+    assert_dies(pid);
+
+    let (mut p, _) = s.welcome();
+    let mut t = Screen::open(&mut p);
+    let pid = background(&mut t);
+    t.enter("exit");
+    assert_eq!(p.finish(1).done().status, Status::Ok);
+    assert_dies(pid);
+    for bad in [json!({}), json!({"cols": 0, "rows": 5})] {
+        p.task(2, "exec", "shell", bad, None);
+        assert_eq!(p.finish(2).error(), "bad_args");
+    }
+}
+
+/// Модуль завис: терминал вне его группы процессов, и убрать его должен агент.
+#[cfg(unix)]
+#[test]
+fn agent_kills_the_terminal_of_a_hung_module() {
+    let (_s, _d, _a, mut p) = setup();
+    let mut t = Screen::open(&mut p);
+    let pid = background(&mut t);
+    t.enter(&format!("kill -STOP $PPID; {}", joined("сто", "ит")));
+    std::thread::sleep(Duration::from_millis(500));
+    p.cancel(1);
+    assert_eq!(p.finish(1).done().status, Status::Cancelled);
     assert_dies(pid);
 }

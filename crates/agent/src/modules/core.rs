@@ -1,10 +1,59 @@
-//! Встроенный модуль. Действия (`wol`, `module_install`...) появятся на этапе 4.
+//! Встроенный модуль `core` (docs/protocol.md, раздел 8).
 
-use super::fail;
+use super::{fail, spawn, store, wol, Shared};
+use crate::log;
 use homectl_proto::{Module, ModuleEvent, Task, TaskError, TaskHandle};
-use std::sync::mpsc::SyncSender;
+use serde_json::Value;
+use std::{
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::SyncSender,
+        Arc,
+    },
+};
 
-pub struct Core;
+pub struct Core(Arc<Shared>);
+
+impl Core {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self(shared)
+    }
+}
+
+type Action = fn(&Shared, &Value, &Cancelled) -> Result<Value, TaskError>;
+
+#[derive(Clone, Default)]
+pub struct Cancelled(Arc<AtomicBool>);
+
+impl Cancelled {
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Входа у действий ядра нет, есть только отмена.
+struct Handle(Cancelled);
+
+impl TaskHandle for Handle {
+    fn input(&mut self, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+    fn close_input(&mut self) {}
+    fn credit(&mut self, _: u8, _: u64) {}
+    fn event(&mut self, _: &str, _: &str) -> io::Result<()> {
+        Ok(())
+    }
+    fn cancel(&mut self) {
+        self.0 .0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 impl Module for Core {
     fn name(&self) -> &str {
@@ -14,11 +63,28 @@ impl Module for Core {
     fn start(
         &self,
         task: Task,
-        _out: SyncSender<ModuleEvent>,
+        out: SyncSender<ModuleEvent>,
     ) -> Result<Box<dyn TaskHandle>, TaskError> {
-        Err(fail(
-            "unknown_action",
-            format!("core.{}", crate::log::clean(&task.action, 64)),
-        ))
+        let action: Action = match task.action.as_str() {
+            "module_install" => store::install,
+            "module_remove" => store::remove,
+            "wol" => wol::wake,
+            other => {
+                let name = log::clean(other, 64);
+                return Err(fail("unknown_action", format!("core.{name}")));
+            }
+        };
+        let args: Value = serde_json::from_str(&task.args_json)
+            .map_err(|_| fail("bad_args", "args не разобраны"))?;
+        let cancelled = Cancelled::default();
+        let (shared, flag, id) = (self.0.clone(), cancelled.clone(), task.id);
+        spawn("core", move || {
+            let result = action(&shared, &args, &flag);
+            let result = result.map(|v| (0, (!v.is_null()).then(|| v.to_string())));
+            let _ = out.send(ModuleEvent::Done { id, result });
+            shared.notifier.wake();
+        })
+        .map_err(|e| fail("internal", e.to_string()))?;
+        Ok(Box::new(Handle(cancelled)))
     }
 }

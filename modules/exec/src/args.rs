@@ -7,8 +7,14 @@ use std::{path::PathBuf, process::Command};
 #[derive(Debug)]
 pub struct Args {
     cmd: String,
-    cwd: Option<PathBuf>,
-    env: Vec<(String, String)>,
+    place: Place,
+}
+
+/// Где и с каким окружением запускать.
+#[derive(Debug)]
+pub struct Place {
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
 }
 
 impl Args {
@@ -22,6 +28,24 @@ impl Args {
             // cmd.exe молча выполнил бы только первую строку.
             return Err(Fail::bad_args("cmd на Windows должен быть одной строкой"));
         }
+        Ok(Self {
+            cmd: cmd.to_owned(),
+            place: Place::parse(v)?,
+        })
+    }
+
+    pub fn command(&self) -> Command {
+        let mut c = platform::shell(&self.cmd);
+        c.envs(self.place.env.iter().map(|(k, v)| (k, v)));
+        if let Some(d) = &self.place.cwd {
+            c.current_dir(d);
+        }
+        c
+    }
+}
+
+impl Place {
+    pub fn parse(v: &Value) -> Result<Self, Fail> {
         let cwd = match text(v, "cwd")? {
             Some(d) if !d.is_empty() => {
                 let d = PathBuf::from(d);
@@ -48,21 +72,19 @@ impl Args {
             }
             Some(_) => return Err(Fail::bad_args("env должен быть словарём строк")),
         }
-        Ok(Self {
-            cmd: cmd.to_owned(),
-            cwd,
-            env,
-        })
+        Ok(Self { cwd, env })
     }
+}
 
-    pub fn command(&self) -> Command {
-        let mut c = platform::shell(&self.cmd);
-        c.envs(self.env.iter().map(|(k, v)| (k, v)));
-        if let Some(d) = &self.cwd {
-            c.current_dir(d);
-        }
-        c
-    }
+/// Размер терминала: `cols` и `rows`, как в `args`, так и в событии `resize`.
+pub fn size(v: &Value) -> Result<(u16, u16), Fail> {
+    let get = |name: &str| {
+        let n = v.get(name).and_then(Value::as_u64);
+        n.filter(|n| (1..=1000).contains(n))
+            .map(|n| n as u16)
+            .ok_or_else(|| Fail::bad_args(format!("неверный {name}")))
+    };
+    Ok((get("cols")?, get("rows")?))
 }
 
 fn text<'a>(v: &'a Value, name: &str) -> Result<Option<&'a str>, Fail> {
@@ -94,6 +116,14 @@ mod tests {
         ] {
             let e = Args::parse(&bad).unwrap_err();
             assert_eq!(e.code, "bad_args", "{bad}");
+        }
+        assert_eq!(size(&json!({"cols": 80, "rows": 24})).ok(), Some((80, 24)));
+        for bad in [
+            json!({"cols": 80}),
+            json!({"cols": 0, "rows": 1}),
+            json!({"cols": 80, "rows": 1001}),
+        ] {
+            assert_eq!(size(&bad).unwrap_err().code, "bad_args");
         }
         let two_lines = Args::parse(&json!({"cmd": "echo a\necho b"}));
         assert_eq!(two_lines.is_ok(), platform::MULTILINE);

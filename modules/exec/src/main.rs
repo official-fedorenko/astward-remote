@@ -1,7 +1,11 @@
-//! Модуль `exec`: команды оболочки (docs/protocol.md, раздел 7). `shell` появится на этапе 3.
+//! Модуль `exec`: команды оболочки (docs/protocol.md, раздел 7).
 
 mod args;
 mod platform;
+#[cfg_attr(windows, path = "pty_windows.rs")]
+#[cfg_attr(unix, path = "pty_unix.rs")]
+mod pty;
+mod shell;
 mod text;
 
 use args::Args;
@@ -31,6 +35,7 @@ fn main() {
     run(|task, inputs, out| match task.action.as_str() {
         "run" => run_command(&task, inputs, out),
         "spawn" => spawn_detached(&task),
+        "shell" => shell::shell(&task, inputs, out),
         other => Err(Fail::unknown_action(other)),
     })
 }

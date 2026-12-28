@@ -9,6 +9,7 @@ pub mod runner;
 pub mod session;
 pub mod state;
 pub mod sysinfo;
+pub mod transfer;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

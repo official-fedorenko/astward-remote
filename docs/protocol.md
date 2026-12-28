@@ -412,7 +412,7 @@ pub enum ModuleEvent {
 
 **Задачи в API**
 
-- Сервер добавляет свои коды ошибок: `too_many_tasks` (больше 64 активных на машину), `bad_result`, `not_supported`, `output_lost`, `bad_artifact`, `artifact_quota`, `bad_sha256`, `quota` (HTTP 507), `no_build`, `bad_module`, `version_exists`, `no_neighbour`, `already_online`, `no_terminal`, `not_awaiting_input`, `bad_offset`.
+- Сервер добавляет свои коды ошибок: `too_many_tasks` (больше 64 активных на машину), `bad_result`, `not_supported`, `output_lost`, `bad_artifact`, `artifact_quota`, `bad_sha256`, `quota` (HTTP 507), `no_build`, `bad_module`, `version_exists`, `no_neighbour`, `already_online`, `no_terminal`, `module_busy` (файл модуля занят идущей задачей, только Windows), `not_awaiting_input`, `bad_offset`.
 - Вытесненная вкладка терминала закрывается с кодом WebSocket 4001. Вывод терминала сервер не хранит.
 - `machine` в `core.wol` это спящая машина, `args` пустые; задача числится за соседом, который шлёт пакет.
 - `POST /tasks` отвечает `201 {"id","state"}`; `DELETE` отвечает `202`, если отмена ушла агенту, и `200` с состоянием, если задача закончена.

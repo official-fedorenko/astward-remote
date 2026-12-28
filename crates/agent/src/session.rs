@@ -5,11 +5,13 @@ use crate::{
     link::{Link, Message},
     log,
     modules::Registry,
+    transfer::{Ask, Part, Transfers},
 };
 use homectl_proto::{
-    frame::{AGENT_ID_BASE, STREAM_STDIN},
+    frame::{AGENT_ID_BASE, STREAM_RESULT, STREAM_STDIN},
     msg::{
-        Credit, Done, Eof, ErrorBody, Event, Id, ModuleManifest, RunAsWire, Seq, Status, TaskMsg,
+        Credit, Done, Eof, ErrorBody, Event, Id, ModuleManifest, Modules, RunAsWire, Seq, Status,
+        TaskMsg, UpdateGet,
     },
     Control, ModuleEvent, RunAs, Task, TaskError, TaskHandle, DEAD_AFTER_S, HEARTBEAT_MAX_S,
     HEARTBEAT_MIN_S, INITIAL_WINDOW,
@@ -20,7 +22,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{sync_channel, Receiver, SyncSender},
+        mpsc::{sync_channel, Receiver, Sender, SyncSender},
     },
     time::{Duration, Instant},
 };
@@ -31,8 +33,42 @@ const QUEUE: usize = 16;
 /// Вход кредитуется кусками: `credit` на каждое нажатие клавиши не нужен.
 const CREDIT_STEP: u64 = INITIAL_WINDOW / 4;
 const KILL_AFTER: Duration = Duration::from_secs(2);
-const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
 const MAX_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Окно на приём: сколько получено и ещё не возвращено серверу через `credit`.
+#[derive(Default)]
+struct Inflow {
+    unacked: u64,
+    /// Из них уже обработано.
+    consumed: u64,
+}
+
+impl Inflow {
+    fn received(&mut self, n: usize) -> io::Result<()> {
+        self.unacked += n as u64;
+        if self.unacked > INITIAL_WINDOW {
+            return Err(invalid("сервер превысил окно"));
+        }
+        Ok(())
+    }
+
+    /// Сколько пора вернуть.
+    fn consumed(&mut self, n: u64) -> Option<u64> {
+        self.consumed += n;
+        if self.consumed < CREDIT_STEP {
+            return None;
+        }
+        let bytes = std::mem::take(&mut self.consumed);
+        self.unacked = self.unacked.saturating_sub(bytes);
+        Some(bytes)
+    }
+}
+
+/// Файл, который агент скачивает с сервера.
+struct Incoming {
+    to: Sender<Part>,
+    flow: Inflow,
+}
 
 struct Active {
     /// Сброс убивает дерево процессов.
@@ -41,18 +77,15 @@ struct Active {
     /// Есть только у интерактивной задачи (`timeout_ms: null`).
     idle_since: Option<Instant>,
     stopping: Option<(Status, Instant)>,
-    /// Получено и ещё не возвращено серверу через `credit`.
-    unacked: u64,
-    /// Из них уже записано модулю.
-    consumed: u64,
+    flow: Inflow,
     input_closed: bool,
 }
 
 impl Active {
-    fn next_deadline(&self) -> Option<Instant> {
+    fn next_deadline(&self, idle_limit: Duration) -> Option<Instant> {
         match self.stopping {
             Some((_, at)) => Some(at),
-            None => self.deadline.or(self.idle_since.map(|t| t + IDLE_LIMIT)),
+            None => self.deadline.or(self.idle_since.map(|t| t + idle_limit)),
         }
     }
 
@@ -73,17 +106,29 @@ impl Active {
 struct Run<'a> {
     link: Link,
     registry: &'a Registry,
+    transfers: &'a Transfers,
+    idle_limit: Duration,
     tasks: HashMap<u64, Active>,
+    incoming: HashMap<u64, Incoming>,
     tx: SyncSender<ModuleEvent>,
 }
 
 /// Работает до обрыва связи или `stop`. На выходе все задачи остановлены.
-pub fn run(link: Link, registry: &Registry, stop: &AtomicBool) -> io::Result<()> {
+pub fn run(
+    link: Link,
+    registry: &Registry,
+    transfers: &Transfers,
+    idle_limit: Duration,
+    stop: &AtomicBool,
+) -> io::Result<()> {
     let (tx, rx) = sync_channel(QUEUE);
     let mut run = Run {
         link,
         registry,
+        transfers,
+        idle_limit,
         tasks: HashMap::new(),
+        incoming: HashMap::new(),
         tx,
     };
     let result = run.main_loop(&rx, stop);
@@ -99,7 +144,12 @@ impl Run<'_> {
         while !stop.load(Ordering::Relaxed) {
             let mut busy = false;
             // По одному событию между чтениями сокета: отмена не ждёт конца вывода.
-            if let Ok(ev) = rx.try_recv() {
+            // Просьбы раньше события: `modules` должно уйти до `done` установки.
+            let ev = rx.try_recv();
+            for ask in self.transfers.take() {
+                self.ask(ask)?;
+            }
+            if let Ok(ev) = ev {
                 self.module_event(ev)?;
                 busy = true;
             }
@@ -119,7 +169,9 @@ impl Run<'_> {
             }
             let mut wake_at = ping_at.min(dead_at);
             for t in self.tasks.values() {
-                wake_at = t.next_deadline().map_or(wake_at, |d| wake_at.min(d));
+                wake_at = t
+                    .next_deadline(self.idle_limit)
+                    .map_or(wake_at, |d| wake_at.min(d));
             }
             let mut wait = wake_at.saturating_duration_since(now);
             if busy {
@@ -144,7 +196,7 @@ impl Run<'_> {
         let now = Instant::now();
         let mut kill = Vec::new();
         for (&id, t) in &mut self.tasks {
-            if t.next_deadline().is_some_and(|d| now >= d) {
+            if t.next_deadline(self.idle_limit).is_some_and(|d| now >= d) {
                 match t.stopping {
                     Some((status, _)) => kill.push((id, status)),
                     None => t.stop(Status::Timeout),
@@ -199,7 +251,12 @@ impl Run<'_> {
                 });
                 return self.link.control(&msg);
             }
-            // Обновление агента и доставка модулей: этап 4.
+            Control::UpdateEnd(Id { id }) => {
+                if let Some(t) = self.incoming.remove(&id) {
+                    let _ = t.to.send(Part::End);
+                }
+            }
+            // Обновление агента: этап 4.
             Control::UpdateOffer(_) => return self.link.error("unsupported", "update_offer"),
             Control::Error(e) => {
                 let (code, r) = (log::clean(&e.code, 64), log::clean(&e.reference, 64));
@@ -248,8 +305,7 @@ impl Run<'_> {
                 deadline: timeout.map(|d| now + d.min(MAX_TIMEOUT)),
                 idle_since: timeout.is_none().then_some(now),
                 stopping: None,
-                unacked: 0,
-                consumed: 0,
+                flow: Inflow::default(),
                 input_closed: false,
             },
         );
@@ -257,6 +313,18 @@ impl Run<'_> {
     }
 
     fn input(&mut self, id: u64, stream: u8, bytes: &[u8]) -> io::Result<()> {
+        if id >= AGENT_ID_BASE && stream == STREAM_RESULT {
+            // Передача могла уже закончиться отказом.
+            let Some(t) = self.incoming.get_mut(&id) else {
+                return Ok(());
+            };
+            t.flow.received(bytes.len())?;
+            if t.to.send(Part::Data(bytes.to_vec())).is_err() {
+                // Рабочий поток бросил передачу; окно не возвращается, и она замрёт.
+                self.incoming.remove(&id);
+            }
+            return Ok(());
+        }
         if stream != STREAM_STDIN {
             return Err(invalid("сервер прислал данные не в тот поток"));
         }
@@ -266,10 +334,7 @@ impl Run<'_> {
         };
         t.touch();
         let n = bytes.len() as u64;
-        t.unacked += n;
-        if t.unacked > INITIAL_WINDOW {
-            return Err(invalid("сервер превысил окно"));
-        }
+        t.flow.received(bytes.len())?;
         if t.input_closed || t.handle.input(bytes).is_err() {
             // Модуль вход больше не читает; окно всё равно надо вернуть.
             return self.consumed(id, n);
@@ -281,17 +346,37 @@ impl Run<'_> {
         let Some(t) = self.tasks.get_mut(&id) else {
             return Ok(());
         };
-        t.consumed += bytes;
-        if t.consumed < CREDIT_STEP {
-            return Ok(());
+        match t.flow.consumed(bytes) {
+            Some(bytes) => self.credit(id, STREAM_STDIN, bytes),
+            None => Ok(()),
         }
-        let bytes = std::mem::take(&mut t.consumed);
-        t.unacked = t.unacked.saturating_sub(bytes);
-        self.link.control(&Control::Credit(Credit {
-            id,
-            stream: STREAM_STDIN,
-            bytes,
-        }))
+    }
+
+    fn credit(&mut self, id: u64, stream: u8, bytes: u64) -> io::Result<()> {
+        self.link
+            .control(&Control::Credit(Credit { id, stream, bytes }))
+    }
+
+    fn ask(&mut self, ask: Ask) -> io::Result<()> {
+        match ask {
+            Ask::Get { id, sha256, to } => {
+                let flow = Inflow::default();
+                self.incoming.insert(id, Incoming { to, flow });
+                self.link
+                    .control(&Control::UpdateGet(UpdateGet { id, sha256 }))
+            }
+            Ask::Consumed { id, bytes } => {
+                let due = self.incoming.get_mut(&id);
+                match due.and_then(|t| t.flow.consumed(bytes)) {
+                    Some(bytes) => self.credit(id, STREAM_RESULT, bytes),
+                    None => Ok(()),
+                }
+            }
+            Ask::Modules => {
+                let modules = self.registry.infos();
+                self.link.control(&Control::Modules(Modules { modules }))
+            }
+        }
     }
 
     fn module_event(&mut self, ev: ModuleEvent) -> io::Result<()> {

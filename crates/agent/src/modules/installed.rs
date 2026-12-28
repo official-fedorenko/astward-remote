@@ -39,6 +39,29 @@ fn manifest_error(e: Error) -> io::Error {
     invalid(e.to_string())
 }
 
+pub fn binary_name(module: &str) -> String {
+    format!("{module}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Манифест и верна ли его подпись. Можно ли запускать неподписанный, решает вызывающий.
+pub fn open_manifest(
+    text: &str,
+    signature: Option<&str>,
+    name: &str,
+) -> io::Result<(Manifest, bool)> {
+    if let Some(s) = signature {
+        match Manifest::open(text.as_bytes(), s, Component::Module, name) {
+            Ok(m) => return Ok((m, true)),
+            // Равносильно отсутствию подписи: `.sig` мог бы удалить и сам автор подмены.
+            Err(e @ (Error::NoKey | Error::BadSignature)) => {
+                log!("модуль {name} считается неподписанным: {e}");
+            }
+            Err(e) => return Err(manifest_error(e)),
+        }
+    }
+    Ok((unsigned(text, name)?, false))
+}
+
 impl Installed {
     pub fn open(dir: &Path, name: &str) -> io::Result<Self> {
         let text = read_small(&dir.join("manifest.json"))?;
@@ -47,22 +70,7 @@ impl Installed {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let signed = match &signature {
-            Some(s) => match Manifest::open(text.as_bytes(), s, Component::Module, name) {
-                Ok(m) => Some(m),
-                // Равносильно отсутствию подписи: `.sig` мог бы удалить и сам автор подмены.
-                Err(e @ (Error::NoKey | Error::BadSignature)) => {
-                    log!("модуль {name} считается неподписанным: {e}");
-                    None
-                }
-                Err(e) => return Err(manifest_error(e)),
-            },
-            None => None,
-        };
-        let (manifest, signed) = match signed {
-            Some(m) => (m, true),
-            None => (unsigned(&text, name)?, false),
-        };
+        let (manifest, signed) = open_manifest(&text, signature.as_deref(), name)?;
         manifest
             .check_target(host_target())
             .map_err(manifest_error)?;
@@ -71,11 +79,15 @@ impl Installed {
             signed,
             text,
             signature,
-            binary: dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+            binary: dir.join(binary_name(name)),
             dir: dir.to_owned(),
         };
-        installed.verified()?;
+        installed.check()?;
         Ok(installed)
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        self.verified().map(drop)
     }
 
     /// Сверяет бинарник и отдаёт открытый файл. На Windows, пока он открыт, файл нельзя

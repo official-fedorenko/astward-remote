@@ -1,6 +1,6 @@
 //! Запуск внешнего модуля: процесс, протокол stdin/stdout и окна (docs/plugins.md).
 
-use super::{fail, installed::Installed, tree::Tree};
+use super::{fail, installed::Installed, spawn, tree::Tree};
 use crate::{log, net::Notifier};
 use homectl_module_sdk::{
     line::{data_line, decode_data, read_line},
@@ -19,7 +19,6 @@ use std::{
         mpsc::{sync_channel, SyncSender},
         Arc, Condvar, Mutex, MutexGuard,
     },
-    thread,
     time::Duration,
 };
 
@@ -238,12 +237,6 @@ impl Module for External {
         .map_err(|e| fail("internal", e.to_string()))?;
         Ok(Box::new(Handle(shared)))
     }
-}
-
-/// `thread::spawn` паникует, если поток создать нельзя.
-fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
-    let b = thread::Builder::new().name(name.into());
-    b.stack_size(256 * 1024).spawn(f).map(drop)
 }
 
 type Outcome = Result<(i32, Option<String>), TaskError>;
