@@ -131,7 +131,7 @@ impl Drop for Inputs {
 }
 
 /// Столько же, сколько окно сервера: лишнее остаётся в канале, и агент это видит.
-const MAX_QUEUE: usize = 256 * 1024;
+const MAX_QUEUE: usize = 128 * 1024;
 
 #[derive(Default)]
 struct Queue {
@@ -396,6 +396,10 @@ fn read_inputs(mut r: impl BufRead, mut buf: Vec<u8>, to: &Queue, cancel: Cancel
         }
     }
 }
+
+/// Переменная окружения задач: каталог данных установленного агента, который их запустил.
+/// По ней `-install` и `-uninstall` узнают, что остановка агента прервёт и их.
+pub const TASK_OF: &str = "HOMECTL_TASK_OF";
 
 /// Иначе процессы, запущенные модулем, унаследуют каналы агента и будут держать их открытыми.
 #[cfg(windows)]

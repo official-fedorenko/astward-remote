@@ -4,13 +4,14 @@ use crate::{
     endpoint::{self, Endpoint},
     link::{Greeting, Link},
     log,
-    modules::{After, Registry},
+    modules::{After, Leaver, Registry},
     net::{self, Notifier},
-    session::{self, random_up_to},
+    place::Place,
+    session::{self, random_up_to, Work},
     state::{Config, Data, Status},
     sysinfo,
     transfer::Transfers,
-    VERSION,
+    update::{self, Updater},
 };
 use homectl_proto::{
     msg::{Hello, Reject},
@@ -40,7 +41,8 @@ pub struct Agent {
     registry: Registry,
     notifier: Arc<Notifier>,
     transfers: Arc<Transfers>,
-    stop: Arc<AtomicBool>,
+    stop: Stopper,
+    updater: Option<Arc<Updater>>,
     last_state: String,
     /// Новые адреса на испытании до этого срока.
     trial: Option<Instant>,
@@ -49,6 +51,8 @@ pub struct Agent {
     /// Интерактивная задача без ввода и вывода; тесты уменьшают.
     pub idle_limit: Duration,
     pub trial_limit: Duration,
+    /// Соединение принято сервером (`true`) или закончилось.
+    pub on_link: Option<fn(bool)>,
 }
 
 /// Почему агент закончил работу.
@@ -56,6 +60,8 @@ pub struct Agent {
 pub enum Exit {
     Stopped,
     Uninstall,
+    /// Задач нет, программу можно сменить.
+    Leave,
 }
 
 /// Останавливает агента из другого потока.
@@ -63,6 +69,14 @@ pub enum Exit {
 pub struct Stopper(Arc<AtomicBool>, Arc<Notifier>);
 
 impl Stopper {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self(Arc::default(), Arc::new(Notifier::new()?)))
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&self) {
         self.0.store(true, Ordering::Relaxed);
         self.1.wake();
@@ -78,11 +92,15 @@ enum Attempt {
 
 impl Agent {
     pub fn new(data: Data) -> io::Result<Self> {
+        Self::with_stopper(data, Stopper::new()?)
+    }
+
+    pub fn with_stopper(data: Data, stop: Stopper) -> io::Result<Self> {
         let mut config = data.config()?;
         endpoint::check(&config.endpoints)?;
         config.endpoints.sort_by_key(|e| e.priority);
         let key = data.key()?;
-        let notifier = Arc::new(Notifier::new()?);
+        let notifier = stop.1.clone();
         let transfers = Arc::new(Transfers::new(notifier.clone()));
         let registry = Registry::load(&data, &config, &notifier, &transfers);
         Ok(Self {
@@ -92,25 +110,36 @@ impl Agent {
             registry,
             notifier,
             transfers,
-            stop: Arc::default(),
+            stop,
+            updater: None,
             last_state: String::new(),
             trial: None,
             backoff_min: Duration::from_secs(1),
             idle_limit: Duration::from_secs(30 * 60),
             trial_limit: TRIAL,
+            on_link: None,
         })
     }
 
-    pub fn set_installed(&self) {
+    /// `updates`: где стоит программа, если ей можно обновляться.
+    pub fn set_installed(&mut self, updates: Option<&Place>) {
         self.registry.set_installed();
+        self.updater = updates.map(|place| {
+            let (data, transfers) = (self.data.clone(), self.transfers.clone());
+            Arc::new(Updater::new(place.clone(), data, transfers, self.leaver()))
+        });
     }
 
     pub fn stopper(&self) -> Stopper {
-        Stopper(self.stop.clone(), self.notifier.clone())
+        self.stop.clone()
+    }
+
+    pub fn leaver(&self) -> Leaver {
+        self.registry.leaver()
     }
 
     fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.is_set()
     }
 
     /// Работает, пока не остановят.
@@ -119,21 +148,27 @@ impl Agent {
         if self.config.previous_endpoints.is_some() {
             self.trial = Some(Instant::now() + self.trial_limit);
         }
-        while !self.stopped() {
+        loop {
+            match self.registry.take_after() {
+                Some(After::Uninstall) => return Exit::Uninstall,
+                Some(After::Leave) => return Exit::Leave,
+                Some(After::Reconfigure) => {
+                    self.reload();
+                    self.trial = Some(Instant::now() + self.trial_limit);
+                    backoff = self.backoff_min;
+                }
+                None => {}
+            }
+            if self.stopped() {
+                return Exit::Stopped;
+            }
             if self.trial.is_some_and(|t| Instant::now() >= t) {
                 self.end_trial(false);
                 backoff = self.backoff_min;
             }
             let attempt = self.round();
-            match self.registry.take_after() {
-                Some(After::Uninstall) => return Exit::Uninstall,
-                Some(After::Reconfigure) => {
-                    self.reload();
-                    self.trial = Some(Instant::now() + self.trial_limit);
-                    backoff = self.backoff_min;
-                    continue;
-                }
-                None => {}
+            if self.registry.after().is_some() {
+                continue;
             }
             let pause = match attempt {
                 Some(Attempt::Closed(lasted, _)) if lasted >= STABLE => {
@@ -153,7 +188,6 @@ impl Agent {
                 .map(|t| t.saturating_duration_since(Instant::now()));
             self.sleep(left.map_or(pause, |l| pause.min(l)));
         }
-        Exit::Stopped
     }
 
     fn reload(&mut self) {
@@ -169,13 +203,22 @@ impl Agent {
     /// Прежние адреса забываются или, если новые не подошли, возвращаются.
     fn end_trial(&mut self, ok: bool) {
         self.trial = None;
-        let r = self.data.config().and_then(|mut c| {
+        let mut replaced = false;
+        let r = self.data.edit_config(|c| {
+            c.endpoints.sort_by_key(|e| e.priority);
+            // Уже сохранены следующие адреса, их испытание впереди.
+            replaced = c.endpoints != self.config.endpoints;
+            if replaced {
+                return;
+            }
             let previous = c.previous_endpoints.take();
             if let Some(list) = previous.filter(|_| !ok) {
                 c.endpoints = list;
             }
-            self.data.save_config(&c)
         });
+        if replaced {
+            return;
+        }
         match r {
             Ok(()) if ok => log!("новые адреса сервера приняты"),
             Ok(()) => log!("по новым адресам связи нет, возвращены прежние"),
@@ -186,7 +229,7 @@ impl Agent {
 
     fn sleep(&self, pause: Duration) {
         let until = Instant::now() + pause;
-        while !self.stopped() {
+        while !self.stopped() && self.registry.after().is_none() {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return;
@@ -245,7 +288,16 @@ impl Agent {
         match link.greet(self.hello(), HANDSHAKE) {
             Ok(Greeting::Welcome(_)) => {}
             Ok(Greeting::Reject(r)) => {
-                link.close();
+                self.settle();
+                if r.update && self.updater.is_some() {
+                    log!("{}: сервер впустил только ради обновления", ep.url);
+                    let end = self.session(link, false);
+                    if let Some(e) = end.err() {
+                        log!("{}: {e}", ep.url);
+                    }
+                } else {
+                    link.close();
+                }
                 return Attempt::Rejected(r);
             }
             Err(e) => return Attempt::Failed(e),
@@ -260,18 +312,36 @@ impl Agent {
         }
         log!("{}: на связи", ep.url);
         self.status("online", ep, String::new());
+        self.settle();
+        if let Some(f) = self.on_link {
+            f(true);
+        }
         let since = Instant::now();
-        let end = session::run(
-            link,
-            &self.registry,
-            &self.transfers,
-            self.idle_limit,
-            &self.stop,
-        );
+        let end = self.session(link, true);
+        if let Some(f) = self.on_link {
+            f(false);
+        }
         let reason = end
             .err()
             .unwrap_or_else(|| io::Error::other("агент остановлен"));
         Attempt::Closed(since.elapsed(), reason)
+    }
+
+    fn settle(&self) {
+        if let Some(u) = &self.updater {
+            u.settle();
+        }
+    }
+
+    fn session(&self, link: Link, full: bool) -> io::Result<()> {
+        let work = Work {
+            registry: &self.registry,
+            transfers: &self.transfers,
+            updater: self.updater.as_ref(),
+            idle_limit: self.idle_limit,
+            full,
+        };
+        session::run(link, work, &self.stop)
     }
 
     fn dial(&self, ep: &Endpoint) -> io::Result<Link> {
@@ -284,7 +354,7 @@ impl Agent {
         Hello {
             proto_min: PROTO_MIN,
             proto_max: PROTO_MAX,
-            agent_version: VERSION.into(),
+            agent_version: update::rules().version.clone(),
             hostname: sysinfo::hostname(),
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),

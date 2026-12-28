@@ -36,6 +36,7 @@ mod imp {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         Tree::prepare(&mut cmd);
+        crate::service::default_signals(&mut cmd);
         if let Some(u) = user {
             u.apply(&mut cmd);
         }

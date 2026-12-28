@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use homectl_proto::{
-    msg::{ErrorMsg, ModuleInfo, ModuleName, Status, UpdateGet},
+    msg::{ErrorMsg, ModuleInfo, ModuleName, Status},
     Control, INITIAL_WINDOW,
 };
 use serde_json::{json, Value};
@@ -346,35 +346,6 @@ fn install(p: &mut Peer, id: u64, manifest: &str) {
     p.task(id, "core", "module_install", args, Some(60_000));
 }
 
-fn update_get(p: &mut Peer) -> UpdateGet {
-    match p.recv() {
-        Msg::Control(Control::UpdateGet(m)) => m,
-        m => panic!("{m:?}"),
-    }
-}
-
-/// Отдаёт файл, соблюдая окно.
-fn serve(p: &mut Peer, bytes: &[u8]) {
-    let get = update_get(p);
-    assert_eq!(get.sha256, homectl_manifest::sha256_hex(bytes));
-    assert!(get.id >= homectl_proto::frame::AGENT_ID_BASE);
-    let mut window = INITIAL_WINDOW as usize;
-    for part in bytes.chunks(32 * 1024) {
-        while window < part.len() {
-            match p.recv() {
-                Msg::Control(Control::Credit(c)) => {
-                    assert_eq!((c.id, c.stream), (get.id, 3));
-                    window += c.bytes as usize;
-                }
-                m => panic!("{m:?}"),
-            }
-        }
-        p.file(get.id, part);
-        window -= part.len();
-    }
-    p.update_end(get.id);
-}
-
 /// `modules` приходит до `done`; лишние `credit` за хвост файла пропускаются.
 fn modules(p: &mut Peer) -> Vec<ModuleInfo> {
     loop {
@@ -408,7 +379,7 @@ fn modules_are_installed_replaced_and_removed_without_restart() {
         1,
         &common::manifest("extra", "1.0.0", &bytes, ACTIONS),
     );
-    serve(&mut p, &bytes);
+    p.serve(&bytes);
     let both = [pair("extra", "1.0.0"), pair("test", "0.1.0")];
     assert_eq!(versions(&mut p), both);
     assert_eq!(p.finish(1).done().result["changed"], true);
@@ -434,7 +405,7 @@ fn modules_are_installed_replaced_and_removed_without_restart() {
     newer.push(0);
     let text = common::manifest("extra", "1.1.0", &newer, ACTIONS);
     install(&mut p, 5, &text);
-    serve(&mut p, &newer);
+    p.serve(&newer);
     assert_eq!(versions(&mut p)[0], pair("extra", "1.1.0"));
     assert_eq!(p.finish(5).done().status, Status::Ok);
     p.send(Control::ModuleDescribe(ModuleName {
@@ -479,7 +450,7 @@ fn modules_are_installed_replaced_and_removed_without_restart() {
     assert_eq!(p.finish(12).error(), "internal");
     std::fs::write(dir.0.join("versions.json"), "{}").unwrap();
     install(&mut p, 13, &old);
-    serve(&mut p, &bytes);
+    p.serve(&bytes);
     assert_eq!(versions(&mut p)[0], pair("extra", "1.0.0"));
     assert_eq!(p.finish(13).done().status, Status::Ok);
 }
@@ -504,7 +475,7 @@ fn failed_install_changes_nothing() {
     };
     // Файла на сервере нет.
     install(&mut p, 1, &text);
-    let id = update_get(&mut p).id;
+    let id = p.update_get().id;
     p.update_end(id);
     sent(&mut p, 1);
     // Обрезан, подменён, длиннее обещанного.
@@ -517,20 +488,20 @@ fn failed_install_changes_nothing() {
         (4, &small, b"12345"),
     ] {
         install(&mut p, id, manifest);
-        let get = update_get(&mut p).id;
+        let get = p.update_get().id;
         p.file(get, part);
         p.update_end(get);
         sent(&mut p, id);
     }
     // Отмена посередине.
     install(&mut p, 5, &text);
-    let get = update_get(&mut p).id;
+    let get = p.update_get().id;
     p.file(get, &bytes[..1000]);
     p.cancel(5);
     assert_eq!(p.finish(5).done().status, Status::Cancelled);
     // Обрыв посередине.
     install(&mut p, 6, &text);
-    let get = update_get(&mut p).id;
+    let get = p.update_get().id;
     p.file(get, &bytes[..1000]);
     p.drop_connection();
     let (mut p, hello) = s.welcome();
@@ -732,6 +703,55 @@ fn new_addresses_are_kept_after_welcome() {
         serde_json::from_slice(&std::fs::read(dir.0.join("config.json")).unwrap()).unwrap();
     assert_eq!(c["endpoints"][0]["url"], json!(other.url()));
     assert_eq!(c.get("previous_endpoints"), None);
+}
+
+/// Вторая смена до разрыва по первой: проверенный адрес не теряется.
+#[test]
+fn two_changes_in_a_row_keep_the_working_address() {
+    let server = Server::new();
+    let dir = dir(&server);
+    let _a = TestAgent::with(&dir, |a| a.trial_limit = Duration::from_secs(3));
+    let (mut p, _) = server.welcome();
+    let (first, second) = (Server::new(), Server::new());
+    for (id, to) in [(1, &first), (2, &second)] {
+        let args = json!({"endpoints": [to.endpoint(0)]});
+        p.start(id, "core", "reconfigure", args, Some(60_000));
+        // Ответ на первую ждать нельзя, а порядок записи важен.
+        let config = || std::fs::read_to_string(dir.0.join("config.json")).unwrap_or_default();
+        while !config().contains(&to.url()) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let c = std::fs::read_to_string(dir.0.join("config.json")).unwrap();
+    let c: Value = serde_json::from_str(&c).unwrap();
+    assert_eq!(c["endpoints"][0]["url"], json!(second.url()));
+    assert_eq!(c["previous_endpoints"][0]["url"], json!(server.url()));
+    // Ни один из новых не ответил: снова прежний.
+    server.welcome();
+    let c = std::fs::read_to_string(dir.0.join("config.json")).unwrap();
+    assert!(
+        c.contains(&server.url()) && !c.contains(&second.url()),
+        "{c}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn key_readable_by_others_is_refused_and_config_is_hidden() {
+    use homectl_agent::state::Data;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = TempDir::new();
+    dir.config(json!({}));
+    let mode = |name: &str, mode| {
+        fs::set_permissions(dir.0.join(name), fs::Permissions::from_mode(mode)).unwrap()
+    };
+    mode("config.json", 0o644);
+    Data::open(dir.0.clone()).unwrap().key().unwrap();
+    let m = fs::metadata(dir.0.join("config.json")).unwrap();
+    assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    mode("agent.key", 0o644);
+    let e = Data::open(dir.0.clone()).err().unwrap().to_string();
+    assert!(e.contains("agent.key") && e.contains("644"), "{e}");
 }
 
 /// Срок испытания пережил перезапуск агента, а отказ нового сервера не усыпляет на час.

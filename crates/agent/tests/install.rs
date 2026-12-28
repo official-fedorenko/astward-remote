@@ -3,13 +3,19 @@
 //! `--ignored`. За собой убирает и при падении. Нужен собранный `exec`.
 
 mod common;
+mod kit;
 
 use common::*;
 use homectl_agent::{place::Place, sysinfo::privileged};
-use homectl_proto::msg::{RunAsWire, Status};
+use homectl_proto::{
+    msg::{RunAsWire, Status},
+    Control,
+};
+use kit::*;
 use serde_json::{json, Value};
 use std::{
     fs,
+    path::PathBuf,
     process::{Command, Output},
     thread,
     time::{Duration, Instant},
@@ -18,18 +24,21 @@ use std::{
 struct Install {
     name: String,
     place: Place,
+    /// Чем устанавливать.
+    agent: PathBuf,
 }
 
 impl Install {
-    fn new() -> Self {
+    fn new(agent: &str) -> Self {
         let name = format!("homectl-test-{}", std::process::id());
         let bin = format!("{name}-bin");
         let place = Place::new(privileged(), Some(&name), Some(&bin), None).unwrap();
-        Self { name, place }
+        let agent = built(agent);
+        Self { name, place, agent }
     }
 
     fn command(&self, mode: &str, args: &[&str]) -> Command {
-        let mut c = Command::new(built("homectl-agent"));
+        let mut c = Command::new(&self.agent);
         c.arg(mode).args(["--service-name", &self.name]).args(args);
         c
     }
@@ -101,7 +110,7 @@ fn install_live_and_uninstall() {
             "пользователь"
         }
     );
-    let (server, i, tmp) = (Server::new(), Install::new(), TempDir::new());
+    let (server, i, tmp) = (Server::new(), Install::new("homectl-agent"), TempDir::new());
     let file = tmp.0.join("connect");
     fs::write(&file, server.connect_string("tok-1")).unwrap();
     let file = file.to_str().unwrap().to_owned();
@@ -181,6 +190,33 @@ fn install_live_and_uninstall() {
         assert_eq!(f.error(), "no_privilege");
     }
 
+    // Установщик, запущенный задачей самого агента, отказывается: остановка убила бы и его.
+    let who = if service {
+        RunAsWire::System
+    } else {
+        RunAsWire::User
+    };
+    let exe = i.place.exe();
+    let f = run(&mut p, 6, who, &format!("\"{}\" -uninstall", exe.display()));
+    assert_eq!(f.done().exit_code, Some(1), "{f:?}");
+    assert!(f.text(2).contains("exec.spawn"), "{}", f.text(2));
+    assert!(homectl_agent::service::is_ours(&i.place).unwrap());
+    let other = Place {
+        bin: "other".into(),
+        ..i.place.clone()
+    };
+    assert!(!homectl_agent::service::is_ours(&other).unwrap());
+    #[cfg(unix)]
+    if service {
+        // Обычный пользователь видит, что служба есть, но не подробности.
+        let mut c = Command::new("runuser");
+        c.args(["-u", &user, "--"]).arg(&exe).arg("-status");
+        let s = text(c.output().unwrap());
+        assert!(s.contains("подробности видны только"), "{s}");
+        let mut c = i.command("-install", &["--run-user", "nobody-like-this"]);
+        assert!(!c.output().unwrap().status.success());
+    }
+
     // Остановка завершает задачи, но не то, что запущено через spawn.
     let sleep = if cfg!(windows) {
         "ping -n 60 127.0.0.1"
@@ -188,11 +224,6 @@ fn install_live_and_uninstall() {
         "sleep 60"
     };
     let detached = json!({"cmd": sleep, "detached": true});
-    let who = if service {
-        RunAsWire::System
-    } else {
-        RunAsWire::User
-    };
     p.start_as(who, 4, "exec", "spawn", detached, Some(60_000));
     p.recv();
     let pid = p.finish(4).done().result["pid"].as_u64().unwrap() as u32;
@@ -246,6 +277,54 @@ fn crash(i: &Install) {
         c
     };
     text(c.output().unwrap());
+}
+
+/// Обновление под настоящей службой или автозапуском: неудача, падение посреди испытания,
+/// удача, удаление обновлённого.
+#[test]
+#[ignore = "ставит настоящую службу или автозапуск"]
+fn update_under_autostart() {
+    let (server, i) = (Server::new(), Install::new("examples/testagent"));
+    let connect = server.connect_string("tok-1");
+    let args = ["--connect", &connect, "--bin-name", &i.place.bin];
+    let (mut p, hello) = i.install(&server, &args);
+    assert_eq!(hello.agent_version, OLD);
+    let next = |version: &str| {
+        let (p, h) = server.welcome();
+        assert_eq!(h.agent_version, version);
+        p
+    };
+
+    let bad = new_version(json!({"trial": "crash"}));
+    p.send(Control::UpdateOffer(offer(NEW, &bad)));
+    p.serve(&bad);
+    let mut p = next(OLD);
+    assert_eq!(error(&mut p), ("update_failed".into(), NEW.into()));
+    println!("не подошла, вернулась прежняя: да");
+
+    let good = new_version(json!({}));
+    p.send(Control::UpdateOffer(offer(NEW, &good)));
+    p.serve(&good);
+    let mut p = next(NEW);
+    // Кто перезапустит прежнюю программу, если она упала во время испытания.
+    if privileged() || cfg!(unix) {
+        crash(&i);
+        while p.try_recv().is_some() {}
+        p = next(NEW);
+    }
+    // Испытание удалось: испытуемый выходит, дальше работает сама служба.
+    while p.try_recv().is_some() {}
+    let mut p = next(NEW);
+    assert!(!i.place.new_exe().exists());
+    assert!(fs::read(i.place.exe()).unwrap() == good);
+    let status = i.call("-status", &[]);
+    println!("обновлена: да\n{status}");
+    assert!(status.contains("запущен: да"));
+
+    p.start(9, "core", "uninstall", Value::Null, Some(60_000));
+    p.finish(9);
+    i.assert_gone();
+    println!("удалена: да");
 }
 
 /// Чужую службу с занятым именем установка не трогает.

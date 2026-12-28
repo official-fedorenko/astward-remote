@@ -36,6 +36,14 @@ pub(crate) fn fail(code: &str, message: impl Into<String>) -> TaskError {
     }
 }
 
+/// Можно ли выполнять действия от имени этого пользователя.
+pub(crate) fn check_run_user(name: &str) -> std::io::Result<()> {
+    if user::User::find(Some(name))?.is_none() {
+        return Err(crate::invalid(format!("run_user: {name} не подходит")));
+    }
+    Ok(())
+}
+
 /// `thread::spawn` паникует, если поток создать нельзя.
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     let b = thread::Builder::new().name(name.into());
@@ -48,6 +56,18 @@ pub enum After {
     Uninstall,
     /// Новые адреса уже в конфиге.
     Reconfigure,
+    /// Выйти, как только не останется задач: готово обновление.
+    Leave,
+}
+
+/// Просит агента выйти без потери задач.
+pub struct Leaver(Arc<Shared>);
+
+impl Leaver {
+    pub fn leave(&self) {
+        self.0.leave.store(true, Ordering::Release);
+        self.0.notifier.wake();
+    }
 }
 
 /// Общее для реестра и `core`: установленные модули и локальные запреты.
@@ -57,6 +77,8 @@ struct Shared {
     /// Запущен службой или автозапуском, а не `-run`.
     is_installed: AtomicBool,
     after: Mutex<Option<After>>,
+    /// Отдельно от `after`: смена адресов не должна отменить обновление.
+    leave: AtomicBool,
     disabled: Vec<String>,
     allow_unsigned: bool,
     run_user: Option<String>,
@@ -113,6 +135,7 @@ impl Registry {
             data: data.clone(),
             is_installed: AtomicBool::new(false),
             after: Mutex::default(),
+            leave: AtomicBool::new(false),
             disabled: config.disabled_modules.clone(),
             allow_unsigned: config.allow_unsigned_modules,
             run_user: config.run_user.clone(),
@@ -136,12 +159,23 @@ impl Registry {
     }
 
     pub fn after(&self) -> Option<After> {
-        *self.shared.after.lock().unwrap_or_else(|e| e.into_inner())
+        let first = *self.shared.after.lock().unwrap_or_else(|e| e.into_inner());
+        first.or_else(|| {
+            let leave = self.shared.leave.load(Ordering::Acquire);
+            leave.then_some(After::Leave)
+        })
+    }
+
+    pub fn leaver(&self) -> Leaver {
+        Leaver(self.shared.clone())
     }
 
     pub fn take_after(&self) -> Option<After> {
         let mut a = self.shared.after.lock().unwrap_or_else(|e| e.into_inner());
-        a.take()
+        a.take().or_else(|| {
+            let leave = self.shared.leave.swap(false, Ordering::AcqRel);
+            leave.then_some(After::Leave)
+        })
     }
 
     pub fn infos(&self) -> Vec<ModuleInfo> {

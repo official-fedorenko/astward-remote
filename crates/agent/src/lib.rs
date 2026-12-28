@@ -1,6 +1,7 @@
 //! Агент homectl: держит одно соединение с сервером и запускает модули. См. docs/design.md.
 
 pub mod access;
+pub mod cli;
 pub mod endpoint;
 pub mod link;
 pub mod log;
@@ -14,6 +15,7 @@ pub mod setup;
 pub mod state;
 pub mod sysinfo;
 pub mod transfer;
+pub mod update;
 #[cfg(windows)]
 mod win;
 

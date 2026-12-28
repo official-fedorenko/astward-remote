@@ -2,7 +2,7 @@ use crate::{
     invalid, log,
     place::Place,
     runner::Stopper,
-    setup,
+    setup::{self, End},
     state::Data,
     win::{check_bool, wide},
 };
@@ -29,6 +29,8 @@ use std::{
 use windows_sys::{
     core::{GUID, PWSTR},
     Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{CommitTransaction, CreateTransaction, MoveFileTransactedW},
         System::{
             Com::CoTaskMemFree,
             Console::FreeConsole,
@@ -52,6 +54,8 @@ const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
 const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
 const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
+/// С таким кодом служба выходит, чтобы система запустила новую программу.
+const ERROR_RESTART_APPLICATION: u32 = 1467;
 
 /// Не из переменных окружения: их пользователь меняет и для своих повышенных программ.
 fn known_folder(id: &GUID) -> io::Result<PathBuf> {
@@ -59,11 +63,7 @@ fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     // SAFETY: строка завершена нулём и освобождается после копирования.
     unsafe {
         let hr = SHGetKnownFolderPath(id, 0, null_mut(), &mut p);
-        let len = if hr < 0 {
-            0
-        } else {
-            (0..).take_while(|&i| *p.add(i) != 0).count()
-        };
+        let len = if hr < 0 { 0 } else { len(p) };
         let path = (hr >= 0).then(|| OsString::from_wide(std::slice::from_raw_parts(p, len)));
         CoTaskMemFree(p.cast());
         path.map(PathBuf::from)
@@ -160,6 +160,52 @@ pub fn exists(place: &Place) -> io::Result<bool> {
         return Ok(open(place, SERVICE_QUERY_STATUS)?.is_some());
     }
     Ok(run_value(&place.name)?.is_some())
+}
+
+/// Ведёт ли автозапуск с этим именем на нашу программу. Нет его совсем: чужого тоже нет.
+pub fn is_ours(place: &Place) -> io::Result<bool> {
+    let (line, mode) = if place.service {
+        let Some(s) = open(place, SERVICE_QUERY_CONFIG)? else {
+            return Ok(true);
+        };
+        (service_line(&s)?, "-service")
+    } else {
+        let Some(line) = run_value(&place.name)? else {
+            return Ok(true);
+        };
+        (line, "-background")
+    };
+    Ok(line.to_lowercase() == command_line(place, mode).to_lowercase())
+}
+
+fn service_line(s: &Sc) -> io::Result<String> {
+    // Предел Windows для этой структуры; выравнивание под указатели.
+    let mut buf = [0usize; 1024];
+    let mut need = 0;
+    // SAFETY: размер буфера передан, строка лежит в нём и завершена нулём.
+    unsafe {
+        let c = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        check_bool(QueryServiceConfigW(
+            s.0,
+            c,
+            size_of_val(&buf) as u32,
+            &mut need,
+        ))?;
+        Ok(text(std::slice::from_raw_parts(
+            (*c).lpBinaryPathName,
+            len((*c).lpBinaryPathName),
+        )))
+    }
+}
+
+/// # Safety
+/// Строка завершена нулём.
+unsafe fn len(p: *const u16) -> usize {
+    (0..).take_while(|&i| *p.add(i) != 0).count()
+}
+
+fn text(s: &[u16]) -> String {
+    OsString::from_wide(s).to_string_lossy().into_owned()
 }
 
 pub fn enable(place: &Place) -> io::Result<()> {
@@ -389,7 +435,8 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
         report(SERVICE_RUNNING, 0);
     });
     let code = match &result {
-        Ok(()) => 0,
+        Ok(End::Stopped) => 0,
+        Ok(End::Restart) => ERROR_RESTART_APPLICATION,
         Err(e) => {
             log!("агент не работает: {e}");
             e.raw_os_error().filter(|&c| c > 0).unwrap_or(1) as u32
@@ -436,22 +483,28 @@ fn reg(e: u32) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(e as i32))
 }
 
-fn run_value(name: &str) -> io::Result<Option<()>> {
+fn run_value(name: &str) -> io::Result<Option<String>> {
     let key = run_key()?;
-    // SAFETY: нужно только наличие значения, буфера нет.
+    let mut buf = [0u16; 1024];
+    let mut size = size_of_val(&buf) as u32;
+    // SAFETY: размер буфера в байтах передан.
     let e = unsafe {
         RegQueryValueExW(
             key.0,
             wide(name).as_ptr(),
             null(),
             null_mut(),
-            null_mut(),
-            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
         )
     };
     match reg(e) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        r => r.map(Some),
+        r => r.map(|()| {
+            let value = &buf[..size as usize / 2];
+            let end = value.iter().position(|&c| c == 0).unwrap_or(value.len());
+            Some(text(&value[..end]))
+        }),
     }
 }
 
@@ -511,26 +564,75 @@ pub fn run_background(place: Place) -> io::Result<()> {
     if let Err(e) = &r {
         log!("агент не работает: {e}");
     }
-    r
+    match r? {
+        End::Stopped => Ok(()),
+        End::Restart => start(&place),
+    }
+}
+
+/// Ставит `<bin>.new` на место программы. Работающую программу Windows заменить не даёт,
+/// только переименовать, а между двумя переименованиями автозапуску было бы нечего запускать.
+/// Поэтому оба идут одной транзакцией NTFS.
+pub fn replace_program(place: &Place) -> io::Result<()> {
+    let (exe, new, old) = (place.exe(), place.new_exe(), place.old_exe());
+    let _ = fs::remove_file(&old);
+    let transacted = setup::retry(|| rename_both([(&exe, &old), (&new, &exe)]));
+    let Err(e) = transacted else {
+        return Ok(());
+    };
+    // Другая файловая система или отключённые транзакции.
+    log!("замена одной транзакцией не удалась: {e}");
+    setup::retry(|| fs::rename(&exe, &old))?;
+    setup::retry(|| fs::rename(&new, &exe)).inspect_err(|_| {
+        let _ = setup::retry(|| fs::rename(&old, &exe));
+    })
+}
+
+fn rename_both(moves: [(&Path, &Path); 2]) -> io::Result<()> {
+    // SAFETY: строки живут до конца вызовов. Закрытая без CommitTransaction транзакция
+    // отменяется.
+    unsafe {
+        let h = CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 0, null());
+        check_bool(i32::from(h != INVALID_HANDLE_VALUE && !h.is_null()))?;
+        let t = OwnedHandle::from_raw_handle(h);
+        for (from, to) in moves {
+            let (from, to) = (wide(from), wide(to));
+            check_bool(MoveFileTransactedW(
+                from.as_ptr(),
+                to.as_ptr(),
+                None,
+                null(),
+                0,
+                t.as_raw_handle(),
+            ))?;
+        }
+        check_bool(CommitTransaction(t.as_raw_handle()))
+    }
 }
 
 /// Работающую программу Windows удалить не даёт. Себя убирает `cmd`: он ждёт выхода.
-pub fn remove_program(exe: &Path, dir: &Path) -> io::Result<()> {
-    if !env::current_exe().is_ok_and(|me| crate::place::same_file(&me, exe)) {
-        match fs::remove_file(exe) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+pub fn remove_program(place: &Place) -> io::Result<()> {
+    let (exe, old, dir) = (place.exe(), place.old_exe(), &place.program);
+    if !env::current_exe().is_ok_and(|me| crate::place::same_file(&me, &exe)) {
+        for path in [&exe, &old] {
+            match setup::retry(|| fs::remove_file(path)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
         let _ = fs::remove_dir(dir);
         return Ok(());
     }
     let sys = system32();
     // Пути переданы через окружение: их содержимое cmd как команды не разбирает.
-    let script = "for /L %i in (1,1,60) do @(del /F /Q \"%HC_EXE%\" & rmdir \"%HC_DIR%\" & \
-                  if not exist \"%HC_EXE%\" exit 0) & \"%HC_PING%\" -n 2 127.0.0.1";
+    // `.old`: этот процесс, если его программу только что заменили.
+    let script = "for /L %i in (1,1,60) do @(del /F /Q \"%HC_EXE%\" \"%HC_OLD%\" & \
+                  rmdir \"%HC_DIR%\" & \
+                  if not exist \"%HC_EXE%\" if not exist \"%HC_OLD%\" exit 0) & \"%HC_PING%\" -n 2 127.0.0.1";
     Command::new(sys.join("cmd.exe"))
         .raw_arg(format!("/D /S /C \"{script}\""))
         .env("HC_EXE", exe)
+        .env("HC_OLD", old)
         .env("HC_DIR", dir)
         .env("HC_PING", sys.join("ping.exe"))
         .current_dir(&sys)

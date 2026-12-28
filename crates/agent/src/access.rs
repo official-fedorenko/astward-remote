@@ -27,8 +27,7 @@ pub fn create_dir(dir: &Path, access: Access) -> io::Result<()> {
     check_dir(dir, access)
 }
 
-/// Отказ, если каталог открыт чужим. На Windows проверяется только агент с повышенными
-/// правами: у обычного пользователя подменять нечего, кроме его же файлов.
+/// Отказ, если каталог открыт чужим.
 pub fn check_dir(dir: &Path, access: Access) -> io::Result<()> {
     if !dir.is_dir() {
         return Err(invalid(format!("{}: это не каталог", dir.display())));
@@ -52,10 +51,37 @@ pub fn check(path: &Path, access: Access) -> io::Result<()> {
         Access::Program => Need::NoWrite,
         _ => Need::NoAccess,
     };
-    if cfg!(windows) && !crate::sysinfo::privileged() {
-        return Ok(());
-    }
     imp::check(path, need).map_err(|e| explain(path, e))
+}
+
+/// Файл с секретом: чужие не должны его и читать.
+pub fn check_secret(path: &Path, access: Access) -> io::Result<()> {
+    check(path, access)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = std::fs::metadata(path)?.mode() & 0o7777;
+        if mode & 0o077 != 0 {
+            return Err(explain(path, invalid(format!("права {mode:o}"))));
+        }
+    }
+    Ok(())
+}
+
+/// Убирает чужим чтение. Право записи не трогает: такой файл могли уже подменить.
+#[cfg(unix)]
+pub fn hide(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = match std::fs::metadata(path) {
+        Ok(m) => m.permissions().mode() & 0o7777,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if mode & 0o055 != 0 && mode & 0o022 == 0 {
+        crate::log!("{}: чтение чужими убрано", path.display());
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 fn explain(path: &Path, e: io::Error) -> io::Error {

@@ -1,4 +1,10 @@
-use crate::{invalid, place::Place, runner::Stopper, setup, state::write_file};
+use crate::{
+    invalid,
+    place::Place,
+    runner::Stopper,
+    setup::{self, End},
+    state::write_file,
+};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -38,7 +44,7 @@ fn unit_name(place: &Place) -> String {
     format!("{}.service", place.name)
 }
 
-/// Значение в кавычках по правилам systemd: `%` и `$` он тоже раскрывает.
+/// Путь программы в кавычках по правилам systemd: `%` он раскрывает, а `$` здесь нет.
 fn quoted(path: &Path) -> String {
     let mut s = String::from("\"");
     for c in path.to_string_lossy().chars() {
@@ -46,7 +52,6 @@ fn quoted(path: &Path) -> String {
             '\\' => s.push_str("\\\\"),
             '"' => s.push_str("\\\""),
             '%' => s.push_str("%%"),
-            '$' => s.push_str("$$"),
             c => s.push(c),
         }
     }
@@ -65,10 +70,10 @@ fn unit(place: &Place) -> String {
     } else {
         ("", "default.target")
     };
-    let exe = quoted(&place.exe());
+    let start = exec_start(place);
     format!(
         "[Unit]\nDescription=homectl agent\n{after}StartLimitIntervalSec=0\n\n\
-         [Service]\nExecStart={exe} -service\nRestart=always\nRestartSec=5\n\
+         [Service]\n{start}\nRestart=always\nRestartSec=5\n\
          KillMode=process\nUMask=0022\n\n\
          [Install]\nWantedBy={wanted}\n"
     )
@@ -100,6 +105,19 @@ pub fn exists(place: &Place) -> io::Result<bool> {
     // Unit из пакета лежит в другом каталоге, и свой с тем же именем его бы перекрыл.
     let load = systemctl(place, &["show", "-P", "LoadState", &unit_name(place)])?;
     Ok(load != "not-found")
+}
+
+fn exec_start(place: &Place) -> String {
+    format!("ExecStart={} -service", quoted(&place.exe()))
+}
+
+/// Ведёт ли автозапуск с этим именем на нашу программу. Нет его совсем: чужого тоже нет.
+pub fn is_ours(place: &Place) -> io::Result<bool> {
+    match fs::read_to_string(unit_dir(place)?.join(unit_name(place))) {
+        Ok(text) => Ok(text.lines().any(|l| l == exec_start(place))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn enable(place: &Place) -> io::Result<()> {
@@ -151,15 +169,49 @@ pub fn hint(place: &Place) -> Option<String> {
     })
 }
 
-pub fn remove_program(exe: &Path, dir: &Path) -> io::Result<()> {
-    fs::remove_file(exe)?;
-    let _ = fs::remove_dir(dir);
+pub fn remove_program(place: &Place) -> io::Result<()> {
+    fs::remove_file(place.exe())?;
+    let _ = fs::remove_dir(&place.program);
     Ok(())
+}
+
+/// Ставит `<bin>.new` на место программы: на диске всегда есть либо прежняя, либо новая.
+pub fn replace_program(place: &Place) -> io::Result<()> {
+    fs::rename(place.new_exe(), place.exe())?;
+    fs::File::open(&place.program)?.sync_all()
 }
 
 pub fn run_service(place: Place) -> io::Result<()> {
     let signals = Signals::block();
-    setup::work(&place, |s| signals.stop(s))
+    match setup::work(&place, |s| signals.stop(s))? {
+        End::Stopped => Ok(()),
+        // Тот же процесс для systemd, поэтому это не падение и не перезапуск службы.
+        End::Restart => {
+            use std::os::unix::process::CommandExt;
+            Err(Command::new(place.exe()).arg("-service").exec())
+        }
+    }
+}
+
+/// Закрытые `Signals::block` сигналы унаследовали бы модуль, терминал и всё запущенное в нём:
+/// Ctrl+C и `kill` на них бы не действовали. Так же наследуется и отключение сигнала:
+/// с ним запускает программы `nohup` и фоновый запуск из сценария.
+pub fn default_signals(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: между fork и exec только безопасные вызовы.
+    unsafe {
+        cmd.pre_exec(|| {
+            for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            match libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut()) {
+                0 => Ok(()),
+                e => Err(io::Error::from_raw_os_error(e)),
+            }
+        });
+    }
 }
 
 /// Остановка по SIGTERM и SIGINT: иначе остались бы без присмотра процессы задач.
@@ -205,7 +257,7 @@ mod tests {
         let p = Place::new(true, Some("x"), Some("n"), Some(dir)).unwrap();
         let u = unit(&p);
         assert!(
-            u.contains("ExecStart=\"/srv/a b%%c$$d/n\" -service\n"),
+            u.contains("ExecStart=\"/srv/a b%%c$d/n\" -service\n"),
             "{u}"
         );
     }

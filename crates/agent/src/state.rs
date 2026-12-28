@@ -3,7 +3,8 @@
 use crate::{
     access::{self, Access},
     endpoint::{self, Endpoint},
-    invalid,
+    invalid, log,
+    update::Journal,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use homectl_manifest::{sha256_hex, Version};
@@ -22,9 +23,12 @@ const CONFIG: &str = "config.json";
 const STATUS: &str = "status.json";
 const LOCK: &str = "agent.lock";
 const VERSIONS: &str = "versions.json";
+const UPDATE: &str = "update.json";
 
 /// Модули ставятся параллельно, а файл версий один.
 static VERSIONS_LOCK: Mutex<()> = Mutex::new(());
+/// Конфиг меняют поток соединения и задачи `core`.
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -83,13 +87,16 @@ impl Data {
         access::create_dir(dir, access)?;
         let d = Self::peek(dir, program);
         // Подложенное, пока каталог был открыт, закрытие каталога не обезвредит.
-        for (path, access) in [
-            (dir.join(KEY), access),
-            (dir.join(CONFIG), access),
-            (d.modules(), program_access),
-        ] {
-            if path.exists() {
-                access::check(&path, access)?;
+        if d.modules().exists() {
+            access::check(&d.modules(), program_access)?;
+        }
+        // Конфиг правит и человек, а редактор мог создать файл заново с обычными правами:
+        // из-за этого машина не должна пропасть. Прочитанный чужими ключ так не исправить.
+        #[cfg(unix)]
+        access::hide(&dir.join(CONFIG))?;
+        for name in [KEY, CONFIG] {
+            if dir.join(name).exists() {
+                access::check_secret(&dir.join(name), access)?;
             }
         }
         Ok(d)
@@ -120,7 +127,7 @@ impl Data {
 
     /// Всё, что агент создаёт в каталоге данных: удаление не трогает чужого.
     pub fn files(dir: &Path) -> Vec<PathBuf> {
-        let names = [KEY, CONFIG, STATUS, VERSIONS];
+        let names = [KEY, CONFIG, STATUS, VERSIONS, UPDATE];
         let tmp = names.iter().map(|n| dir.join(format!("{n}.tmp")));
         let logs = [Self::log_path(dir), dir.join("agent.old")];
         let names = names.iter().chain(&[LOCK]).map(|n| dir.join(n));
@@ -195,8 +202,14 @@ impl Data {
     /// Стирает использованный токен. Конфиг читается заново: пока агент ждал связи,
     /// владелец мог его поправить.
     pub fn forget_token(&self) -> io::Result<()> {
+        self.edit_config(|c| c.enroll_token = None)
+    }
+
+    /// Чтение, правка и запись без чужих правок между ними.
+    pub fn edit_config(&self, f: impl FnOnce(&mut Config)) -> io::Result<()> {
+        let _one = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = self.config()?;
-        c.enroll_token = None;
+        f(&mut c);
         self.save_config(&c)
     }
 
@@ -245,6 +258,27 @@ impl Data {
         let mut v = self.versions()?;
         v.insert(module.into(), version.to_string());
         self.write(VERSIONS, &serde_json::to_vec_pretty(&v)?)
+    }
+
+    /// Ход обновления. Испорченный файл не должен мешать агенту работать.
+    pub fn journal(&self) -> Journal {
+        let read = || -> io::Result<Journal> {
+            Ok(serde_json::from_str(&read_small(&self.dir.join(UPDATE))?)?)
+        };
+        read().unwrap_or_else(|e| {
+            if e.kind() != io::ErrorKind::NotFound {
+                log!("update.json: {e}");
+            }
+            Journal::default()
+        })
+    }
+
+    pub fn save_journal(&self, j: &Journal) -> io::Result<()> {
+        self.write(UPDATE, &serde_json::to_vec_pretty(j)?)
+    }
+
+    pub fn forget_journal(&self) {
+        let _ = fs::remove_file(self.dir.join(UPDATE));
     }
 
     pub fn status(&self) -> Option<Status> {

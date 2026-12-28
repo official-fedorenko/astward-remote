@@ -90,9 +90,25 @@ impl Place {
 
     /// Установка, которой принадлежит каталог.
     pub fn read(program: &Path) -> io::Result<Self> {
-        let s: Saved = serde_json::from_str(&read_small(&program.join(FILE))?)?;
+        let file = program.join(FILE);
+        let text = read_small(&file)?;
+        if crate::sysinfo::privileged() {
+            // По этой записи администратор удаляет службу и файлы.
+            access::check_dir(program, Access::Program)?;
+            access::check(&file, Access::Program)?;
+        }
+        let s: Saved = serde_json::from_str(&text)?;
         check_name(&s.service_name)?;
         check_name(&s.bin_name)?;
+        // Каталог данных выбирает агент, а не тот, кто написал файл.
+        let expected = if s.service {
+            service::system_dirs(&s.service_name)?.1
+        } else {
+            Data::user_dir(&s.service_name)?
+        };
+        if s.data != expected && (s.service || s.data != program) {
+            return Err(invalid(format!("{}: чужой каталог данных", file.display())));
+        }
         Ok(Self {
             service: s.service,
             name: s.service_name,
@@ -116,7 +132,14 @@ impl Place {
             bin_name: self.bin.clone(),
             data: self.data.clone(),
         };
-        write_file(&self.program, FILE, &serde_json::to_vec_pretty(&s)?, true)
+        write_file(&self.program, FILE, &serde_json::to_vec_pretty(&s)?, true)?;
+        // Секретов здесь нет, а без этого файла `-status` обычного пользователя не найдёт службу.
+        #[cfg(unix)]
+        if self.service {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(self.file(), std::fs::Permissions::from_mode(0o644))?;
+        }
+        Ok(())
     }
 
     pub fn file(&self) -> PathBuf {
@@ -124,7 +147,21 @@ impl Place {
     }
 
     pub fn exe(&self) -> PathBuf {
-        let name = format!("{}{}", self.bin, env::consts::EXE_SUFFIX);
+        self.named("")
+    }
+
+    /// Ещё не принятая программа: новая установка или обновление на испытании.
+    pub fn new_exe(&self) -> PathBuf {
+        self.named(".new")
+    }
+
+    /// Прежняя программа Windows, пока её процесс не вышел.
+    pub fn old_exe(&self) -> PathBuf {
+        self.named(".old")
+    }
+
+    fn named(&self, tag: &str) -> PathBuf {
+        let name = format!("{}{tag}{}", self.bin, env::consts::EXE_SUFFIX);
         self.program.join(name)
     }
 
@@ -156,6 +193,33 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// По подложенной записи нельзя удалять файлы из чужого каталога.
+    #[test]
+    fn foreign_data_dir_is_refused() {
+        let dir = env::temp_dir().join(format!("homectl-place-{}", std::process::id()));
+        access::create_dir(&dir, Access::Private).unwrap();
+        let read = |service, data: &Path| {
+            let p = Place {
+                service,
+                name: "x".into(),
+                bin: "x".into(),
+                program: dir.clone(),
+                data: data.into(),
+            };
+            p.save().unwrap();
+            Place::read(&dir)
+        };
+        let good = [
+            read(false, &dir),
+            read(false, &Data::user_dir("x").unwrap()),
+            read(true, &service::system_dirs("x").unwrap().1),
+        ];
+        let bad = [read(false, Path::new("/srv/other")), read(true, &dir)];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(good.iter().all(|r| r.is_ok()), "{good:?}");
+        assert!(bad.iter().all(|r| r.is_err()), "{bad:?}");
+    }
 
     #[test]
     fn names_are_checked() {

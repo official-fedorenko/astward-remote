@@ -108,12 +108,12 @@ fn reconfigure(s: &Shared, args: &Value, _: &Cancelled) -> Result<Value, TaskErr
     let list: Vec<Endpoint> = serde_json::from_value(args["endpoints"].clone())
         .map_err(|_| bad("нужны endpoints: url, key и priority".into()))?;
     endpoint::check(&list).map_err(|e| bad(e.to_string()))?;
-    let save = || {
-        let mut c = s.data.config()?;
-        c.previous_endpoints = Some(std::mem::replace(&mut c.endpoints, list));
-        s.data.save_config(&c)
-    };
-    save().map_err(|e| fail("internal", e.to_string()))?;
+    let save = s.data.edit_config(|c| {
+        let old = std::mem::replace(&mut c.endpoints, list);
+        // Вторая задача подряд: проверенные адреса те, что были до первой.
+        c.previous_endpoints.get_or_insert(old);
+    });
+    save.map_err(|e| fail("internal", e.to_string()))?;
     then(s, After::Reconfigure);
     Ok(Value::Null)
 }

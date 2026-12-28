@@ -4,8 +4,10 @@ use crate::{
     invalid,
     link::{Link, Message},
     log,
-    modules::Registry,
+    modules::{After, Registry},
+    runner::Stopper,
     transfer::{Ask, Part, Transfers},
+    update::{rules, Updater},
 };
 use homectl_proto::{
     frame::{AGENT_ID_BASE, STREAM_RESULT, STREAM_STDIN},
@@ -21,8 +23,8 @@ use std::{
     collections::HashMap,
     io,
     sync::{
-        atomic::{AtomicBool, Ordering},
         mpsc::{sync_channel, Receiver, Sender, SyncSender},
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -107,30 +109,30 @@ impl Active {
     }
 }
 
+pub struct Work<'a> {
+    pub registry: &'a Registry,
+    pub transfers: &'a Transfers,
+    /// Нет у запущенного вручную и у испытуемого.
+    pub updater: Option<&'a Arc<Updater>>,
+    pub idle_limit: Duration,
+    /// `false`: протокол не подошёл, сервер ждёт только обновления.
+    pub full: bool,
+}
+
 struct Run<'a> {
     link: Link,
-    registry: &'a Registry,
-    transfers: &'a Transfers,
-    idle_limit: Duration,
+    work: Work<'a>,
     tasks: HashMap<u64, Active>,
     incoming: HashMap<u64, Incoming>,
     tx: SyncSender<ModuleEvent>,
 }
 
 /// Работает до обрыва связи или `stop`. На выходе все задачи остановлены.
-pub fn run(
-    link: Link,
-    registry: &Registry,
-    transfers: &Transfers,
-    idle_limit: Duration,
-    stop: &AtomicBool,
-) -> io::Result<()> {
+pub fn run(link: Link, work: Work<'_>, stop: &Stopper) -> io::Result<()> {
     let (tx, rx) = sync_channel(QUEUE);
     let mut run = Run {
         link,
-        registry,
-        transfers,
-        idle_limit,
+        work,
         tasks: HashMap::new(),
         incoming: HashMap::new(),
         tx,
@@ -141,28 +143,36 @@ pub fn run(
 }
 
 impl Run<'_> {
-    fn main_loop(&mut self, rx: &Receiver<ModuleEvent>, stop: &AtomicBool) -> io::Result<()> {
+    fn main_loop(&mut self, rx: &Receiver<ModuleEvent>, stop: &Stopper) -> io::Result<()> {
         let mut last_rx = Instant::now();
         let mut ping_at = Instant::now() + heartbeat();
         let mut seq = 0;
         let mut leave_at = None;
-        while !stop.load(Ordering::Relaxed) {
+        let mut quiet_since = Instant::now();
+        while !stop.is_set() {
             let mut busy = false;
             // По одному событию между чтениями сокета: отмена не ждёт конца вывода.
             // Просьбы раньше события: `modules` должно уйти до `done` установки.
             let ev = rx.try_recv();
-            for ask in self.transfers.take() {
+            for ask in self.work.transfers.take() {
                 self.ask(ask)?;
             }
             if let Ok(ev) = ev {
                 self.module_event(ev)?;
                 busy = true;
-                if leave_at.is_none() && self.registry.after().is_some() {
-                    leave_at = Some(Instant::now() + FAREWELL);
-                }
             }
             self.timers()?;
             let now = Instant::now();
+            leave_at = match self.work.registry.after() {
+                None => None,
+                Some(After::Leave) if !self.tasks.is_empty() => None,
+                Some(_) => leave_at.or(Some(now + FAREWELL)),
+            };
+            if self.work.full || self.work.updater.is_some_and(|u| u.is_busy()) {
+                quiet_since = now;
+            } else if now >= quiet_since + rules().linger {
+                return Ok(());
+            }
             if now >= ping_at {
                 seq += 1;
                 self.link.control(&Control::Ping(Seq { seq }))?;
@@ -181,7 +191,7 @@ impl Run<'_> {
             let mut wake_at = ping_at.min(dead_at).min(leave_at.unwrap_or(dead_at));
             for t in self.tasks.values() {
                 wake_at = t
-                    .next_deadline(self.idle_limit)
+                    .next_deadline(self.work.idle_limit)
                     .map_or(wake_at, |d| wake_at.min(d));
             }
             let mut wait = wake_at.saturating_duration_since(now);
@@ -190,6 +200,9 @@ impl Run<'_> {
             } else if !self.tasks.is_empty() {
                 // Страховка на случай потерянного сигнала Notifier.
                 wait = wait.min(Duration::from_millis(250));
+            }
+            if !self.work.full {
+                wait = wait.min(Duration::from_millis(500));
             }
             if let Some(plain) = self.link.recv(wait)? {
                 last_rx = Instant::now();
@@ -207,7 +220,9 @@ impl Run<'_> {
         let now = Instant::now();
         let mut kill = Vec::new();
         for (&id, t) in &mut self.tasks {
-            if t.next_deadline(self.idle_limit).is_some_and(|d| now >= d) {
+            if t.next_deadline(self.work.idle_limit)
+                .is_some_and(|d| now >= d)
+            {
                 match t.stopping {
                     Some((status, _)) => kill.push((id, status)),
                     None => t.stop(Status::Timeout),
@@ -223,6 +238,18 @@ impl Run<'_> {
     }
 
     fn control(&mut self, msg: Control) -> io::Result<()> {
+        let for_update = matches!(
+            msg,
+            Control::Ping(_)
+                | Control::Pong(_)
+                | Control::Error(_)
+                | Control::UpdateOffer(_)
+                | Control::UpdateEnd(_)
+        );
+        if !self.work.full && !for_update {
+            log!("до обновления выполняется только оно, сообщение пропущено");
+            return Ok(());
+        }
         match msg {
             Control::Task(t) => return self.start(t),
             Control::Cancel(Id { id }) => {
@@ -253,7 +280,7 @@ impl Run<'_> {
             Control::Ping(s) => return self.link.control(&Control::Pong(s)),
             Control::Pong(_) => {}
             Control::ModuleDescribe(m) => {
-                let Some((manifest, signature)) = self.registry.manifest(&m.name) else {
+                let Some((manifest, signature)) = self.work.registry.manifest(&m.name) else {
                     return self.link.error("unknown_module", &m.name);
                 };
                 let msg = Control::ModuleManifest(ModuleManifest {
@@ -268,8 +295,10 @@ impl Run<'_> {
                     let _ = t.to.send(Part::End);
                 }
             }
-            // Обновление агента: этап 4.
-            Control::UpdateOffer(_) => return self.link.error("unsupported", "update_offer"),
+            Control::UpdateOffer(offer) => match self.work.updater {
+                Some(u) => u.offer(offer),
+                None => return self.link.error("update_refused", "not_available"),
+            },
             Control::Error(e) => {
                 let (code, r) = (log::clean(&e.code, 64), log::clean(&e.reference, 64));
                 log!("сервер сообщил об ошибке: {code} {r}");
@@ -303,7 +332,7 @@ impl Run<'_> {
                 message: format!("уже идёт {MAX_TASKS} задач"),
             })
         } else {
-            self.registry.start(&t.module, task, self.tx.clone())
+            self.work.registry.start(&t.module, task, self.tx.clone())
         };
         let handle = match started {
             Ok(h) => h,
@@ -384,8 +413,11 @@ impl Run<'_> {
                     None => Ok(()),
                 }
             }
+            Ask::Error { code, reference } => self.link.error(code, &reference),
+            // Старый сервер ждёт только обновления.
+            Ask::Modules if !self.work.full => Ok(()),
             Ask::Modules => {
-                let modules = self.registry.infos();
+                let modules = self.work.registry.infos();
                 self.link.control(&Control::Modules(Modules { modules }))
             }
         }

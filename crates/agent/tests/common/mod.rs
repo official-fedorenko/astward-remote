@@ -8,7 +8,7 @@ use homectl_agent::{
 };
 use homectl_noise::{accept, generate_keypair, Keypair, Session};
 use homectl_proto::{
-    msg::{Credit, Done, Eof, Hello, Id, Reject, RunAsWire, TaskMsg, Welcome},
+    msg::{Credit, Done, Eof, Hello, Id, Reject, RunAsWire, TaskMsg, UpdateGet, Welcome},
     Control, Frame,
 };
 use serde_json::{json, Value};
@@ -148,13 +148,46 @@ impl Peer {
     }
 
     pub fn reject(&mut self, code: &str, retry_after_s: u64) {
+        self.reject_with(code, retry_after_s, false);
+    }
+
+    pub fn reject_with(&mut self, code: &str, retry_after_s: u64, update: bool) {
         self.send(Control::Reject(Reject {
             code: code.into(),
             server_min: 1,
             server_max: 1,
-            update: false,
+            update,
             retry_after_s,
         }));
+    }
+
+    pub fn update_get(&mut self) -> UpdateGet {
+        match self.recv() {
+            Msg::Control(Control::UpdateGet(g)) => g,
+            m => panic!("{m:?}"),
+        }
+    }
+
+    /// Отдаёт файл, соблюдая окно.
+    pub fn serve(&mut self, bytes: &[u8]) {
+        let get = self.update_get();
+        assert_eq!(get.sha256, homectl_manifest::sha256_hex(bytes));
+        assert!(get.id >= homectl_proto::frame::AGENT_ID_BASE);
+        let mut window = homectl_proto::INITIAL_WINDOW as usize;
+        for part in bytes.chunks(32 * 1024) {
+            while window < part.len() {
+                match self.recv() {
+                    Msg::Control(Control::Credit(c)) => {
+                        assert_eq!((c.id, c.stream), (get.id, 3));
+                        window += c.bytes as usize;
+                    }
+                    m => panic!("{m:?}"),
+                }
+            }
+            self.file(get.id, part);
+            window -= part.len();
+        }
+        self.update_end(get.id);
     }
 
     pub fn try_recv(&mut self) -> Option<Msg> {
@@ -188,6 +221,34 @@ impl Peer {
         let got = self.try_recv();
         self.ws.get_ref().set_read_timeout(Some(WAIT)).unwrap();
         assert_eq!(got, None);
+    }
+
+    /// Тишина, если не считать `credit`; соединение живо.
+    pub fn assert_silent_but_credit(&mut self, wait: Duration) {
+        self.ws.get_ref().set_read_timeout(Some(wait)).unwrap();
+        loop {
+            match self.ws.read() {
+                Ok(Message::Binary(b)) => {
+                    let plain = self.session.decrypt(&b).unwrap();
+                    let Frame::Control(j) = Frame::decode(&plain).unwrap() else {
+                        panic!("данные");
+                    };
+                    let c = Control::parse(j).unwrap();
+                    assert!(matches!(c, Control::Credit(_) | Control::Ping(_)), "{c:?}");
+                }
+                Ok(m) => panic!("{m:?}"),
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        self.ws.get_ref().set_read_timeout(Some(WAIT)).unwrap();
     }
 
     /// Обрыв без прощания.

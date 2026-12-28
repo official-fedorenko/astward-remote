@@ -176,6 +176,8 @@ fn spawn_detached(task: &Task) -> Result<Done, Fail> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     platform::detach(&mut cmd);
+    // Отсоединённое остановку агента переживёт.
+    cmd.env_remove(homectl_module_sdk::TASK_OF);
     let child = cmd.spawn()?;
     Ok(Done::result(json!({"pid": child.id()})))
 }

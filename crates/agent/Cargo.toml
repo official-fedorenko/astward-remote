@@ -49,3 +49,6 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+
+[dev-dependencies]
+homectl-manifest = { workspace = true, features = ["sign"] }

@@ -29,6 +29,11 @@ pub enum Ask {
     Consumed { id: u64, bytes: u64 },
     /// Список модулей изменился.
     Modules,
+    /// Сообщить серверу `error`.
+    Error {
+        code: &'static str,
+        reference: String,
+    },
 }
 
 /// Объём данных в канале ограничен окном, которое проверяет поток соединения.

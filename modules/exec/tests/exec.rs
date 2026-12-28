@@ -328,6 +328,40 @@ fn closing_the_terminal_ends_the_whole_session() {
     }
 }
 
+/// Служба держит SIGINT и SIGTERM закрытыми, но её программам это передаваться не должно.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_and_kill_work_under_the_service() {
+    let _mask = homectl_agent::service::Signals::block();
+    let (_s, dir, _a, mut p) = setup();
+    let mut t = Screen::open(&mut p, &dir);
+    t.enter(&joined("гот", "ов"));
+    t.wait("готов");
+    t.enter("grep SigBlk /proc/self/status | tr -d '[:space:]'");
+    t.wait("SigBlk:0000000000000000");
+    let start = Instant::now();
+    t.enter("sleep 15");
+    std::thread::sleep(Duration::from_millis(500));
+    t.p.data(1, b"\x03");
+    t.enter(&joined("пре", "рвано"));
+    t.wait("прервано");
+    assert!(start.elapsed() < Duration::from_secs(10));
+    t.enter("exit");
+    p.finish(1);
+
+    let args = json!({"cmd": "exec sleep 30", "detached": true});
+    p.task(2, "exec", "spawn", args, Some(60_000));
+    let pid = p.finish(2).done().result["pid"].as_u64().unwrap() as u32;
+    std::thread::sleep(Duration::from_millis(300));
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    assert!(status.contains("SigBlk:\t0000000000000000"), "{status}");
+    let kill = std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .status();
+    assert!(kill.unwrap().success());
+    assert_dies(pid);
+}
+
 /// Модуль завис: терминал вне его группы процессов, и убрать его должен агент.
 #[cfg(unix)]
 #[test]

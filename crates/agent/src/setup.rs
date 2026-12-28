@@ -6,7 +6,9 @@ use crate::{
     runner::{Agent, Exit, Stopper},
     service,
     state::{Data, Status},
-    sysinfo, VERSION,
+    sysinfo,
+    update::{self, Outcome},
+    VERSION,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -54,6 +56,9 @@ impl Options {
         for service in [first, !first] {
             let wanted = self.place(service)?;
             match Place::read(&wanted.program) {
+                // Запись о службе в каталоге пользователя подложена.
+                Ok(p) if p.service != service => {}
+                Ok(p) if self.service_name.as_ref().is_some_and(|n| *n != p.name) => {}
                 Ok(p) => return Ok(Some(p)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
@@ -61,6 +66,36 @@ impl Options {
         }
         Ok(None)
     }
+}
+
+/// Каталог данных агента, чьей задачей запущена программа.
+const TASK_OF: &str = homectl_module_sdk::TASK_OF;
+
+/// Всё, что запустит этот процесс, будет знать, чьей задачей оно запущено.
+pub(crate) fn mark_tasks(place: &Place) {
+    std::env::set_var(TASK_OF, &place.data);
+}
+
+/// Остановка агента завершила бы его задачу вместе с этой программой на полпути.
+fn refuse_own_task(place: &Place) -> io::Result<()> {
+    if std::env::var_os(TASK_OF).is_some_and(|d| same_file(Path::new(&d), &place.data)) {
+        return Err(io::Error::other(
+            "эта команда запущена через самого агента, и его остановка её прервёт; \
+             обновляйте и удаляйте агента из панели или запустите через exec.spawn",
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_foreign(place: &Place) -> io::Result<()> {
+    if service::is_ours(place)? {
+        return Ok(());
+    }
+    let (name, exe) = (&place.name, place.exe());
+    Err(invalid(format!(
+        "автозапуск {name} ведёт не на {}",
+        exe.display()
+    )))
 }
 
 /// `ask` запрашивает строку подключения, если без неё не обойтись.
@@ -88,6 +123,12 @@ pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Res
     } else if service::exists(&place)? {
         // Чужую службу с тем же именем трогать нельзя.
         return Err(invalid(format!("имя {} уже занято", place.name)));
+    }
+
+    refuse_own_task(&place)?;
+    refuse_foreign(&place)?;
+    if let Some(user) = &o.run_user {
+        crate::modules::check_run_user(user)?;
     }
 
     // Всё, что может не понравиться во вводе, выясняется до первых изменений.
@@ -123,6 +164,8 @@ pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Res
         }
     }
     data.forget_status();
+    // Поставленное вручную важнее незаконченного обновления и прошлых неудач.
+    data.forget_journal();
     place.save()?;
     copy_program(&place)?;
     drop(lock);
@@ -187,18 +230,22 @@ fn wait_lock(data: &Data) -> io::Result<File> {
     }
 }
 
+pub(crate) fn create_program(path: &Path) -> io::Result<File> {
+    let _ = fs::remove_file(path);
+    let mut open = OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o755);
+    open.open(path)
+}
+
 fn copy_program(place: &Place) -> io::Result<()> {
     let (from, to) = (std::env::current_exe()?, place.exe());
     if same_file(&from, &to) {
         return Ok(());
     }
-    let new = place.program.join(format!("{}.new", place.bin));
-    let _ = fs::remove_file(&new);
-    let mut open = OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o755);
-    let mut f = open.open(&new)?;
+    let new = place.new_exe();
+    let mut f = create_program(&new)?;
     // Не fs::copy: оно перенесло бы права источника и метку «скачано из интернета».
     io::copy(&mut File::open(from)?, &mut f)?;
     f.sync_all()?;
@@ -207,7 +254,7 @@ fn copy_program(place: &Place) -> io::Result<()> {
     retry(|| fs::rename(&new, &to))
 }
 
-fn retry(f: impl Fn() -> io::Result<()>) -> io::Result<()> {
+pub(crate) fn retry(f: impl Fn() -> io::Result<()>) -> io::Result<()> {
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         match f() {
@@ -228,6 +275,8 @@ pub fn uninstall(place: &Place) -> io::Result<()> {
             "службу удаляет только администратор (root)",
         ));
     }
+    refuse_own_task(place)?;
+    refuse_foreign(place)?;
     service::stop(place)?;
     let data = Data::peek(&place.data, &place.program);
     if place.data.is_dir() {
@@ -253,28 +302,59 @@ fn remove(place: &Place) -> io::Result<()> {
     if place.data != place.program {
         let _ = fs::remove_dir(&place.data);
     }
-    let _ = fs::remove_file(place.program.join(format!("{}.new", place.bin)));
+    gone(retry(|| fs::remove_file(place.new_exe())))?;
     gone(fs::remove_file(place.file()))?;
-    service::remove_program(&place.exe(), &place.program)
+    service::remove_program(place)
+}
+
+/// Чем закончилась работа установленного агента.
+#[derive(Debug, PartialEq)]
+pub enum End {
+    Stopped,
+    /// Программа заменена новой: автозапуск должен запустить её.
+    Restart,
 }
 
 /// Работа службы и автозапуска. `ready` получает способ остановить агента.
-pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<()> {
+pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<End> {
     let data = place.open()?;
     let Some(lock) = data.lock()? else {
         return Err(io::Error::other("агент с этим каталогом уже запущен"));
     };
-    log!("homectl-agent {VERSION}, {} {}", kind(place), place.name);
-    let mut agent = Agent::new(data)?;
-    agent.set_installed();
-    ready(agent.stopper());
-    if agent.run() == Exit::Uninstall {
-        log!("удаление по команде сервера");
-        drop((agent, lock));
-        log::close_file();
-        remove(place)?;
+    mark_tasks(place);
+    let version = &update::rules().version;
+    log!("homectl-agent {version}, {} {}", kind(place), place.name);
+    let stopper = Stopper::new()?;
+    let mut ready = Some(ready);
+    let mut trial = update::recover(place, &data);
+    loop {
+        if let Some(t) = trial.take() {
+            if let Some(f) = ready.take() {
+                f(stopper.clone());
+            }
+            match update::watch(place, &data, t, &stopper) {
+                Outcome::Stopped => return Ok(End::Stopped),
+                Outcome::Replaced => return Ok(End::Restart),
+                Outcome::Uninstall => break,
+                Outcome::Returned => {}
+            }
+        }
+        let mut agent = Agent::with_stopper(data.clone(), stopper.clone())?;
+        agent.set_installed(Some(place));
+        if let Some(f) = ready.take() {
+            f(stopper.clone());
+        }
+        match agent.run() {
+            Exit::Stopped => return Ok(End::Stopped),
+            Exit::Uninstall => break,
+            Exit::Leave => trial = update::recover(place, &data),
+        }
     }
-    Ok(())
+    log!("удаление по команде сервера");
+    drop(lock);
+    log::close_file();
+    remove(place)?;
+    Ok(End::Stopped)
 }
 
 pub fn status(place: Option<&Place>, dir: PathBuf) -> io::Result<()> {
@@ -318,6 +398,17 @@ fn details(data: &Data, out: &mut impl Write) -> io::Result<()> {
             "последнее состояние"
         };
         writeln!(out, "{was}: {} {} {}", s.state, s.endpoint, s.detail)?;
+    }
+    let update = data.journal();
+    if let Some(t) = &update.trial {
+        writeln!(out, "обновление: версия {} на испытании", t.build.version)?;
+    }
+    for f in update.failures.values() {
+        let (version, count) = (&f.version, f.count);
+        writeln!(
+            out,
+            "обновление: версия {version} не подошла, неудач: {count}"
+        )?;
     }
     if let Some(u) = &config.run_user {
         writeln!(out, "действия от пользователя: {u}")?;
