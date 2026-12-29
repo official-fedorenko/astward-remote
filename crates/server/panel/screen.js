@@ -4,6 +4,13 @@ const LIMIT = 2 * 1024 * 1024;
 const SIDE = 1920;
 const SIDE_FULL = 4096;
 const RETRY_MS = 60000;
+const AVC = 'avc1.42E02A';
+// Реже, чем принимает модуль (раз в секунду): сеть может сблизить две просьбы.
+const KEY_MS = 1200;
+const STUCK_MS = 2000;
+const NO_KEY_MS = 5000;
+const QUEUE = 64;
+const AREAS = 64;
 
 // ---------- Записи ----------
 
@@ -43,8 +50,15 @@ export function parse(b) {
   const u32 = (at) => v.getUint32(at, true);
   switch (b[0]) {
     case 1: return { ...JSON.parse(new TextDecoder().decode(b.subarray(1))), kind: 'hello' };
-    case 2: return { kind: 'frame', no: u32(1), width: u16(9), height: u16(11), whole: (b[13] & 1) !== 0, tiles: u16(14) };
+    case 2: return { kind: 'frame', no: u32(1), width: u16(9), height: u16(11), whole: (b[13] & 1) !== 0, video: (b[13] & 2) !== 0, tiles: u16(14) };
     case 3: return { kind: 'tile', no: u32(1), x: u16(5), y: u16(7), width: u16(9), height: u16(11), jpeg: b.subarray(13) };
+    case 4: {
+      if (u16(6) > AREAS) throw new Error('слишком много областей');
+      const areas = [];
+      const end = 8 + u16(6) * 8;
+      for (let at = 8; at < end; at += 8) areas.push({ x: u16(at), y: u16(at + 2), width: u16(at + 4), height: u16(at + 6) });
+      return { kind: 'video', no: u32(1), key: (b[5] & 1) !== 0, areas, data: b.subarray(end) };
+    }
     case 5: {
       const s = { kind: 'shape', width: u16(1), height: u16(3), x: u16(5), y: u16(7), rgba: b.subarray(9) };
       if (s.width > 128 || s.height > 128 || s.rgba.length !== s.width * s.height * 4) throw new Error('неверный курсор');
@@ -82,7 +96,16 @@ export const to = {
   release: () => record(7),
   select: (display, side) => record(8, [1, display], [2, side]),
   pause: (on) => record(9, [1, on ? 1 : 0]),
+  video: (on) => record(10, [1, on ? 1 : 0]),
 };
+
+/** Что просить у модуля. WebCodecs нет вовсе без HTTPS и в части браузеров. */
+export async function codecs() {
+  try {
+    if ((await VideoDecoder.isConfigSupported({ codec: AVC, optimizeForLatency: true })).supported) return 'h264,jpeg';
+  } catch { /* остаётся JPEG */ }
+  return 'jpeg';
+}
 
 /** Точка картинки в долях монитора. */
 export const unit = (x, size) => Math.floor(((2 * Math.min(size - 1, Math.max(0, Math.floor(x))) + 1) * 65536) / (2 * size));
@@ -172,6 +195,10 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
   let display = 0;
   let side = SIDE;
   let state = 0;
+  let picture = null;
+  // Сбои видео считаются на всю страницу: после второго и новые задачи просят только JPEG.
+  let failures = 0;
+  const known = codecs();
 
   const canvas = h('canvas', { width: 1, height: 1, 'aria-hidden': 'true' });
   const paint = canvas.getContext('2d', { alpha: false });
@@ -201,6 +228,7 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
     ws = null;
     live = false;
     clearTimeout(timer);
+    picture?.stop();
     old?.close();
   }
 
@@ -208,7 +236,7 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
   async function start(wanted) {
     const mine = ++turn;
     if (!task) say('Подключаемся…');
-    const args = { max_side: side, codecs: 'jpeg' };
+    const args = { max_side: side, codecs: failures > 1 ? 'jpeg' : await known };
     if (display) args.display = display;
     let r;
     try {
@@ -237,7 +265,7 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
     const mine = (ws = new WebSocket(wsUrl(`/tasks/${task}/stream`)));
     ws.binaryType = 'arraybuffer';
     let records = null;
-    const feed = frames(mine);
+    const { feed } = (picture = frames(mine));
     ws.onmessage = (e) => {
       if (ws !== mine) return;
       if (typeof e.data === 'string') {
@@ -265,6 +293,7 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
       if (ws !== mine) return;
       ws = null;
       live = false;
+      picture.stop();
       lostAt ||= Date.now();
       // 4001: экран забрало другое окно, спорить с ним нельзя.
       if (e.code === 4001 || Date.now() - lostAt > RETRY_MS) return void ask();
@@ -306,37 +335,233 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
 
   // ---------- Картинка ----------
 
-  /** Собирает кадры одного подключения и рисует их по порядку. */
+  /** Собирает кадры одного подключения и рисует их по порядку: плитки JPEG вперемешку с видео. */
   function frames(mine) {
     let frame = null;
-    let line = Promise.resolve();
-    const draw = async ({ no, width, height, jobs }) => {
-      const tiles = await Promise.all(jobs);
-      if (ws === mine) {
-        if (canvas.width !== width || canvas.height !== height) { Object.assign(canvas, { width, height }); layout(); }
-        for (const t of tiles) if (t.bitmap) paint.drawImage(t.bitmap, t.x, t.y);
-        send(to.ack(no));
-        if (!shown) { shown = true; say(''); }
+    const queue = [];
+    let tick = 0;
+    let spare = 0;
+
+    function free(f) {
+      if (!f) return;
+      f.dead = true;
+      for (const t of f.bitmaps) t.bitmap.close();
+      f.image?.close();
+    }
+
+    // Запасной таймер: без видимой вкладки кадров экрана у браузера нет, а подтверждать надо.
+    function plan() {
+      if (tick || !queue[0]?.ready) return;
+      tick = requestAnimationFrame(show);
+      spare = setTimeout(show, 100);
+    }
+    function unplan() {
+      cancelAnimationFrame(tick);
+      clearTimeout(spare);
+      tick = 0;
+    }
+
+    function show() {
+      unplan();
+      let no = null;
+      let drawn = false;
+      while (queue[0]?.ready) {
+        const f = queue.shift();
+        no = f.no;
+        try { drawn = (f.areas ? drawVideo(f) : drawTiles(f)) || drawn; } catch { if (f.areas) fail(); }
+        free(f);
       }
-      for (const t of tiles) t.bitmap?.close();
-    };
-    return (r) => {
-      if (r.kind === 'hello') { frame = null; return hello(r); }
+      if (no === null) return;
+      send(to.ack(no));
+      if (drawn && !shown) { shown = true; say(''); }
+    }
+
+    function resize({ width, height }) {
+      if (canvas.width === width && canvas.height === height) return false;
+      Object.assign(canvas, { width, height });
+      layout();
+      return true;
+    }
+
+    function drawTiles(f) {
+      if (resize(f) || f.whole) debt = [];
+      for (const t of f.bitmaps) paint.drawImage(t.bitmap, t.x, t.y);
+      return true;
+    }
+
+    // ---------- Видео ----------
+
+    let avc = null;
+    let decoder = null;
+    // Области пропущенных кадров: их дорисует следующий кадр видео, в нём картинка целиком.
+    let debt = [];
+    // С какого времени ждём картинку: от декодера, а без него — ключевой кадр от модуля.
+    let since = 0;
+    let asked = -KEY_MS;
+    let wanted = false;
+    let guard = 0;
+    let looked = 0;
+
+    function owe(f) {
+      const covers = (a, b) => a.x <= b.x && a.y <= b.y && a.x + a.width >= b.x + b.width && a.y + a.height >= b.y + b.height;
+      for (const a of f.areas) if (!debt.some((b) => covers(b, a))) debt = [...debt.filter((b) => !covers(a, b)), a];
+      if (debt.length > 8 * AREAS) debt = [{ x: 0, y: 0, width: f.width, height: f.height }];
+    }
+
+    function drawVideo(f) {
+      owe(f);
+      const next = queue[0];
+      // Следующий кадр уже готов и закроет эти же места: рисовать оба за один кадр экрана незачем.
+      if (!f.image || (next?.ready && next.image && next.width === f.width && next.height === f.height)) return false;
+      if (resize(f)) debt = [{ x: 0, y: 0, width: f.width, height: f.height }];
+      for (const a of debt) {
+        // Картинка дополнена до чётной, лишнее рисовать нельзя.
+        const [w, h_] = [Math.min(a.width, f.width - a.x), Math.min(a.height, f.height - a.y)];
+        if (w > 0 && h_ > 0) paint.drawImage(f.image, a.x, a.y, w, h_, a.x, a.y, w, h_);
+      }
+      debt = [];
+      return true;
+    }
+
+    function skip(f) { f.ready = true; plan(); }
+
+    function closeDecoder() {
+      const old = decoder;
+      decoder = null;
+      since = 0;
+      wanted = false;
+      if (old && old.state !== 'closed') old.close();
+    }
+
+    function open() {
+      closeDecoder();
+      const d = (decoder = new VideoDecoder({
+        output: (image) => { if (d === decoder) got(image); else image.close(); },
+        error: (e) => { if (d === decoder) fail(e); },
+      }));
+      d.configure({ codec: avc, optimizeForLatency: true });
+    }
+
+    function decode(f, r) {
+      if (!avc || failures > 1) return skip(f);
+      if (!decoder && !r.key) { skip(f); return askKey(); }
+      try {
+        if (!decoder) open();
+        expect();
+        decoder.decode(new EncodedVideoChunk({ type: r.key ? 'key' : 'delta', timestamp: r.no, data: r.data }));
+      } catch (e) { fail(e); }
+    }
+
+    function got(image) {
+      const at = queue.findIndex((f) => f.areas && !f.ready && f.no === image.timestamp);
+      if (at < 0) return image.close();
+      const f = queue[at];
+      if (image.displayWidth < f.width || image.displayHeight < f.height) { image.close(); return fail(); }
+      f.image = image;
+      // Порядок в потоке прямой: раньше этого декодер уже ничего не отдаст.
+      for (const old of queue.slice(0, at + 1)) if (old.areas) old.ready = true;
+      since = queue.some((q) => q.areas && !q.ready) ? performance.now() : 0;
+      plan();
+    }
+
+    /** Один раз — новый декодер с ключевого кадра, при повторе только JPEG. */
+    function fail(e) {
+      closeDecoder();
+      const lost = queue.filter((f) => f.areas && !f.ready);
+      lost.forEach(skip);
+      // Браузер отбирает простаивающий декодер у вкладки в фоне: это не поломка.
+      if (e?.name === 'QuotaExceededError' && (document.hidden || !lost.length)) return void (lost.length && askKey());
+      if (++failures > 1) send(to.video(false)); else askKey();
+    }
+
+    function askKey() {
+      wanted = true;
+      expect();
+      flushKey();
+    }
+    function flushKey() {
+      const now = performance.now();
+      if (!wanted || now - asked < KEY_MS) return;
+      wanted = false;
+      asked = now;
+      send(to.video(true));
+    }
+
+    function expect() {
+      since ||= performance.now();
+      if (guard) return;
+      looked = performance.now();
+      guard = setInterval(check, 250);
+    }
+    function check() {
+      const now = performance.now();
+      // После сна компьютера и в фоне часы ушли вперёд, а декодер работать не мог.
+      const slept = document.hidden || now - looked > 1500;
+      looked = now;
+      if (!since) { clearInterval(guard); guard = 0; return; }
+      if (slept) since = now;
+      else if (decoder && now - since > STUCK_MS) fail();
+      else if (!decoder && now - since > NO_KEY_MS) {
+        // Ключевого кадра так и нет: новый декодер тут не поможет.
+        failures = 1;
+        fail();
+      } else flushKey();
+    }
+
+    // ---------- Записи ----------
+
+    function begin(r) {
+      if (!r.width || !r.height || r.width > SIDE_FULL || r.height > SIDE_FULL || (r.video && r.tiles)) throw new Error('неверный кадр');
+      // Модуль держит не больше шести неподтверждённых.
+      if (queue.length >= QUEUE) throw new Error('слишком много кадров');
+      free(frame);
+      frame = { ...r, left: r.video ? 1 : r.tiles, jobs: [], bitmaps: [], areas: null, image: null, ready: false, dead: false };
+    }
+
+    function tile(f, r) {
+      f.jobs.push(createImageBitmap(new Blob([r.jpeg], { type: 'image/jpeg' })).then((bitmap) => {
+        if (f.dead) bitmap.close(); else f.bitmaps.push({ bitmap, x: r.x, y: r.y });
+      }, () => {}));
+    }
+
+    /** Всё, что было до нового `hello`, уже не нужно: за ним идёт кадр целиком. */
+    function reset() {
+      free(frame);
+      frame = null;
+      closeDecoder();
+      unplan();
+      debt = [];
+      const last = queue.at(-1);
+      queue.splice(0).forEach(free);
+      return last;
+    }
+
+    function feed(r) {
+      if (r.kind === 'hello') {
+        const last = reset();
+        if (last) send(to.ack(last.no));
+        avc = r.codec === 'h264' ? String(r.avc ?? AVC) : null;
+        if (avc && failures > 1) send(to.video(false));
+        return hello(r);
+      }
       if (r.kind === 'shape') return shape(r);
       if (r.kind === 'cursor') { remote = r.x === 65535 && r.y === 65535 ? null : r; return place(); }
       if (r.kind === 'state') { state = r.state; return say(''); }
-      if (r.kind === 'frame') {
-        if (!r.width || !r.height || r.width > SIDE_FULL || r.height > SIDE_FULL) throw new Error('неверный размер');
-        frame = { ...r, jobs: [] };
-      } else {
-        if (frame?.no !== r.no) throw new Error('чужая плитка');
-        frame.jobs.push(createImageBitmap(new Blob([r.jpeg], { type: 'image/jpeg' })).catch(() => null).then((bitmap) => ({ bitmap, x: r.x, y: r.y })));
+      if (r.kind === 'frame') begin(r);
+      else {
+        if (frame?.no !== r.no || frame.video !== (r.kind === 'video')) throw new Error('чужая часть кадра');
+        frame.left--;
+        if (r.kind === 'tile') tile(frame, r); else frame.areas = r.areas;
       }
-      if (frame.jobs.length < frame.tiles) return;
-      const whole = frame;
+      if (frame.left) return;
+      const f = frame;
       frame = null;
-      line = line.then(() => draw(whole));
-    };
+      queue.push(f);
+      if (f.areas) decode(f, r);
+      else Promise.all(f.jobs).then(() => skip(f));
+    }
+
+    return { feed, stop() { reset(); clearInterval(guard); guard = 0; } };
   }
 
   let shown = false;
