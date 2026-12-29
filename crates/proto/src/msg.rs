@@ -86,6 +86,9 @@ pub struct Hello {
     /// Машина просит владельца подключить её кнопкой в панели.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pair: bool,
+    /// Соединение установщика: сразу закроется, задач по нему не слать.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
 }
 
 /// Ответ на `hello` с `pair`: заявка ждёт владельца, код показать на экране.

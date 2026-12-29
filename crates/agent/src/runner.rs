@@ -399,6 +399,7 @@ pub(crate) fn hello() -> Hello {
         meta: sysinfo::meta(String::new()),
         enroll_token: None,
         pair: false,
+        temporary: false,
     }
 }
 
