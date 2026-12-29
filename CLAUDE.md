@@ -5,7 +5,7 @@
 Читать перед работой: `docs/decisions.md` (решения и состояние), `docs/protocol.md` (протокол),
 `docs/plugins.md` (модули), `docs/design.md` (устройство, API, ключи). Решения заново не обсуждать; ошибку в документе назвать и предложить правку.
 
-- Проверка: `MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu -- bash /mnt/e/claude/homectl/tools/check.sh` (fmt, clippy, тесты Linux и Windows параллельно; `size` измеряет бинарники).
+- Проверка: `MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu -- bash /mnt/e/claude/homectl/tools/check.sh` (fmt, clippy, тесты Linux и Windows параллельно; `size` измеряет бинарники). Слот агента (`-s имя`) удалять, когда агент закончил: `rm -rf ~/.cache/homectl-target/ИМЯ` в WSL; забытые `check.sh` убирает сам через сутки. Образ Linux: `E:\wsl\Ubuntu`.
 - Копию проекта с намеренными поломками собирать только в своём каталоге сборки (`-s` с новым именем или другой `CARGO_TARGET_DIR`): cargo путает её с настоящей и берёт сломанную сборку из кэша. Каталоги `dist` и `release` для этого не использовать.
 - Агент и модули без tokio и тяжёлых крейтов. Новую зависимость обосновать размером.
 - Всё от сети, модулей и LLM считать недоверенным: ограничивать размеры, не паниковать, в релизе `panic = "abort"`.

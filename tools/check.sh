@@ -17,6 +17,10 @@ ft=(); case " ${pk[*]} " in *" --workspace "*|*" homectl-manifest "*) ft=(--feat
 root="$HOME/.cache/homectl-target"; base="$root/$slot"; logs="$base/logs"; mkdir -p "$logs"
 exec 8>"$root/lock1" 9>"$root/lock2"
 until flock -n 8 || flock -n 9; do sleep 1; done
+# Слоты, которые сутки никто не трогал, удаляются: иначе за два дня набегает 50 ГБ.
+for old in "$root"/*/logs; do
+  [ "$old" != "$logs" ] && [ -z "$(find "$old" -mmin -1440 -print -quit)" ] && [ -d "${old%/logs}/linux" ] && rm -rf "${old%/logs}"
+done
 WIN=x86_64-pc-windows-gnu; MUSL=x86_64-unknown-linux-musl
 # Windows-тесты запускаются на самой Windows через interop WSL.
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
@@ -35,4 +39,5 @@ for t in "$@"; do
   if wait "${pid[$t]}"; then echo "OK $t"; grep -E '^test result|^[0-9]+ .*release' "$logs/$t.log"
   else rc=1; echo "FAILED $t"; tail -n 60 "$logs/$t.log"; fi
 done
+gb=$(du -xs --block-size=1G "$root" | cut -f1); [ "$gb" -gt 40 ] && echo "ВНИМАНИЕ: каталоги сборки заняли $gb ГБ ($root)"
 exit $rc
