@@ -374,6 +374,61 @@ fn whole_session() {
     );
 }
 
+/// Полоска этого модуля.
+fn badge(live: &Live) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::{
+        core::w,
+        Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GetWindowThreadProcessId, IsWindowVisible,
+        },
+    };
+    let mut after = None;
+    loop {
+        // SAFETY: строка постоянная, указатель на локальную переменную.
+        unsafe {
+            let found = FindWindowExW(None, after, w!("homectl-screen-live"), None).ok()?;
+            let mut process = 0;
+            GetWindowThreadProcessId(found, Some(&mut process));
+            if process == live.child.id() {
+                return IsWindowVisible(found).as_bool().then_some(found);
+            }
+            after = Some(found);
+        }
+    }
+}
+
+/// Закрытая полоска возвращается один раз, потом сеанс заканчивается.
+#[test]
+fn no_badge_no_session() {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+    };
+    let _one = alone();
+    let Some((mut live, _)) = greeted(json!({})) else {
+        return;
+    };
+    let close = |window| {
+        // SAFETY: окно своего же дочернего процесса.
+        unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    };
+    let first = badge(&live).expect("нет полоски");
+    close(first);
+    let until = Instant::now() + Duration::from_secs(5);
+    let second = loop {
+        assert!(Instant::now() < until, "полоска не вернулась");
+        // Идут кадры и курсор, но не конец задачи.
+        let got = live.next(Duration::from_millis(50));
+        assert!(!matches!(got, Got::Last(_)), "{got:?}");
+        match badge(&live) {
+            Some(w) if w != first => break w,
+            _ => {}
+        }
+    };
+    close(second);
+    assert_eq!(live.last()["code"], "internal");
+}
+
 #[test]
 fn bad_record_ends_task() {
     let _one = alone();

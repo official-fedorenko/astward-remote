@@ -40,8 +40,8 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
-                GetMessageExtraInfo, GetMessageW, GetWindow, GetWindowRect, LoadCursorW,
-                PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW,
+                GetMessageExtraInfo, GetMessageW, GetWindow, GetWindowRect, IsWindowVisible,
+                LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW,
                 SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
                 ShowWindow, CS_HREDRAW, CS_VREDRAW, GW_OWNER, HWND_TOPMOST, IDC_HAND, LWA_ALPHA,
                 MA_NOACTIVATE, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -91,7 +91,7 @@ pub struct Badge {
 }
 
 impl Badge {
-    pub fn show(control: bool, monitor: Rect) -> Self {
+    pub fn show(control: bool, monitor: Rect) -> Result<Self, Fail> {
         let text = if control {
             "Экраном управляют из панели"
         } else {
@@ -104,26 +104,37 @@ impl Badge {
                 y: monitor.y,
             };
             let window = open(false, text, anchor);
-            let _ = tell.send(window.as_ref().map_or(0, |w| w.0 as isize));
-            if window.is_ok() {
+            let shown = window.is_ok();
+            let _ = tell.send(window.map(|w| w.0 as isize));
+            if shown {
                 pump();
             }
         });
-        Self {
-            window: told.recv().unwrap_or(0),
-            thread: Some(thread),
+        match told.recv() {
+            Ok(Ok(window)) => Ok(Self {
+                window,
+                thread: Some(thread),
+            }),
+            _ => Err(not_shown()),
         }
+    }
+
+    /// `false`: полоску закрыли или спрятали.
+    pub fn is_alive(&self) -> bool {
+        let runs = self.thread.as_ref().is_some_and(|t| !t.is_finished());
+        // SAFETY: без указателей.
+        runs && unsafe { IsWindowVisible(HWND(self.window as *mut _)) }.as_bool()
     }
 }
 
 impl Drop for Badge {
     fn drop(&mut self) {
-        if self.window != 0 {
-            let window = HWND(self.window as *mut _);
-            // SAFETY: окно живёт, пока его поток не получит это сообщение.
-            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        }
         if let Some(thread) = self.thread.take() {
+            if !thread.is_finished() {
+                let window = HWND(self.window as *mut _);
+                // SAFETY: окно живёт, пока его поток не получит это сообщение.
+                let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
             let _ = thread.join();
         }
     }
@@ -166,7 +177,6 @@ pub fn touch(x: i32, y: i32) -> Result<(), Fail> {
             return Ok(());
         }
     }
-    let failed = || Fail::internal("полоска на экране не появилась");
     let program = std::env::current_exe()?;
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let mut badge = Command::new(program);
@@ -182,16 +192,20 @@ pub fn touch(x: i32, y: i32) -> Result<(), Fail> {
     let free = badge.creation_flags((CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW).0);
     if free.spawn().is_err() {
         let tied = badge.creation_flags(CREATE_NO_WINDOW.0);
-        tied.spawn().map_err(|_| failed())?;
+        tied.spawn().map_err(|_| not_shown())?;
     }
     let until = Instant::now() + Duration::from_secs(4);
     while find(ASSIST, None).is_none() {
         if Instant::now() > until {
-            return Err(failed());
+            return Err(not_shown());
         }
         thread::sleep(Duration::from_millis(5));
     }
     Ok(())
+}
+
+fn not_shown() -> Fail {
+    Fail::internal("полоска на экране не появилась")
 }
 
 /// Уводит полоску, если точка под её кнопкой.
@@ -322,6 +336,10 @@ unsafe extern "system" fn handle(w: HWND, message: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             WM_HOTKEY => stop(strip),
+            // Без кнопки полоска не нужна.
+            WM_CLOSE if w == strip.button => {
+                let _ = DestroyWindow(strip.window);
+            }
             TOUCH if strip.assist => {
                 if !strip.stopped {
                     strip.anchor = POINT {
@@ -353,21 +371,22 @@ unsafe extern "system" fn handle(w: HWND, message: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn stop(mut strip: Strip) {
-    if desktop::stop().is_ok() {
-        strip.text = "Остановлено на 10 минут";
-        strip.stopped = true;
-        if strip.assist {
-            strip.until = Some(Instant::now() + FAREWELL);
-        }
-    } else {
-        strip.text = "Остановить не удалось";
+    let written = desktop::stop().is_ok();
+    strip.stopped = true;
+    if strip.assist {
+        // Запрет не записался: его держит сам этот процесс.
+        let stay = if written { FAREWELL } else { desktop::STOP_FOR };
+        strip.until = Some(Instant::now() + stay);
     }
+    strip.text = if written || strip.assist {
+        "Остановлено на 10 минут"
+    } else {
+        "Остановлено"
+    };
     STRIP.set(Some(strip));
     // SAFETY: окна этого потока.
     unsafe {
-        if strip.stopped {
-            let _ = ShowWindow(strip.button, SW_HIDE);
-        }
+        let _ = ShowWindow(strip.button, SW_HIDE);
         place(&strip);
         let _ = InvalidateRect(Some(strip.window), None, false);
     }

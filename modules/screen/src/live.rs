@@ -53,25 +53,7 @@ pub fn run(task: &Task, inputs: Inputs, out: &Out, control: bool) -> Result<Done
             .ok_or_else(|| Fail::new("no_display", format!("монитора {n} нет")))?,
     };
     let turn = Turn::take(&inputs)?;
-    let shared = Arc::new(Shared {
-        state: Mutex::new(State {
-            viewer: 0,
-            arrivals: 0,
-            control,
-            displays,
-            selected,
-            max_side,
-            layout: 0,
-            paused: false,
-            desk: desktop::state(),
-            elevated: false,
-            flow: Flow::default(),
-            quit: false,
-            ended: false,
-            failed: None,
-        }),
-        changed: Condvar::new(),
-    });
+    let shared = Arc::new(Shared::new(control, displays, selected, max_side));
     let (theirs, to) = (shared.clone(), out.clone());
     std::thread::spawn(move || {
         let failed = Writer::new(&theirs, to).run().err();
@@ -85,6 +67,7 @@ pub fn run(task: &Task, inputs: Inputs, out: &Out, control: bool) -> Result<Done
         turn,
         injector: Injector::new(),
         badge: None,
+        revived: false,
         parser: Parser::default(),
         control,
         active: Instant::now(),
@@ -153,6 +136,28 @@ struct State {
 }
 
 impl Shared {
+    fn new(control: bool, displays: Vec<Display>, selected: Display, max_side: u32) -> Self {
+        Self {
+            state: Mutex::new(State {
+                viewer: 0,
+                arrivals: 0,
+                control,
+                displays,
+                selected,
+                max_side,
+                layout: 0,
+                paused: false,
+                desk: desktop::state(),
+                elevated: false,
+                flow: Flow::default(),
+                quit: false,
+                ended: false,
+                failed: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -226,6 +231,8 @@ struct Reader<'a> {
     // Порядок полей: клавиши отпускаются раньше, чем начнёт следующий сеанс.
     injector: Injector,
     badge: Option<(Rect, Badge)>,
+    /// Пропавшая полоска создаётся заново один раз за сеанс.
+    revived: bool,
     turn: Turn,
     parser: Parser,
     control: bool,
@@ -249,7 +256,7 @@ impl Reader<'_> {
                 Some(Input::Data(bytes)) => self.records(&bytes)?,
                 Some(Input::Event { name, data }) if name == "viewer" => {
                     if let Some(id) = data["id"].as_u64() {
-                        self.viewer(id);
+                        self.viewer(id)?;
                     }
                 }
                 _ => {}
@@ -279,7 +286,7 @@ impl Reader<'_> {
                 .take()
                 .unwrap_or_else(|| Fail::internal("захват закончился")));
         }
-        let moved = s.desk != desk;
+        let again = reachable_again((s.desk, s.elevated), (desk, elevated));
         if (s.desk, s.elevated) != (desk, elevated) {
             (s.desk, s.elevated) = (desk, elevated);
             self.shared.changed.notify_all();
@@ -293,33 +300,47 @@ impl Reader<'_> {
         }
         let place = (s.viewer != 0).then_some(s.selected.rect);
         drop(s);
-        if moved {
+        if again {
             self.injector.release_all();
         }
-        self.mark(place);
+        self.mark(place)
+    }
+
+    /// Полоска: есть, пока есть вкладка, и на том мониторе, который видно. Без неё ни показа,
+    /// ни управления: ошибка заканчивает сеанс.
+    fn mark(&mut self, place: Option<Rect>) -> Result<(), Fail> {
+        if let Some((at, badge)) = &self.badge {
+            if Some(*at) == place {
+                if badge.is_alive() {
+                    return Ok(());
+                }
+                if self.revived {
+                    return Err(Fail::internal("полоску о показе экрана закрывают"));
+                }
+                self.revived = true;
+            }
+        }
+        // Прежняя уходит раньше, чем появится новая.
+        self.badge = None;
+        if let Some(r) = place {
+            self.badge = Some((r, Badge::show(self.control, r)?));
+        }
         Ok(())
     }
 
-    /// Полоска: есть, пока есть вкладка, и на том мониторе, который видно.
-    fn mark(&mut self, place: Option<Rect>) {
-        if self.badge.as_ref().map(|b| b.0) != place {
-            self.badge = None;
-            self.badge = place.map(|r| (r, Badge::show(self.control, r)));
-        }
-    }
-
-    fn viewer(&mut self, id: u64) {
+    fn viewer(&mut self, id: u64) -> Result<(), Fail> {
         self.parser.clear();
         self.injector.release_all();
         self.active = Instant::now();
         let place = self.shared.lock().selected.rect;
         // До первого кадра: незаметно смотреть нельзя.
-        self.mark((id != 0).then_some(place));
+        self.mark((id != 0).then_some(place))?;
         let mut s = self.shared.lock();
         s.viewer = id;
         s.arrivals += 1;
         s.paused = false;
         self.shared.changed.notify_all();
+        Ok(())
     }
 
     fn records(&mut self, bytes: &[u8]) -> Result<(), Fail> {
@@ -355,7 +376,7 @@ impl Reader<'_> {
                 s.max_side = max_side;
                 drop(s);
                 self.injector.release_all();
-                self.mark(Some(place));
+                self.mark(Some(place))?;
                 self.shared.lock().layout += 1;
             }
             // Отпустить можно и на чужом столе.
@@ -413,6 +434,11 @@ fn squeeze(image: &Image, area: Rect, quality: u8) -> Result<Vec<u8>, Fail> {
         }
     }
     Err(Fail::internal("плитка больше 2 МиБ"))
+}
+
+/// Стол или окно, куда ввод не доходил, сменились: отпускание могло пропасть, и его повторяют.
+fn reachable_again(old: (Desktop, bool), new: (Desktop, bool)) -> bool {
+    old.0 != new.0 || old.1 && !new.1
 }
 
 enum Source {
@@ -484,72 +510,77 @@ impl<'a> Writer<'a> {
     }
 
     fn run(&mut self) -> Result<(), Fail> {
-        loop {
-            let mut s = self.shared.lock();
-            if s.quit {
-                return Ok(());
-            }
-            let new_viewer = self.arrivals != s.arrivals;
-            if new_viewer {
-                self.arrivals = s.arrivals;
-                s.flow.forget();
-                let id = s.viewer;
-                drop(s);
-                self.out.event("viewer", json!({ "id": id }))?;
-                if id == 0 {
-                    self.release();
-                } else {
-                    self.greet()?;
-                }
-                continue;
-            }
-            if s.viewer == 0 {
-                drop(self.shared.changed.wait(s));
-                continue;
-            }
-            if self.layout != s.layout {
-                drop(s);
-                self.greet()?;
-                continue;
-            }
-            let state = match (s.desk, s.elevated) {
-                (Desktop::Locked, _) => 1,
-                (Desktop::Secure, _) => 2,
-                (Desktop::Normal, true) => 3,
-                (Desktop::Normal, false) => 0,
-            };
-            let now = Instant::now();
-            let visible = s.desk == Desktop::Normal && !s.paused && !s.flow.silent(now);
-            let free = visible && s.flow.open();
-            let rest = s.flow.idle();
-            drop(s);
+        while self.step()? {}
+        Ok(())
+    }
 
-            if self.state != Some(state) || now >= self.state_at + REMIND {
-                (self.state, self.state_at) = (Some(state), now);
-                self.send(&wire::state(state))?;
-            }
-            if !visible {
-                if now >= self.used_at + RELEASE {
-                    self.source = None;
-                }
-                self.sleep(now + POLL);
-                continue;
-            }
-            self.used_at = now;
-            if now >= self.cursor_at + CURSOR {
-                self.cursor_at = now;
-                self.point()?;
-            }
-            if !free || now < self.next_frame {
-                let until = self.cursor_at + CURSOR;
-                self.sleep(match free {
-                    true => until.min(self.next_frame),
-                    false => until,
-                });
-                continue;
-            }
-            self.frame(rest)?;
+    /// Одно дело или одно ожидание; `false`: пора заканчивать.
+    fn step(&mut self) -> Result<bool, Fail> {
+        let mut s = self.shared.lock();
+        if s.quit {
+            return Ok(false);
         }
+        let new_viewer = self.arrivals != s.arrivals;
+        if new_viewer {
+            self.arrivals = s.arrivals;
+            s.flow.forget();
+            let id = s.viewer;
+            drop(s);
+            self.out.event("viewer", json!({ "id": id }))?;
+            if id == 0 {
+                self.release();
+            } else {
+                self.greet()?;
+            }
+            return Ok(true);
+        }
+        if s.viewer == 0 {
+            drop(self.shared.changed.wait(s));
+            return Ok(true);
+        }
+        if self.layout != s.layout {
+            drop(s);
+            self.greet()?;
+            return Ok(true);
+        }
+        let state = match (s.desk, s.elevated) {
+            (Desktop::Locked, _) => 1,
+            (Desktop::Secure, _) => 2,
+            (Desktop::Normal, true) => 3,
+            (Desktop::Normal, false) => 0,
+        };
+        let now = Instant::now();
+        let visible = s.desk == Desktop::Normal && !s.paused && !s.flow.silent(now);
+        let free = visible && s.flow.open();
+        let rest = s.flow.idle();
+        drop(s);
+
+        if self.state != Some(state) || now >= self.state_at + REMIND {
+            (self.state, self.state_at) = (Some(state), now);
+            self.send(&wire::state(state))?;
+        }
+        if !visible {
+            if now >= self.used_at + RELEASE {
+                self.park();
+            }
+            self.sleep(now + POLL);
+            return Ok(true);
+        }
+        self.used_at = now;
+        if now >= self.cursor_at + CURSOR {
+            self.cursor_at = now;
+            self.point()?;
+        }
+        if !free || now < self.next_frame {
+            let until = self.cursor_at + CURSOR;
+            self.sleep(match free {
+                true => until.min(self.next_frame),
+                false => until,
+            });
+            return Ok(true);
+        }
+        self.frame(rest)?;
+        Ok(true)
     }
 
     fn sleep(&self, until: Instant) {
@@ -564,8 +595,16 @@ impl<'a> Writer<'a> {
         Ok(self.out.data(STREAM, record)?)
     }
 
+    /// Отпускает видеокарту. DXGI, который здесь работал, потом создаётся снова.
+    fn park(&mut self) {
+        if let Some(Source::Dxgi(_)) = self.source.take() {
+            self.better = Some(Instant::now());
+        }
+    }
+
     fn release(&mut self) {
-        (self.source, self.picture) = (None, None);
+        self.park();
+        self.picture = None;
     }
 
     /// `hello` и всё, что вкладка должна узнать заново.
@@ -649,7 +688,7 @@ impl<'a> Writer<'a> {
             Ok(()) => self.failures = 0,
             // Сменился режим или стол: чаще всего пройдёт само.
             Err(e) => {
-                self.source = None;
+                self.park();
                 self.failures += 1;
                 if self.failures > 20 {
                     return Err(e);
@@ -793,5 +832,90 @@ impl<'a> Writer<'a> {
             self.source = Some(Source::Gdi(Grabber::new(self.display.rect)?));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letting_go() {
+        use Desktop::{Normal, Secure};
+        assert!(reachable_again((Normal, true), (Normal, false)));
+        assert!(reachable_again((Normal, false), (Secure, false)));
+        assert!(reachable_again((Secure, false), (Normal, true)));
+        assert!(!reachable_again((Normal, false), (Normal, true)));
+        assert!(!reachable_again((Normal, true), (Normal, true)));
+        assert!(!reachable_again((Normal, false), (Normal, false)));
+    }
+
+    /// Шаги до первого кадра с DXGI; `false`: не дождались.
+    fn dxgi_works(w: &mut Writer) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            w.shared.lock().flow.forget();
+            w.step().unwrap();
+            if matches!(w.source, Some(Source::Dxgi(_))) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// На экране личное: записи никуда не пишутся.
+    #[test]
+    fn dxgi_returns() {
+        let _one = crate::dxgi::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        desktop::prepare().unwrap();
+        let all = capture::displays().unwrap();
+        let shared = Shared::new(false, all.clone(), primary(&all), 1920);
+        let viewer = |id| {
+            let mut s = shared.lock();
+            s.viewer = id;
+            s.arrivals += 1;
+        };
+        let mut w = Writer::new(&shared, Out::new(std::io::sink()));
+        viewer(1);
+        if !dxgi_works(&mut w) {
+            eprintln!("DXGI сейчас недоступен, возврат к нему не проверен");
+            return;
+        }
+        // Пауза и блокировка дольше 10 секунд.
+        for locked in [false, true] {
+            let hide = |on: bool| {
+                let mut s = shared.lock();
+                s.paused = on && !locked;
+                s.desk = match on && locked {
+                    true => Desktop::Locked,
+                    false => Desktop::Normal,
+                };
+            };
+            hide(true);
+            w.used_at = Instant::now().checked_sub(RELEASE).unwrap();
+            w.step().unwrap();
+            assert!(w.source.is_none());
+            hide(false);
+            assert!(dxgi_works(&mut w), "блокировка: {locked}");
+        }
+        // Вкладка ушла, пришла другая.
+        viewer(0);
+        w.step().unwrap();
+        assert!(w.source.is_none() && w.picture.is_none());
+        viewer(2);
+        assert!(dxgi_works(&mut w));
+        // Сбой снимка.
+        w.park();
+        assert!(dxgi_works(&mut w));
+
+        // Где DXGI невозможен, его больше не пробуют.
+        let gdi = Grabber::new(w.display.rect).unwrap();
+        (w.source, w.better) = (Some(Source::Gdi(gdi)), None);
+        w.release();
+        for _ in 0..10 {
+            shared.lock().flow.forget();
+            w.step().unwrap();
+            assert!(!matches!(w.source, Some(Source::Dxgi(_))));
+        }
     }
 }

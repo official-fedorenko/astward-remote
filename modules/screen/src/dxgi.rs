@@ -295,6 +295,10 @@ fn find(monitor: Rect) -> Option<Output> {
     None
 }
 
+/// Второй дубликат одного монитора программе не дадут, поэтому такие тесты идут по одному.
+#[cfg(test)]
+pub static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 #[path = "../tests/common/moving.rs"]
 mod moving;
@@ -304,12 +308,9 @@ mod tests {
     use super::*;
     use crate::capture;
     use std::{
-        sync::{atomic::Ordering, Mutex},
+        sync::atomic::Ordering,
         time::{Duration, Instant},
     };
-
-    /// Второй дубликат одного монитора программе не дадут.
-    static ONE: Mutex<()> = Mutex::new(());
 
     #[test]
     fn cutting() {
@@ -393,7 +394,7 @@ mod tests {
         let monitor = all.iter().find(|d| d.primary).unwrap().rect;
         let before = capture::grab(monitor).unwrap();
         let mut screen = capture::grab(monitor).unwrap();
-        let _badge = crate::badge::Badge::show(false, monitor);
+        let _badge = crate::badge::Badge::show(false, monitor).unwrap();
         std::thread::sleep(Duration::from_millis(700));
         let mut d = Duplicate::open(monitor).unwrap_or_else(|_| panic!("DXGI недоступен"));
         let begin = Instant::now();

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::POINT,
+    Foundation::{HWND, POINT},
     System::SystemInformation::GetTickCount,
     UI::{
         Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
@@ -30,22 +30,9 @@ const POLL: Duration = Duration::from_millis(100);
 const STILL: Duration = Duration::from_millis(500);
 /// Мигающий курсор ввода изменением не считается.
 const NOISE: usize = 96;
-/// Чужой ввод настолько новее нашего, мс.
-const OWNER_AFTER: i32 = 30;
-/// Знаков за одну отправку: между ними проверяется, не пора ли остановиться.
-const TEXT_PART: usize = 40;
-
-/// Остановка на этих кодах — итог `act`, а не ошибка задачи.
-const STOPS: [&str; 8] = [
-    "wrong_window",
-    "not_met",
-    "user_active",
-    "stopped_by_user",
-    "elevated_window",
-    "screen_locked",
-    "secure_desktop",
-    "view_changed",
-];
+/// Чужой ввод настолько новее нашего, мс. Шаг часов — 16 мс, и время мыши иногда попадает уже
+/// в следующий. Остаток паузы `steps::GAP` и есть окно, в котором хозяин виден.
+const OWNER_AFTER: i32 = 16;
 
 pub fn info() -> Result<Done, Fail> {
     let state = match desktop::state() {
@@ -80,7 +67,7 @@ pub fn look(task: &Task, inputs: &Inputs, out: &Out) -> Result<Done, Fail> {
         None => View::whole(choose(&all, display)?, side.map_or(SIDE, |s| s as u32)),
     };
     Watch::start(inputs, &view, Duration::MAX)?;
-    let mut result = report(&view);
+    let mut result = report(&view, false);
     shoot(&view, png, inputs, out, &mut result)?;
     Ok(Done::result(result))
 }
@@ -103,7 +90,7 @@ pub fn wait(task: &Task, inputs: &Inputs, out: &Out) -> Result<Done, Fail> {
     let mut watch = Watch::start(inputs, &view, Duration::MAX)?;
     let met = watch.wait_for(until, view.region(), Duration::from_millis(limit))?;
     view.check(&capture::displays()?)?;
-    let mut result = report(&view);
+    let mut result = report(&view, false);
     shoot(&view, false, inputs, out, &mut result)?;
     result["met"] = met.into();
     Ok(Done::result(result))
@@ -130,6 +117,7 @@ pub fn act(task: &Task, inputs: &Inputs, out: &Out) -> Result<Done, Fail> {
         injector: Injector::new(),
         view: given,
         sent: ticks(),
+        next: Instant::now(),
         cursor: None,
     };
     let mut done = 0;
@@ -143,9 +131,19 @@ pub fn act(task: &Task, inputs: &Inputs, out: &Out) -> Result<Done, Fail> {
     }
     // Остановились посередине щелчка: ничего не оставляем нажатым, в том числе на снимке.
     hand.injector.release_all();
-    let mut stopped = Stopped::from(end, done + 1)?;
-    if stopped.is_none() {
-        stopped = Stopped::from(hand.watch.sleep(Duration::from_millis(settle)), done)?;
+    // Дальше только итог, а не ошибка: иначе нейросеть повторила бы уже сделанное.
+    let mut stopped = end.err().map(|e| (done + 1, e.code));
+    let mut then = |r: Result<(), Fail>| {
+        if let (Err(e), None) = (r, &stopped) {
+            stopped = Some((done, e.code));
+        }
+        stopped.clone()
+    };
+    if then(Ok(())).is_none() {
+        then(hand.watch.sleep(Duration::from_millis(settle)));
+    }
+    if inputs.cancelled() {
+        return Err(Fail::internal("отменено"));
     }
     // После этих остановок смотреть нельзя или не на что.
     let blind = [
@@ -154,47 +152,28 @@ pub fn act(task: &Task, inputs: &Inputs, out: &Out) -> Result<Done, Fail> {
         "secure_desktop",
         "view_changed",
     ];
-    let mut result = if stopped.as_ref().is_some_and(|s| blind.contains(&&*s.code)) {
+    let mut result = if then(Ok(())).is_some_and(|(_, code)| blind.contains(&&*code)) {
         json!({"view": view.to_string(), "window": null, "cursor": null})
     } else {
-        let mut result = report(&view);
+        // Программа могла поставить введённое в заголовок, а итог задачи хранится.
+        let hide = |s: &Step| matches!(s, Step::Text { hide: true, .. });
+        let mut result = report(&view, steps.iter().any(hide));
         if picture {
-            let shot = view
-                .check(&capture::displays()?)
-                .and_then(|()| shoot(&view, false, inputs, out, &mut result));
-            // Шаги уже выполнены: ошибка снимка не должна этого скрыть.
-            match shot {
-                Err(e) if e.code == "black_screen" => {
-                    stopped = stopped.or(Some(Stopped {
-                        step: done,
-                        code: e.code,
-                    }));
-                }
-                shot => stopped = stopped.or(Stopped::from(shot, done)?),
-            }
+            then(
+                capture::displays()
+                    .and_then(|all| view.check(&all))
+                    .and_then(|()| shoot(&view, false, inputs, out, &mut result)),
+            );
         }
         result
     };
     result["done"] = done.into();
     result["total"] = steps.len().into();
-    result["stopped"] = stopped.map_or(Value::Null, |s| json!({"step": s.step, "code": s.code}));
+    result["stopped"] = stopped.map_or(
+        Value::Null,
+        |(step, code)| json!({"step": step, "code": code}),
+    );
     Ok(Done::result(result))
-}
-
-struct Stopped {
-    step: usize,
-    code: String,
-}
-
-impl Stopped {
-    /// Ошибка не из `STOPS` остаётся ошибкой задачи.
-    fn from(end: Result<(), Fail>, step: usize) -> Result<Option<Self>, Fail> {
-        match end {
-            Ok(()) => Ok(None),
-            Err(e) if STOPS.contains(&&*e.code) => Ok(Some(Self { step, code: e.code })),
-            Err(e) => Err(e),
-        }
-    }
 }
 
 /// Аргументы задачи. Ошибки называют поле, но не повторяют значение.
@@ -262,10 +241,11 @@ fn ready() -> Result<(), Fail> {
     }
 }
 
-fn report(view: &View) -> Value {
-    let (title, handle) = foreground();
-    let window = handle.then(|| {
+fn report(view: &View, hide_title: bool) -> Value {
+    let (title, window) = foreground();
+    let window = (!window.is_invalid()).then(|| {
         let title: String = title.chars().take(200).collect();
+        let title = (!hide_title).then_some(title);
         json!({"title": title, "elevated": desktop::elevated_window()})
     });
     let cursor = cursor().and_then(|(x, y)| view.image_point(x, y));
@@ -386,6 +366,8 @@ struct Hand<'a> {
     view: Option<View>,
     /// Время нашей последней отправки, `GetTickCount`.
     sent: u32,
+    /// Раньше этого ничего не посылать.
+    next: Instant,
     /// Куда поставлен курсор.
     cursor: Option<(i32, i32)>,
 }
@@ -438,24 +420,34 @@ impl Hand<'_> {
                 for n in 0..dx.abs().max(dy.abs()) {
                     let tick = |d: i32| if n < d.abs() { 120 * d.signum() } else { 0 };
                     self.send(|i| i.wheel(tick(*dx), tick(*dy)))?;
-                    thread::sleep(Duration::from_millis(5));
                 }
                 Ok(())
             }
             Step::Key { keys, count } => {
                 for _ in 0..*count {
-                    self.keys(keys, true)?;
-                    self.keys(keys, false)?;
-                    thread::sleep(Duration::from_millis(5));
+                    self.send(|i| {
+                        keys.iter().try_for_each(|vk| i.key(*vk, true))?;
+                        keys.iter().rev().try_for_each(|vk| i.key(*vk, false))
+                    })?;
                 }
                 Ok(())
             }
-            Step::Text(text) => {
-                let all: Vec<char> = text.chars().collect();
-                for part in all.chunks(TEXT_PART) {
-                    let part: String = part.iter().collect();
-                    self.send(|i| i.text(&part))?;
-                    thread::sleep(Duration::from_millis(10));
+            Step::Text { text, .. } => {
+                let mut window = foreground().1;
+                for part in steps::portions(text) {
+                    self.pause();
+                    let now = foreground().1;
+                    // Пустое значение бывает, пока окна меняются.
+                    if now != window && !window.is_invalid() {
+                        return Err(Fail::new("wrong_window", "активное окно сменилось"));
+                    }
+                    self.send(|i| i.text(part))?;
+                    // После Enter и Tab новое окно ожидаемо.
+                    window = if part.ends_with(['\n', '\t']) {
+                        HWND::default()
+                    } else {
+                        now
+                    };
                 }
                 Ok(())
             }
@@ -483,8 +475,14 @@ impl Hand<'_> {
         }
     }
 
+    /// Без паузы ввод хозяина не отличить от нашего: у системы одно время на всех.
+    fn pause(&self) {
+        thread::sleep(self.next.saturating_duration_since(Instant::now()));
+    }
+
     /// Все проверки перед каждой отправкой.
     fn send(&mut self, f: impl FnOnce(&mut Injector) -> Result<(), Fail>) -> Result<(), Fail> {
+        self.pause();
         self.watch.check()?;
         let away = |(x, y): (i32, i32)| {
             cursor().is_some_and(|(a, b)| a.abs_diff(x) > 2 || b.abs_diff(y) > 2)
@@ -499,6 +497,7 @@ impl Hand<'_> {
         }
         let sent = f(&mut self.injector);
         self.sent = ticks();
+        self.next = Instant::now() + Duration::from_millis(steps::GAP);
         sent
     }
 
@@ -519,9 +518,7 @@ impl Hand<'_> {
         if down && self.cursor.is_some_and(|(x, y)| desktop::elevated_at(x, y)) {
             return Err(elevated());
         }
-        self.send(|i| i.button(button, down))?;
-        thread::sleep(Duration::from_millis(20));
-        Ok(())
+        self.send(|i| i.button(button, down))
     }
 
     fn keys(&mut self, keys: &[u16], down: bool) -> Result<(), Fail> {
@@ -564,8 +561,8 @@ fn black(image: &Image) -> bool {
         .all(|p| p[..3] == [0; 3])
 }
 
-/// Заголовок активного окна и есть ли оно вообще.
-fn foreground() -> (String, bool) {
+/// Заголовок активного окна и само окно; его может и не быть.
+fn foreground() -> (String, HWND) {
     let mut buf = [0u16; 1024];
     // SAFETY: длина буфера передаётся вместе с ним.
     let (window, len) = unsafe {
@@ -573,7 +570,7 @@ fn foreground() -> (String, bool) {
         (window, GetWindowTextW(window, &mut buf))
     };
     let title = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
-    (title, !window.is_invalid())
+    (title, window)
 }
 
 fn cursor() -> Option<(i32, i32)> {
@@ -623,13 +620,5 @@ mod tests {
         assert!(!differs(&image(0), &image(96)));
         assert!(differs(&image(0), &image(97)));
         assert!(black(&image(0)) && !black(&image(1)));
-    }
-
-    #[test]
-    fn only_known_codes_become_a_stop() {
-        let stop = Stopped::from(Err(Fail::new("wrong_window", "")), 3);
-        assert!(stop.is_ok_and(|s| s.is_some_and(|s| s.step == 3 && s.code == "wrong_window")));
-        assert!(Stopped::from(Err(Fail::internal("")), 1).is_err());
-        assert!(Stopped::from(Ok(()), 1).is_ok_and(|s| s.is_none()));
     }
 }

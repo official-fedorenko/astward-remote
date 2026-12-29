@@ -10,6 +10,10 @@ const MAX_TEXT: usize = 2000;
 const MAX_WINDOW: usize = 200;
 /// Все ожидания вместе, мс.
 const MAX_WAIT: u64 = 30_000;
+/// Пауза между отправками ввода, мс: только в ней виден ввод хозяина.
+pub const GAP: u64 = 50;
+/// Знаков за одну отправку.
+const PORTION: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Until {
@@ -55,7 +59,10 @@ pub enum Step {
         keys: Vec<u16>,
         count: u32,
     },
-    Text(String),
+    Text {
+        text: String,
+        hide: bool,
+    },
     Wait {
         ms: u64,
         until: Option<(Until, Option<View>)>,
@@ -80,7 +87,7 @@ pub fn parse(text: &str, view: Option<&View>, settle_ms: u64) -> Result<Vec<Step
         steps.push(Fields { number, value }.step(view)?);
     }
     let texts = steps.iter().map(|s| match s {
-        Step::Text(t) => t.chars().count(),
+        Step::Text { text, .. } => text.chars().count(),
         _ => 0,
     });
     if texts.sum::<usize>() > MAX_TEXT {
@@ -88,12 +95,35 @@ pub fn parse(text: &str, view: Option<&View>, settle_ms: u64) -> Result<Vec<Step
     }
     let waits = steps.iter().map(|s| match s {
         Step::Wait { ms, .. } | Step::Drag { ms, .. } => *ms,
+        Step::Key { count, .. } => u64::from(*count) * GAP,
+        Step::Scroll { dx, dy, .. } => u64::from(dx.abs().max(dy.abs()).unsigned_abs()) * GAP,
+        Step::Text { text, .. } => portions(text).len() as u64 * GAP,
         _ => 0,
     });
     if waits.sum::<u64>() + settle_ms > MAX_WAIT {
-        return Err(Fail::bad_args("steps: все ожидания вместе до 30 с"));
+        return Err(Fail::bad_args(
+            "steps: все ожидания, повторы и текст вместе до 30 с",
+        ));
     }
     Ok(steps)
+}
+
+/// Делит текст на отправки. Переводы строк и табуляции всегда в конце: после них окно вправе
+/// смениться.
+pub fn portions(text: &str) -> Vec<&str> {
+    let moves = |c| c == '\n' || c == '\t';
+    let (mut all, mut from, mut len, mut last) = (Vec::new(), 0, 0, ' ');
+    for (at, c) in text.char_indices() {
+        if len == PORTION || (moves(last) && !moves(c)) {
+            all.push(&text[from..at]);
+            (from, len) = (at, 0);
+        }
+        (len, last) = (len + 1, c);
+    }
+    if len > 0 {
+        all.push(&text[from..]);
+    }
+    all
 }
 
 struct Fields {
@@ -186,11 +216,12 @@ impl Fields {
                 {
                     return Err(self.bad("text: управляющие знаки, кроме \\n и \\t, нельзя"));
                 }
-                // `hide` нужен только панели.
-                if self.take("hide").is_some_and(|v| !v.is_boolean()) {
-                    return Err(self.bad("hide: true или false"));
-                }
-                Step::Text(text)
+                let hide = match self.take("hide") {
+                    None => false,
+                    Some(Value::Bool(hide)) => hide,
+                    Some(_) => return Err(self.bad("hide: true или false")),
+                };
+                Step::Text { text, hide }
             }
             Some("wait") => {
                 let ms = self.int("ms", None, 0, 10_000)? as u64;
@@ -279,7 +310,10 @@ mod tests {
             ),
             (
                 json!({"do": "text", "text": "а\n\t😀", "hide": true}),
-                Step::Text("а\n\t😀".into()),
+                Step::Text {
+                    text: "а\n\t😀".into(),
+                    hide: true,
+                },
             ),
             (
                 json!({"do": "wait", "ms": 10000}),
@@ -380,6 +414,34 @@ mod tests {
         let pad = |len: usize| format!("{:<len$}", r#"[{"do":"wait","ms":0}]"#);
         assert!(parse(&pad(MAX_BYTES), None, 0).is_ok());
         assert!(parse(&pad(MAX_BYTES + 1), None, 0).is_err());
+    }
+
+    #[test]
+    fn repeats_count_as_waiting() {
+        let ok = |step: Value, n: usize, settle| {
+            parse(
+                &Value::from(vec![step; n]).to_string(),
+                Some(&view()),
+                settle,
+            )
+            .is_ok()
+        };
+        let keys = json!({"do": "key", "keys": "down", "count": 50});
+        assert!(ok(keys.clone(), 12, 0) && !ok(keys, 12, 1));
+        let scroll = json!({"do": "scroll", "x": 0, "y": 0, "dx": 3, "dy": -50});
+        assert!(ok(scroll.clone(), 12, 0) && !ok(scroll, 12, 1));
+        let lines = json!({"do": "text", "text": "a\n".repeat(600)});
+        assert!(ok(lines.clone(), 1, 0) && !ok(lines, 1, 1));
+    }
+
+    #[test]
+    fn text_portions() {
+        assert_eq!(portions("ab\n\n\tc\nd"), ["ab\n\n\t", "c\n", "d"]);
+        assert_eq!(portions("\n"), ["\n"]);
+        assert!(portions("").is_empty());
+        let long = "ж😀".repeat(50);
+        let sizes: Vec<_> = portions(&long).iter().map(|p| p.chars().count()).collect();
+        assert_eq!((portions(&long).concat(), sizes), (long, vec![40, 40, 20]));
     }
 
     #[test]

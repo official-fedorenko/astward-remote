@@ -5,10 +5,11 @@ use crate::{
     types::{Button, Desktop},
 };
 use homectl_module_sdk::Fail;
+use std::{thread, time::Duration};
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
-        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+        GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+        KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
         MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
         MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
@@ -65,9 +66,11 @@ impl Injector {
             self.uncover();
         }
         press(button, down)?;
-        self.buttons.retain(|b| *b != button);
         if down {
+            self.buttons.retain(|b| *b != button);
             self.buttons.push(button);
+        } else if !still_down(button_code(button)) {
+            self.buttons.retain(|b| *b != button);
         }
         Ok(())
     }
@@ -91,9 +94,11 @@ impl Injector {
             return Err(Fail::bad_args("клавишу с таким кодом нажать нельзя"));
         }
         send(&[key(vk, down)])?;
-        self.keys.retain(|k| *k != vk);
         if down {
+            self.keys.retain(|k| *k != vk);
             self.keys.push(vk);
+        } else if !still_down(vk) {
+            self.keys.retain(|k| *k != vk);
         }
         Ok(())
     }
@@ -129,10 +134,13 @@ impl Injector {
         }
     }
 
-    /// Что отпустить не вышло (экран занят запросом UAC), остаётся до следующего раза.
+    /// Что отпустить не вышло (впереди UAC или окно администратора), остаётся до следующего
+    /// раза: звать можно повторно.
     pub fn release_all(&mut self) {
-        self.buttons.retain(|b| press(*b, false).is_err());
-        self.keys.retain(|k| send(&[key(*k, false)]).is_err());
+        self.buttons
+            .retain(|b| press(*b, false).is_err() || still_down(button_code(*b)));
+        self.keys
+            .retain(|k| send(&[key(*k, false)]).is_err() || still_down(*k));
     }
 }
 
@@ -142,16 +150,46 @@ impl Drop for Injector {
     }
 }
 
-fn press(button: Button, down: bool) -> Result<(), Fail> {
+/// Дошло ли отпускание: `SendInput` о запрете для окна администратора не сообщает.
+fn still_down(vk: u16) -> bool {
+    // При таком окне `GetAsyncKeyState` тоже может отвечать «не нажата».
+    if desktop::elevated_window() {
+        return true;
+    }
+    // Состояние мыши обновляется чуть позже отправки.
+    for _ in 0..10 {
+        // SAFETY: без указателей.
+        if unsafe { GetAsyncKeyState(vk.into()) } >= 0 {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+/// Кнопки меняет местами сама система, уже после `SendInput`.
+fn physical(button: Button) -> Button {
     // SAFETY: без указателей.
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-    // Кнопки меняет местами сама система, уже после `SendInput`.
-    let button = match button {
+    match button {
         Button::Left if swapped => Button::Right,
         Button::Right if swapped => Button::Left,
         other => other,
-    };
-    let (on, off, data) = match button {
+    }
+}
+
+fn button_code(button: Button) -> u16 {
+    match physical(button) {
+        Button::Left => 1,
+        Button::Right => 2,
+        Button::Middle => 4,
+        Button::X1 => 5,
+        Button::X2 => 6,
+    }
+}
+
+fn press(button: Button, down: bool) -> Result<(), Fail> {
+    let (on, off, data) = match physical(button) {
         Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
         Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
         Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),

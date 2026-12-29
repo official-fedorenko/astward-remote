@@ -245,3 +245,44 @@ fn pictures() {
     );
     assert_eq!(&act["view"], view);
 }
+
+/// Сбой после выполненного шага не прячет, что он выполнен.
+#[cfg(windows)]
+#[test]
+#[ignore = "показывает полоску"]
+fn failure_after_a_step_keeps_the_count() {
+    use std::{thread, time::Duration};
+    use windows::{
+        core::w,
+        Win32::{
+            System::Threading::{CreateMutexW, WaitForSingleObject},
+            UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_CLOSE},
+        },
+    };
+    // Первый запуск копирует программу на диск: ждать этого ниже нельзя.
+    program("screen");
+    // Полоску закрывают, а новой мешает занятое имя: через 5 с действие заметит, что её нет.
+    let spoil = thread::spawn(|| {
+        thread::sleep(Duration::from_millis(1500));
+        // SAFETY: строки постоянные, окно создано нашей же полоской.
+        unsafe {
+            let strip = FindWindowW(w!("homectl-screen-assist"), None).unwrap();
+            SendMessageW(strip, WM_CLOSE, None, None);
+            let name = CreateMutexW(None, false, w!("Local\\homectl-screen-badge")).unwrap();
+            WaitForSingleObject(name, 2000);
+        }
+        thread::sleep(Duration::from_secs(11));
+    });
+    let steps = r#"[{"do":"wait","ms":1},{"do":"wait","ms":9000}]"#;
+    let args = json!({"steps": steps, "look": false});
+    let (last, _) = Home::new("count").call("act", args);
+    let result = &last["result"];
+    assert_eq!(
+        (&result["done"], &result["total"]),
+        (&json!(1), &json!(2)),
+        "{}",
+        last["code"]
+    );
+    assert_eq!(result["stopped"], json!({"step": 2, "code": "internal"}));
+    spoil.join().unwrap();
+}

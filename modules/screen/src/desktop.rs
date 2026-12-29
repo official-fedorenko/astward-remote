@@ -5,34 +5,45 @@ use homectl_module_sdk::Fail;
 use std::{
     fs, io,
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime},
 };
-use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, POINT},
-    Security::{
-        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
-        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    },
-    System::{
-        RemoteDesktop::{
-            ProcessIdToSessionId, WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx,
-            WTSINFOEXW, WTS_CURRENT_SESSION,
+use windows::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, HWND, POINT, WAIT_OBJECT_0},
+        Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
         },
-        StationsAndDesktops::{
-            CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
-            DESKTOP_READOBJECTS, UOI_NAME,
+        System::{
+            RemoteDesktop::{
+                ProcessIdToSessionId, WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx,
+                WTSINFOEXW, WTS_CURRENT_SESSION,
+            },
+            StationsAndDesktops::{
+                CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
+                DESKTOP_READOBJECTS, UOI_NAME,
+            },
+            Threading::{
+                CreateEventW, GetCurrentProcess, OpenEventW, OpenProcess, OpenProcessToken,
+                SetEvent, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+                SYNCHRONIZATION_SYNCHRONIZE,
+            },
         },
-        Threading::{
-            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        UI::{
+            HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+            WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint},
         },
-    },
-    UI::{
-        HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-        WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint},
     },
 };
 
-const STOP_FOR: Duration = Duration::from_secs(600);
+pub const STOP_FOR: Duration = Duration::from_secs(600);
+
+/// Остановка видна и без файла: этому процессу по признаку, остальным по событию. Событие
+/// живёт, пока жив процесс, где нажали кнопку.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+const STOP_EVENT: PCWSTR = w!("Local\\homectl-screen-stop");
 
 /// Сеанс 0: `no_user_session`. Включает настоящие точки вместо масштабированных.
 pub fn prepare() -> Result<(), Fail> {
@@ -162,8 +173,16 @@ fn stop_file() -> Option<PathBuf> {
     Some(PathBuf::from(dir).join("homectl").join("screen-stop"))
 }
 
-/// Запрещает экран на 10 минут.
+/// Останавливает всё сразу и запрещает экран на 10 минут. Ошибка: запрет не записан и
+/// кончится вместе с этим процессом.
 pub fn stop() -> io::Result<()> {
+    STOPPED.store(true, Ordering::Relaxed);
+    // SAFETY: событие нарочно не закрывается, пока процесс жив.
+    unsafe {
+        if let Ok(event) = CreateEventW(None, true, true, STOP_EVENT) {
+            let _ = SetEvent(event);
+        }
+    }
     let file = stop_file().ok_or(io::ErrorKind::NotFound)?;
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;
@@ -172,7 +191,21 @@ pub fn stop() -> io::Result<()> {
     fs::write(file, "1")
 }
 
+fn stop_event() -> bool {
+    // SAFETY: дескриптор закрывается.
+    unsafe {
+        OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, STOP_EVENT).is_ok_and(|event| {
+            let set = WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+            let _ = CloseHandle(event);
+            set
+        })
+    }
+}
+
 pub fn stopped() -> bool {
+    if STOPPED.load(Ordering::Relaxed) || stop_event() {
+        return true;
+    }
     let changed = stop_file().and_then(|f| fs::metadata(f).ok()?.modified().ok());
     changed.is_some_and(|t| {
         let now = SystemTime::now();

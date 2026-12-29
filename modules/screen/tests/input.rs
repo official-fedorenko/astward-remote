@@ -8,10 +8,13 @@ mod test_program;
 use homectl_module_sdk::{json, Value};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{mpsc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -26,22 +29,37 @@ use windows::{
             HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, GetLastInputInfo, SendInput, SetFocus, INPUT, INPUT_0,
-                INPUT_MOUSE, LASTINPUTINFO, MOUSEEVENTF_MOVE, MOUSEINPUT,
+                INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+                LASTINPUTINFO, MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY,
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW,
                 GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowTextW,
                 IsWindowVisible, PostQuitMessage, RegisterClassW, SendMessageW,
-                SetForegroundWindow, TranslateMessage, WindowFromPoint, MSG, SM_CXSCREEN,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
-                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-                WM_SETTEXT, WNDCLASSW, WS_CHILD, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+                SetForegroundWindow, ShowWindow, TranslateMessage, WindowFromPoint, MSG,
+                SM_CXSCREEN, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR,
+                WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SETTEXT, WNDCLASSW, WS_CHILD,
+                WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
             },
         },
     },
 };
 
 const TITLE: &str = "Проверка ввода Astward Remote";
+const SECOND: &str = "Второе окно проверки";
+
+/// Нашему окну: фокус ему самому, а не полю; вернуть всё как было.
+const PLAIN: u32 = WM_APP + 1;
+const RESET: u32 = WM_APP + 2;
+/// Эти знаки в окне без поля выводят вперёд второе окно.
+const ENTER: usize = 0x0d;
+const SWITCH: usize = '!' as usize;
+
+/// Верхнее окно, поле и второе окно.
+static WINDOWS: Mutex<[isize; 3]> = Mutex::new([0; 3]);
+/// Знаков пришло мимо поля.
+static CHARS: AtomicUsize = AtomicUsize::new(0);
 
 /// Сообщения мыши: вид, координаты (у колеса поворот).
 static SEEN: Mutex<Vec<(u32, i32, i32)>> = Mutex::new(Vec::new());
@@ -49,7 +67,27 @@ static SEEN: Mutex<Vec<(u32, i32, i32)>> = Mutex::new(Vec::new());
 unsafe extern "system" fn handle(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let turn = i32::from((wp.0 >> 16) as i16);
     let at = (i32::from(lp.0 as i16), i32::from((lp.0 >> 16) as i16));
+    let [top, edit, second] = WINDOWS.lock().unwrap().map(|w| HWND(w as *mut _));
     match m {
+        // SAFETY: окна этого потока.
+        WM_CHAR => unsafe {
+            CHARS.fetch_add(1, Ordering::Relaxed);
+            if h == top && matches!(wp.0, ENTER | SWITCH) {
+                let _ = ShowWindow(second, SW_SHOW);
+                let _ = SetForegroundWindow(second);
+            }
+        },
+        // SAFETY: окна этого потока.
+        PLAIN => unsafe {
+            CHARS.store(0, Ordering::Relaxed);
+            let _ = SetFocus(Some(top));
+        },
+        // SAFETY: окна этого потока.
+        RESET => unsafe {
+            let _ = SetForegroundWindow(top);
+            let _ = ShowWindow(second, SW_HIDE);
+            let _ = SetFocus(Some(edit));
+        },
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
             SEEN.lock().unwrap().push((m, at.0, at.1));
         }
@@ -117,6 +155,24 @@ impl Window {
                 None,
             )
             .unwrap();
+            let title: Vec<u16> = SECOND.encode_utf16().chain([0]).collect();
+            let title = PCWSTR(title.as_ptr());
+            let second = CreateWindowExW(
+                WS_EX_TOPMOST,
+                class,
+                title,
+                WS_POPUP,
+                x,
+                0,
+                900,
+                400,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .unwrap();
+            *WINDOWS.lock().unwrap() = [top, edit, second].map(|w| w.0 as isize);
             let _ = SetForegroundWindow(top);
             let _ = SetFocus(Some(edit));
             tell.send((top.0 as isize, edit.0 as isize)).unwrap();
@@ -369,6 +425,54 @@ fn steps_reach_the_window() {
     assert_eq!(result["stopped"], json!({"step": 2, "code": "user_active"}));
     assert!(window.text().is_empty());
 
+    // Длинные шаги: без хозяина доходят до конца, с ним останавливаются посередине.
+    let mut stranger = Stranger::start();
+    let (x, y) = window.at(40, 100);
+    let (x2, y2) = window.at(800, 151);
+    for step in [
+        json!({"do": "text", "text": "ж".repeat(1600)}),
+        json!({"do": "key", "keys": "left", "count": 50}),
+        json!({"do": "scroll", "x": x, "y": y, "dy": 50}),
+        json!({"do": "drag", "x": x, "y": y, "to_x": x2, "to_y": y2, "ms": 2500}),
+    ] {
+        window.clear();
+        let result = home.act(&window, &view, vec![step.clone()]);
+        assert_eq!(
+            result["stopped"],
+            Value::Null,
+            "ложная тревога: {}",
+            step["do"]
+        );
+        window.clear();
+        window.check();
+        stranger.press_after(900);
+        let result = home.act(&window, &view, vec![step.clone()]);
+        let want = json!({"step": 2, "code": "user_active"});
+        assert_eq!(result["stopped"], want, "{}", step["do"]);
+        stranger.wait();
+    }
+    drop(stranger);
+
+    // Окно сменилось посреди текста: дальше не печатаем. После Enter смена разрешена.
+    // Второе окно тоже наше.
+    for (sign, code, chars) in [("!", json!("wrong_window"), 40), ("\n", Value::Null, 201)] {
+        // SAFETY: без указателей.
+        unsafe { SendMessageW(window.top, PLAIN, None, None) };
+        let text = format!("{sign}{}", "ж".repeat(200));
+        let result = home.act(&window, &view, vec![json!({"do": "text", "text": text})]);
+        assert_eq!(result["stopped"]["code"], code);
+        assert_eq!(CHARS.load(Ordering::Relaxed), chars);
+        assert_eq!(result["window"]["title"], SECOND);
+        // SAFETY: без указателей.
+        unsafe { SendMessageW(window.top, RESET, None, None) };
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // Заголовок после скрытого текста не возвращается.
+    let hidden = json!({"do": "text", "text": "ж", "hide": true});
+    let result = home.act(&window, &view, vec![hidden]);
+    assert_eq!(result["window"], json!({"title": null, "elevated": false}));
+
     // Ничего не осталось нажатым.
     for vk in [0x01, 0x02, 0x10, 0x11, 0x12] {
         // SAFETY: без указателей.
@@ -398,6 +502,29 @@ fn steps_reach_the_window() {
     let left = unsafe { FindWindowW(w!("homectl-screen-assist"), None) };
     assert!(left.is_err(), "полоска не убрана");
     fs::remove_dir_all(&home.0).unwrap();
+
+    // Файл остановки записать некуда: запрет держит полоска, пока жива.
+    fs::create_dir_all(&home.0).unwrap();
+    fs::write(home.0.join("homectl"), "").unwrap();
+    let steps = json!([{"do": "wait", "ms": 5000}]).to_string();
+    let child = home.start("act", json!({"steps": steps, "look": false}));
+    thread::sleep(Duration::from_millis(1000));
+    // SAFETY: строки постоянные, окна созданы нашей же полоской.
+    let strip = unsafe {
+        let button = FindWindowW(w!("homectl-screen-stop"), None).unwrap();
+        SendMessageW(button, WM_LBUTTONDOWN, None, None);
+        FindWindowW(w!("homectl-screen-assist"), None).unwrap()
+    };
+    let result = Home::finish(child)["result"].clone();
+    assert_eq!(result["stopped"]["code"], "stopped_by_user");
+    thread::sleep(Duration::from_secs(4));
+    let code = || Home::finish(home.start("wait", json!({})))["code"].clone();
+    assert_eq!(code(), "stopped_by_user");
+    // SAFETY: без указателей.
+    unsafe { SendMessageW(strip, WM_CLOSE, None, None) };
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(code(), "bad_args");
+    fs::remove_dir_all(&home.0).unwrap();
 }
 
 /// Движение мыши без нашей метки, как от хозяина, внутри своего окна.
@@ -417,5 +544,84 @@ fn nudge(window: &Window) {
             Anonymous: INPUT_0 { mi },
         };
         SendInput(&[one], size_of::<INPUT>() as i32);
+    }
+}
+
+/// Хозяин за клавиатурой: отдельный процесс, потому что свой ввод модуль узнаёт по времени.
+struct Stranger {
+    child: Child,
+    out: BufReader<std::process::ChildStdout>,
+}
+
+impl Stranger {
+    fn start() -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture", "stranger"])
+            .env("HOMECTL_TEST_STRANGER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let mut stranger = Self { child, out };
+        stranger.wait();
+        stranger
+    }
+
+    fn press_after(&mut self, ms: u64) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{ms}").unwrap();
+    }
+
+    fn wait(&mut self) {
+        let mut line = String::new();
+        while !line.ends_with("готов\n") {
+            line.clear();
+            assert!(
+                self.out.read_line(&mut line).unwrap() > 0,
+                "второй процесс упал"
+            );
+        }
+    }
+}
+
+impl Drop for Stranger {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+/// Не тест, а второй процесс для `steps_reach_the_window`: сам по себе ничего не делает.
+#[test]
+#[ignore = "запускается из steps_reach_the_window"]
+fn stranger() {
+    if std::env::var_os("HOMECTL_TEST_STRANGER").is_none() {
+        return;
+    }
+    println!("\nготов");
+    for line in std::io::stdin().lines() {
+        thread::sleep(Duration::from_millis(line.unwrap().parse().unwrap()));
+        // Два нажатия F13: такой клавиши на обычной клавиатуре нет, и окну она безразлична.
+        for flags in [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].repeat(2) {
+            let mut buf = [0u16; 128];
+            // SAFETY: буфер и размер структуры верны.
+            unsafe {
+                let n = GetWindowTextW(GetForegroundWindow(), &mut buf);
+                assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), TITLE);
+                let ki = KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0x7c),
+                    dwFlags: flags,
+                    ..Default::default()
+                };
+                let one = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 { ki },
+                };
+                SendInput(&[one], size_of::<INPUT>() as i32);
+            }
+            thread::sleep(Duration::from_millis(70));
+        }
+        println!("готов");
     }
 }
