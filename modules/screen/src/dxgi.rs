@@ -383,35 +383,4 @@ mod tests {
         println!("кадров {frames}, в среднем {average} точек");
         assert!(frames > 20);
     }
-
-    /// Полоска скрыта и от DXGI: там, где она стоит, видно то же, что было до неё.
-    #[test]
-    #[ignore = "показывает полоску на секунду"]
-    fn badge_is_hidden() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        crate::desktop::prepare().unwrap();
-        let all = capture::displays().unwrap();
-        let monitor = all.iter().find(|d| d.primary).unwrap().rect;
-        let before = capture::grab(monitor).unwrap();
-        let mut screen = capture::grab(monitor).unwrap();
-        let _badge = crate::badge::Badge::show(false, monitor).unwrap();
-        std::thread::sleep(Duration::from_millis(700));
-        let mut d = Duplicate::open(monitor).unwrap_or_else(|_| panic!("DXGI недоступен"));
-        let begin = Instant::now();
-        while d.fresh {
-            assert!(begin.elapsed() < Duration::from_secs(5), "экран неподвижен");
-            d.next(200, &mut screen).unwrap();
-        }
-        let (middle, line) = (monitor.width as usize / 2, monitor.width as usize * 4);
-        let columns = (middle - 50) * 4..(middle + 50) * 4;
-        let changed: usize = (2..18)
-            .map(|y| {
-                let row = |i: &Image| i.bgra[y * line..][columns.clone()].to_vec();
-                let pairs = row(&before).into_iter().zip(row(&screen));
-                // Отличие в единицу даёт сама система, смешивая окна заново.
-                pairs.filter(|(a, b)| a.abs_diff(*b) > 8).count()
-            })
-            .sum();
-        assert!(changed < 100 * 16, "байт с отличиями: {changed}");
-    }
 }

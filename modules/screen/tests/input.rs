@@ -22,7 +22,7 @@ use test_program::program;
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::ClientToScreen,
         System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount},
         UI::{
@@ -34,13 +34,13 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW,
-                GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowTextW,
-                IsWindowVisible, PostQuitMessage, RegisterClassW, SendMessageW,
-                SetForegroundWindow, ShowWindow, TranslateMessage, WindowFromPoint, MSG,
-                SM_CXSCREEN, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR,
-                WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SETTEXT, WNDCLASSW, WS_CHILD,
-                WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+                GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowTextW,
+                PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, ShowWindow,
+                TranslateMessage, WindowFromPoint, MSG, SM_CXSCREEN, SW_HIDE, SW_SHOW,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
+                WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+                WM_RBUTTONDOWN, WM_SETTEXT, WNDCLASSW, WS_CHILD, WS_EX_TOPMOST, WS_POPUP,
+                WS_VISIBLE,
             },
         },
     },
@@ -100,7 +100,7 @@ unsafe extern "system" fn handle(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
     LRESULT(0)
 }
 
-/// Окно вверху посередине, под полоской: заодно видно, мешает ли она щелчкам.
+/// Окно вверху посередине.
 struct Window {
     top: HWND,
     edit: HWND,
@@ -281,13 +281,6 @@ fn idle_ms() -> u32 {
     }
 }
 
-fn rect(window: HWND) -> RECT {
-    let mut r = RECT::default();
-    // SAFETY: указатель на локальную переменную.
-    unsafe { GetWindowRect(window, &mut r) }.unwrap();
-    r
-}
-
 #[test]
 #[ignore = "двигает мышь и печатает в своём окне"]
 fn steps_reach_the_window() {
@@ -379,26 +372,6 @@ fn steps_reach_the_window() {
         ]
     );
 
-    // Полоска на месте; щелчок сквозь неё проходит, а кнопка уступает.
-    // SAFETY: строки постоянные, окна только читаются.
-    let (strip, button) = unsafe {
-        let strip = FindWindowW(w!("homectl-screen-assist"), None).unwrap();
-        let button = FindWindowW(w!("homectl-screen-stop"), None).unwrap();
-        assert!(IsWindowVisible(strip).as_bool() && IsWindowVisible(button).as_bool());
-        (strip, button)
-    };
-    for (target, moved) in [(rect(strip), false), (rect(button), true)] {
-        window.clear();
-        let (x, y) = (
-            (target.left + target.right) / 2,
-            (target.top + target.bottom) / 2,
-        );
-        home.act(&window, &view, vec![json!({"do": "click", "x": x, "y": y})]);
-        let count = SEEN.lock().unwrap().len();
-        assert_eq!(count, 2, "щелчок не дошёл до окна");
-        assert_eq!(rect(button).top != target.top, moved);
-    }
-
     // Другое окно и хозяин за компьютером.
     window.clear();
     let mark = "МЕТКА-Pa55";
@@ -479,13 +452,12 @@ fn steps_reach_the_window() {
         assert!(unsafe { GetAsyncKeyState(vk) } >= 0, "нажата {vk:x}");
     }
 
-    // Кнопка «Остановить» посреди действия. Сообщение прямо нашей кнопке, без мыши.
+    // Остановка посреди действия. Сообщение прямо окну значка, без клавиатуры.
     let steps = json!([{"do": "wait", "ms": 5000}]).to_string();
     let child = home.start("act", json!({"steps": steps}));
     thread::sleep(Duration::from_millis(700));
     let began = Instant::now();
-    // SAFETY: без указателей.
-    unsafe { SendMessageW(button, WM_LBUTTONDOWN, None, None) };
+    stop();
     let result = Home::finish(child)["result"].clone();
     assert!(began.elapsed() < Duration::from_secs(1));
     assert_eq!(
@@ -497,37 +469,41 @@ fn steps_reach_the_window() {
         Home::finish(home.start("look", json!({})))["code"],
         "stopped_by_user"
     );
-    thread::sleep(Duration::from_secs(5));
     // SAFETY: строка постоянная.
     let left = unsafe { FindWindowW(w!("homectl-screen-assist"), None) };
-    assert!(left.is_err(), "полоска не убрана");
+    assert!(left.is_err(), "значок не убран");
     fs::remove_dir_all(&home.0).unwrap();
 
-    // Файл остановки записать некуда: запрет держит полоска, пока жива.
+    // Файл остановки записать некуда: запрет держит процесс значка, пока жив.
     fs::create_dir_all(&home.0).unwrap();
     fs::write(home.0.join("homectl"), "").unwrap();
     let steps = json!([{"do": "wait", "ms": 5000}]).to_string();
     let child = home.start("act", json!({"steps": steps, "look": false}));
     thread::sleep(Duration::from_millis(1000));
-    // SAFETY: строки постоянные, окна созданы нашей же полоской.
-    let strip = unsafe {
-        let button = FindWindowW(w!("homectl-screen-stop"), None).unwrap();
-        SendMessageW(button, WM_LBUTTONDOWN, None, None);
-        FindWindowW(w!("homectl-screen-assist"), None).unwrap()
-    };
+    let icon = stop();
     let result = Home::finish(child)["result"].clone();
     assert_eq!(result["stopped"]["code"], "stopped_by_user");
     thread::sleep(Duration::from_secs(4));
     let code = || Home::finish(home.start("wait", json!({})))["code"].clone();
     assert_eq!(code(), "stopped_by_user");
     // SAFETY: без указателей.
-    unsafe { SendMessageW(strip, WM_CLOSE, None, None) };
+    unsafe { SendMessageW(icon, WM_CLOSE, None, None) };
     thread::sleep(Duration::from_millis(300));
     assert_eq!(code(), "bad_args");
     fs::remove_dir_all(&home.0).unwrap();
 }
 
-/// Движение мыши без нашей метки, как от хозяина, внутри своего окна.
+/// Ctrl+Alt+Shift+F12 для окна значка ассистента.
+fn stop() -> HWND {
+    // SAFETY: строка постоянная, окно создано нашим же модулем.
+    unsafe {
+        let icon = FindWindowW(w!("homectl-screen-assist"), None).unwrap();
+        SendMessageW(icon, WM_HOTKEY, None, None);
+        icon
+    }
+}
+
+/// Движение мыши, как от хозяина, внутри своего окна.
 fn nudge(window: &Window) {
     let mut p = POINT::default();
     // SAFETY: указатели на локальные переменные, размер структуры верен.

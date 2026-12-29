@@ -374,13 +374,11 @@ fn whole_session() {
     );
 }
 
-/// Полоска этого модуля.
+/// Невидимое окно значка этого модуля.
 fn badge(live: &Live) -> Option<windows::Win32::Foundation::HWND> {
     use windows::{
         core::w,
-        Win32::UI::WindowsAndMessaging::{
-            FindWindowExW, GetWindowThreadProcessId, IsWindowVisible,
-        },
+        Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId},
     };
     let mut after = None;
     loop {
@@ -390,14 +388,14 @@ fn badge(live: &Live) -> Option<windows::Win32::Foundation::HWND> {
             let mut process = 0;
             GetWindowThreadProcessId(found, Some(&mut process));
             if process == live.child.id() {
-                return IsWindowVisible(found).as_bool().then_some(found);
+                return Some(found);
             }
             after = Some(found);
         }
     }
 }
 
-/// Закрытая полоска возвращается один раз, потом сеанс заканчивается.
+/// Закрытый значок возвращается один раз, потом сеанс заканчивается.
 #[test]
 fn no_badge_no_session() {
     use windows::Win32::{
@@ -412,11 +410,11 @@ fn no_badge_no_session() {
         // SAFETY: окно своего же дочернего процесса.
         unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
     };
-    let first = badge(&live).expect("нет полоски");
+    let first = badge(&live).expect("нет значка");
     close(first);
     let until = Instant::now() + Duration::from_secs(5);
     let second = loop {
-        assert!(Instant::now() < until, "полоска не вернулась");
+        assert!(Instant::now() < until, "значок не вернулся");
         // Идут кадры и курсор, но не конец задачи.
         let got = live.next(Duration::from_millis(50));
         assert!(!matches!(got, Got::Last(_)), "{got:?}");

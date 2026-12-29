@@ -1,5 +1,5 @@
 //! Действия нейросети настоящим процессом. Всё здесь кончается отказом раньше, чем модуль
-//! покажет полоску, снимет экран или что-нибудь нажмёт.
+//! покажет значок, снимет экран или что-нибудь нажмёт.
 
 #[path = "../../../tools/test_program.rs"]
 mod test_program;
@@ -204,7 +204,7 @@ fn stop_on_the_spot_lasts_ten_minutes() {
 /// Удачный снимок: на экране личное, поэтому смотрим только на размеры и заголовок файла.
 #[cfg(windows)]
 #[test]
-#[ignore = "снимает экран и показывает полоску"]
+#[ignore = "снимает экран и показывает значок"]
 fn pictures() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let home = Home::new("pictures");
@@ -249,7 +249,7 @@ fn pictures() {
 /// Сбой после выполненного шага не прячет, что он выполнен.
 #[cfg(windows)]
 #[test]
-#[ignore = "показывает полоску"]
+#[ignore = "показывает значок"]
 fn failure_after_a_step_keeps_the_count() {
     use std::{thread, time::Duration};
     use windows::{
@@ -261,13 +261,13 @@ fn failure_after_a_step_keeps_the_count() {
     };
     // Первый запуск копирует программу на диск: ждать этого ниже нельзя.
     program("screen");
-    // Полоску закрывают, а новой мешает занятое имя: через 5 с действие заметит, что её нет.
+    // Значок закрывают, а новому мешает занятое имя: через 5 с действие заметит, что его нет.
     let spoil = thread::spawn(|| {
         thread::sleep(Duration::from_millis(1500));
-        // SAFETY: строки постоянные, окно создано нашей же полоской.
+        // SAFETY: строки постоянные, окно создано нашим же модулем.
         unsafe {
-            let strip = FindWindowW(w!("homectl-screen-assist"), None).unwrap();
-            SendMessageW(strip, WM_CLOSE, None, None);
+            let icon = FindWindowW(w!("homectl-screen-assist"), None).unwrap();
+            SendMessageW(icon, WM_CLOSE, None, None);
             let name = CreateMutexW(None, false, w!("Local\\homectl-screen-badge")).unwrap();
             WaitForSingleObject(name, 2000);
         }
@@ -285,4 +285,102 @@ fn failure_after_a_step_keeps_the_count() {
     );
     assert_eq!(result["stopped"], json!({"step": 2, "code": "internal"}));
     spoil.join().unwrap();
+}
+
+/// Значок ассистента: один на несколько действий, возвращается по `TaskbarCreated`, меню
+/// останавливает. Перезапуск Проводника подделан сообщением только своему окну.
+#[cfg(windows)]
+#[test]
+#[ignore = "показывает значок и его меню"]
+fn icon() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    use windows::{
+        core::w,
+        Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::{
+                Shell::*,
+                WindowsAndMessaging::{
+                    FindWindowW, PostMessageW, RegisterWindowMessageW, WM_APP, WM_CONTEXTMENU,
+                    WM_KEYDOWN,
+                },
+            },
+        },
+    };
+    let home = Home::new("icon");
+    let act = |ms: u32| {
+        let steps = json!([{"do": "wait", "ms": ms}]).to_string();
+        let args = json!({"steps": steps, "look": false, "settle_ms": 0});
+        home.call("act", args).0["result"]["stopped"].clone()
+    };
+    // SAFETY: строка постоянная.
+    let find = || unsafe { FindWindowW(w!("homectl-screen-assist"), None) }.ok();
+    let id = |window| NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: window,
+        uID: 1,
+        ..Default::default()
+    };
+    // SAFETY: указатель на локальную переменную.
+    let there = |window| unsafe { Shell_NotifyIconGetRect(&id(window)) }.is_ok();
+
+    assert!(act(0).is_null());
+    let window = find().expect("нет окна значка");
+    assert!(there(window), "нет значка");
+    let began = Instant::now();
+    assert!(act(0).is_null());
+    println!("действие со старым значком: {:?}", began.elapsed());
+    assert_eq!(find(), Some(window), "значок мигнул");
+
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        ..Default::default()
+    };
+    // SAFETY: окно и значок созданы нашим же модулем.
+    unsafe {
+        assert!(Shell_NotifyIconW(NIM_DELETE, &data).as_bool() && !there(window));
+        let created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        PostMessageW(Some(window), created, WPARAM(0), LPARAM(0)).unwrap();
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(there(window), "значок не вернулся");
+
+    // Последний пункт меню клавишами: они посланы самому окну, а не клавиатурой.
+    let choose = thread::spawn(|| {
+        thread::sleep(Duration::from_millis(700));
+        const UP: usize = 0x26;
+        const ENTER: usize = 0x0d;
+        // SAFETY: строка постоянная, окно создано нашим же модулем.
+        unsafe {
+            let window = FindWindowW(w!("homectl-screen-assist"), None).unwrap();
+            let post = |m, w, l| PostMessageW(Some(window), m, WPARAM(w), LPARAM(l)).unwrap();
+            post(WM_APP + 2, 40 | 200 << 16, WM_CONTEXTMENU as isize);
+            thread::sleep(Duration::from_millis(300));
+            assert!(FindWindowW(w!("#32768"), None).is_ok(), "нет меню");
+            post(WM_KEYDOWN, UP, 0);
+            post(WM_KEYDOWN, ENTER, 0);
+        }
+    });
+    let stopped = act(5000);
+    choose.join().unwrap();
+    assert_eq!(stopped, json!({"step": 1, "code": "stopped_by_user"}));
+    assert!(home.0.join("homectl").join("screen-stop").is_file());
+    assert_eq!(home.call("look", json!({})).0["code"], "stopped_by_user");
+    assert!(find().is_none() && !there(window), "значок остался");
+
+    // Без новых действий уходит сам.
+    fs::remove_file(home.0.join("homectl").join("screen-stop")).unwrap();
+    let began = Instant::now();
+    assert!(act(0).is_null());
+    println!("действие с новым значком: {:?}", began.elapsed());
+    let window = find().unwrap();
+    thread::sleep(Duration::from_secs(13));
+    assert!(there(window), "ушёл раньше времени");
+    thread::sleep(Duration::from_secs(4));
+    assert!(find().is_none() && !there(window), "значок остался");
 }

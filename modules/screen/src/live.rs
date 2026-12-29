@@ -2,7 +2,7 @@
 //! его плитки идут подряд, а запись может надолго встать, пока сеть занята.
 
 use crate::{
-    badge::Badge,
+    badge::{self, Badge},
     capture, cursor, desktop,
     dxgi::{Duplicate, Refused},
     flow::{Flow, FPS},
@@ -73,7 +73,7 @@ pub fn run(task: &Task, inputs: Inputs, out: &Out, control: bool) -> Result<Done
         active: Instant::now(),
     };
     let result = reader.run();
-    // Клавиши, полоска и очередь отпускаются сразу: запись итога может ждать сеть.
+    // Клавиши, значок и очередь отпускаются сразу: запись итога может ждать сеть.
     drop(reader);
     let mut s = shared.lock();
     s.quit = true;
@@ -230,8 +230,8 @@ struct Reader<'a> {
     inputs: Inputs,
     // Порядок полей: клавиши отпускаются раньше, чем начнёт следующий сеанс.
     injector: Injector,
-    badge: Option<(Rect, Badge)>,
-    /// Пропавшая полоска создаётся заново один раз за сеанс.
+    badge: Option<Badge>,
+    /// Пропавший значок создаётся заново один раз за сеанс.
     revived: bool,
     turn: Turn,
     parser: Parser,
@@ -298,35 +298,33 @@ impl Reader<'_> {
             s.layout += 1;
             self.shared.changed.notify_all();
         }
-        let place = (s.viewer != 0).then_some(s.selected.rect);
+        let watched = s.viewer != 0;
         drop(s);
-        if moved {
+        if moved || badge::menu_open() {
             self.injector.release_all();
         } else if desk == Desktop::Normal {
             // Окно администратора могло появиться и уйти между проверками.
             self.injector.release_owed();
         }
-        self.mark(place)
+        self.mark(watched)
     }
 
-    /// Полоска: есть, пока есть вкладка, и на том мониторе, который видно. Без неё ни показа,
-    /// ни управления: ошибка заканчивает сеанс.
-    fn mark(&mut self, place: Option<Rect>) -> Result<(), Fail> {
-        if let Some((at, badge)) = &self.badge {
-            if Some(*at) == place {
-                if badge.is_alive() {
-                    return Ok(());
-                }
-                if self.revived {
-                    return Err(Fail::internal("полоску о показе экрана закрывают"));
-                }
-                self.revived = true;
+    /// Значок есть, пока есть вкладка. Без него ни показа, ни управления: ошибка заканчивает
+    /// сеанс.
+    fn mark(&mut self, watched: bool) -> Result<(), Fail> {
+        if let Some(badge) = self.badge.as_ref().filter(|_| watched) {
+            if badge.is_alive() {
+                return Ok(());
             }
+            if self.revived {
+                return Err(Fail::internal("значок о показе экрана закрывают"));
+            }
+            self.revived = true;
         }
-        // Прежняя уходит раньше, чем появится новая.
+        // Прежний уходит раньше, чем появится новый.
         self.badge = None;
-        if let Some(r) = place {
-            self.badge = Some((r, Badge::show(self.control, r)?));
+        if watched {
+            self.badge = Some(Badge::show(self.control)?);
         }
         Ok(())
     }
@@ -335,9 +333,8 @@ impl Reader<'_> {
         self.parser.clear();
         self.injector.release_all();
         self.active = Instant::now();
-        let place = self.shared.lock().selected.rect;
         // До первого кадра: незаметно смотреть нельзя.
-        self.mark((id != 0).then_some(place))?;
+        self.mark(id != 0)?;
         let mut s = self.shared.lock();
         s.viewer = id;
         s.arrivals += 1;
@@ -374,12 +371,10 @@ impl Reader<'_> {
                 let Some(d) = known.cloned() else {
                     return Ok(());
                 };
-                let place = d.rect;
                 s.selected = d;
                 s.max_side = max_side;
                 drop(s);
                 self.injector.release_all();
-                self.mark(Some(place))?;
                 self.shared.lock().layout += 1;
             }
             // Отпустить можно и на чужом столе.
@@ -406,6 +401,10 @@ impl Reader<'_> {
     }
 
     fn inject(&mut self, r: Record, display: &Display) -> Result<(), Fail> {
+        if badge::menu_open() {
+            self.injector.release_all();
+            return Ok(());
+        }
         let i = &mut self.injector;
         let go = |i: &mut Injector, x, y| {
             let (x, y) = geometry::from_unit(display, x, y);

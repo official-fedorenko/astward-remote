@@ -66,7 +66,7 @@ pub fn look(task: &Task, inputs: &Inputs, out: &Out) -> Result<Done, Fail> {
         }
         None => View::whole(choose(&all, display)?, side.map_or(SIDE, |s| s as u32)),
     };
-    Watch::start(inputs, &view, Duration::MAX)?;
+    Watch::start(inputs, Duration::MAX)?;
     let mut result = report(&view, false);
     shoot(&view, png, inputs, out, &mut result)?;
     Ok(Done::result(result))
@@ -87,7 +87,7 @@ pub fn wait(task: &Task, inputs: &Inputs, out: &Out) -> Result<Done, Fail> {
         }
         None => View::whole(choose(&all, None)?, SIDE),
     };
-    let mut watch = Watch::start(inputs, &view, Duration::MAX)?;
+    let mut watch = Watch::start(inputs, Duration::MAX)?;
     let met = watch.wait_for(until, view.region(), Duration::from_millis(limit))?;
     view.check(&capture::displays()?)?;
     let mut result = report(&view, false);
@@ -113,7 +113,7 @@ pub fn act(task: &Task, inputs: &Inputs, out: &Out) -> Result<Done, Fail> {
     view.check(&all)?;
 
     let mut hand = Hand {
-        watch: Watch::start(inputs, &view, ACT_LIMIT)?,
+        watch: Watch::start(inputs, ACT_LIMIT)?,
         injector: Injector::new(),
         view: given,
         sent: ticks(),
@@ -287,22 +287,19 @@ fn shoot(view: &View, png: bool, i: &Inputs, out: &Out, result: &mut Value) -> R
     Ok(())
 }
 
-/// Следит за остановкой и держит полоску, пока идёт действие.
+/// Следит за остановкой и держит значок, пока идёт действие.
 struct Watch<'a> {
     inputs: &'a Inputs,
-    corner: (i32, i32),
     started: Instant,
     limit: Duration,
     touched: Instant,
 }
 
 impl<'a> Watch<'a> {
-    fn start(inputs: &'a Inputs, view: &View, limit: Duration) -> Result<Self, Fail> {
-        let Rect { x, y, .. } = view.monitor();
-        badge::touch(x, y)?;
+    fn start(inputs: &'a Inputs, limit: Duration) -> Result<Self, Fail> {
+        badge::touch()?;
         Ok(Self {
             inputs,
-            corner: (x, y),
             started: Instant::now(),
             limit,
             touched: Instant::now(),
@@ -318,7 +315,7 @@ impl<'a> Watch<'a> {
             return Err(Fail::new("not_met", "вышло время действия"));
         }
         if self.touched.elapsed() > Duration::from_secs(5) {
-            badge::touch(self.corner.0, self.corner.1)?;
+            badge::touch()?;
             self.touched = Instant::now();
         }
         Ok(())

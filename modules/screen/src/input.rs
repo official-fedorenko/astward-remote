@@ -1,7 +1,7 @@
 //! Мышь и клавиатура через `SendInput`.
 
 use crate::{
-    badge, desktop, keys,
+    desktop, keys,
     types::{Button, Desktop},
 };
 use homectl_module_sdk::Fail;
@@ -20,9 +20,6 @@ use windows::Win32::UI::{
         SM_YVIRTUALSCREEN,
     },
 };
-
-/// Метка нашего ввода: по ней кнопка «Остановить» отличает его от настоящего.
-pub const MARK: usize = 0x4843;
 
 const ENTER: u16 = 0x0d;
 const TAB: u16 = 0x09;
@@ -70,8 +67,6 @@ impl<T: Copy + PartialEq> Held<T> {
 pub struct Injector {
     keys: Held<u16>,
     buttons: Held<Button>,
-    /// Куда поставлен курсор: `GetCursorPos` сразу после отправки отдаёт прежнее место.
-    at: Option<(i32, i32)>,
 }
 
 impl Injector {
@@ -79,12 +74,10 @@ impl Injector {
         Self {
             keys: Held::new(),
             buttons: Held::new(),
-            at: None,
         }
     }
 
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<(), Fail> {
-        let target = (x, y);
         // SAFETY: без указателей.
         let metric = |i| i64::from(unsafe { GetSystemMetrics(i) });
         // Вверх: с обычным округлением курсор часто встаёт на точку раньше.
@@ -95,15 +88,10 @@ impl Injector {
         let x = at(x, metric(SM_XVIRTUALSCREEN), metric(SM_CXVIRTUALSCREEN));
         let y = at(y, metric(SM_YVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN));
         let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        send(&[mouse(x, y, 0, flags)])?;
-        self.at = Some(target);
-        Ok(())
+        send(&[mouse(x, y, 0, flags)])
     }
 
     pub fn button(&mut self, button: Button, down: bool) -> Result<(), Fail> {
-        if down {
-            self.uncover();
-        }
         let sent = press(button, down);
         if !down {
             let reached = sent.is_ok() && !still_down(button_code(button));
@@ -116,7 +104,6 @@ impl Injector {
 
     /// 120: один щелчок; плюс: вниз и вправо.
     pub fn wheel(&mut self, dx: i32, dy: i32) -> Result<(), Fail> {
-        self.uncover();
         let mut all = Vec::new();
         if dy != 0 {
             all.push(mouse(0, 0, dy.wrapping_neg(), MOUSEEVENTF_WHEEL));
@@ -164,13 +151,6 @@ impl Injector {
             }
         }
         send(&all)
-    }
-
-    /// Наша же кнопка «Остановить» не должна съесть щелчок.
-    fn uncover(&self) {
-        if let Some((x, y)) = self.at {
-            badge::avoid(x, y);
-        }
     }
 
     /// Что отпустить не вышло (впереди UAC или окно администратора), помнит `release_owed`.
@@ -269,7 +249,7 @@ fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         wScan: scan,
         dwFlags: flags,
         time: 0,
-        dwExtraInfo: MARK,
+        dwExtraInfo: 0,
     };
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -284,7 +264,7 @@ fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
         mouseData: data as u32,
         dwFlags: flags,
         time: 0,
-        dwExtraInfo: MARK,
+        dwExtraInfo: 0,
     };
     INPUT {
         r#type: INPUT_MOUSE,
