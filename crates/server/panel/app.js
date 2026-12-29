@@ -199,6 +199,7 @@ const CODES = {
   offline: 'Машина не в сети: она не вышла на связь вовремя.',
   not_approved: 'Запрос не подтвердили вовремя, задача не выполнялась.',
   already_decided: 'Запрос уже закрыт.',
+  agent_too_old: 'Программа на сервере слишком старая для установщика. Загрузите новую сборку агента в разделе «Модули».',
   up_to_date: 'На машине уже последняя версия агента.',
   no_display: 'На машине не нашлось монитора.',
   screen_locked: 'Экран заблокирован: снять его нельзя, пока пользователь не войдёт.',
@@ -287,7 +288,7 @@ async function api(method, path, body, opt) {
 
 // ---------- Общие данные ----------
 
-const S = { grants: null, updates: null, machines: null, modules: null, approvals: null, tokens: null, rules: null, scripts: null };
+const S = { grants: null, updates: null, machines: null, modules: null, approvals: null, tokens: null, rules: null, scripts: null, installers: null, pairings: null };
 const failed = {};
 const queue = {};
 
@@ -302,6 +303,8 @@ const loaders = {
   },
   async tokens() { return arr((await api('GET', '/tokens')).tokens).filter(isObj); },
   async updates() { return arr((await api('GET', '/agent-updates')).updates).filter((x) => isObj(x) && typeof x.target === 'string'); },
+  async installers() { const r = await api('GET', '/installers'); return isObj(r) ? r : {}; },
+  async pairings() { return arr((await api('GET', '/pairings')).pairings).filter(isObj); },
   async scripts() { return arr((await api('GET', '/scripts')).scripts).filter(isObj); },
 };
 
@@ -427,11 +430,13 @@ function incoming(ev) {
   else if (kind.startsWith('approval')) { refresh('approvals'); emit('task', ev); }
   else if (kind.startsWith('token') || kind.startsWith('llm')) { refresh('tokens'); refresh('approvals'); }
   else if (kind.startsWith('script')) refresh('scripts');
+  else if (kind.startsWith('pairing')) refresh('pairings');
+  else if (kind.startsWith('installer')) refresh('installers');
   else if (kind.startsWith('module')) { refresh('modules'); refresh('machines'); }
 }
 
 function refreshAll() {
-  for (const kind of ['machines', 'approvals', 'tokens', 'modules']) {
+  for (const kind of ['machines', 'approvals', 'tokens', 'modules', 'pairings']) {
     // О чём сервер ещё не знает, не спрашиваем каждые 15 секунд.
     if (!failed[kind] || !absent(failed[kind]) || link.live) refresh(kind);
   }
@@ -1231,7 +1236,7 @@ function machinesView({ signal }) {
   on('machines', draw, signal);
   draw();
   return { title: 'Машины', el: [
-    h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Машины'), filter, h('button', { type: 'button', class: 'primary', onclick: addMachine }, 'Добавить')), chips, list] };
+    h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Машины'), filter, h('button', { type: 'button', class: 'primary', onclick: addMachine }, 'Добавить')), pairingCards(signal), chips, list] };
 }
 
 const status = (m) => h('span', { class: m.online ? 'dot on' : 'dot' }, m.needs_update ? 'требует обновления' : m.online ? 'в сети' : ['не в сети', m.last_seen > 0 && `, ${ago(m.last_seen)}`]);
@@ -1249,7 +1254,8 @@ async function addMachine() {
   const name = h('input', { maxlength: 128, autocomplete: 'off', required: true });
   const r = await dialog({
     title: 'Добавить машину', ok: 'Получить строку',
-    body: field('Как назвать компьютер', name, 'Например: Ноутбук. Имя можно поменять потом.'),
+    body: [field('Как назвать компьютер', name, 'Например: Ноутбук. Имя можно поменять потом.'),
+      h('p', { class: 'muted' }, 'Не хотите копировать строку? Возьмите готовый файл: ', h('a', { href: '#/install', onclick(e) { e.currentTarget.closest('dialog').close(); } }, 'Установщик'), '.')],
     async submit() {
       if (!name.value.trim()) throw new Error('Введите имя.');
       return api('POST', '/enroll', { name: name.value.trim() });
@@ -1402,12 +1408,7 @@ function agentLinks(os, signal) {
     const targets = [...new Set(S.updates.map((x) => x.target))].filter((t) => t.includes(`-${os}`));
     fill(el, targets.length ? targets.map((t) => button(`Скачать агента: ${platform(t)}`, async () => {
       const blob = await (await request('GET', `/agent-updates/${encodeURIComponent(t)}/download`, null, { timeout: 300000 })).blob();
-      const url = URL.createObjectURL(blob);
-      const a = h('a', { href: url, download: os === 'windows' ? 'homectl-agent.exe' : 'homectl-agent' });
-      el.append(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      saveAs(blob, os === 'windows' ? 'homectl-agent.exe' : 'homectl-agent');
     })) : h('span', { class: 'muted' }, 'На сервере нет агента для этой системы. Его загружают в разделе «Модули».'));
   };
   on('updates', draw, signal);
@@ -2158,6 +2159,7 @@ const ACTIONS = {
   'machine.update': 'Машина изменена', 'machine.revoke': 'Доступ машины отозван', 'task.create': 'Задача создана', 'task.finish': 'Задача закончена', 'task.send': 'Задача отправлена на машину', 'task.cancel': 'Задача отменена', 'task.input': 'Файл принят сервером', 'module.upload': 'Модуль загружен на сервер',
   'agent.upload': 'Сборка агента загружена на сервер', 'machine.update_offer': 'Обновление агента отправлено', 'machine.update_result': 'Результат обновления агента', 'token.create': 'Токен создан', 'token.delete': 'Токен удалён', 'llm.mode': 'Режим ассистента изменён',
   'llm.stop': 'Стоп: доступ ассистента остановлен', 'llm.decision': 'Ответ на запрос ассистента', 'llm.rule.delete': 'Разрешение «всегда» отозвано', 'llm.grant.delete': 'Разрешение на 15 минут отозвано',
+  'installer.create': 'Создан файл без кода', 'installer.revoke': 'Файл без кода отозван', 'pair.request': 'Компьютер просит подключиться', 'pair.accept': 'Компьютер подключён по коду', 'pair.deny': 'Заявка компьютера отклонена',
   'admin.reset': 'Пароль и код панели сброшены', 'task.refused': 'Задача ассистента отклонена',
   'script.create': 'Сценарий создан', 'script.update': 'Сценарий изменён', 'script.delete': 'Сценарий удалён',
 };
@@ -2433,13 +2435,187 @@ function packagesView({ signal }) {
     h('details', { class: 'action' }, h('summary', null, 'Загрузить модуль'), form('/modules', 'Модуль загружен')), h('h2', null, 'Агент'), h('p', { class: 'muted' }, 'Эти сборки сервер отдаёт новым машинам и ставит на прежние по кнопке на странице машины.'), agents, h('details', { class: 'action' }, h('summary', null, 'Загрузить обновление агента'), form('/agent-updates', 'Обновление загружено'))] };
 }
 
+// ---------- Установщик и заявки ----------
+
+/** Отдаёт браузеру скачанное и убирает за собой. */
+function saveAs(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = h('a', { href: url, download: name, hidden: true });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+/** Заявки компьютеров, запустивших установщик «с кодом». */
+function pairingCards(signal) {
+  const el = h('ul', { class: 'cards' });
+  const shown = new Map();
+  const closed = new Set();
+  const draw = () => {
+    const now = arr(S.pairings).filter((p) => !closed.has(p.id));
+    const live = new Set(now.map((p) => p.id));
+    for (const [id, c] of shown) if (!live.has(id)) { c.el.remove(); shown.delete(id); }
+    // Карточка живёт между обновлениями: в ней набирают имя, и кнопка не должна уехать из-под пальца.
+    for (const p of now) {
+      if (!shown.has(p.id)) { const c = card(p); shown.set(p.id, c); el.append(c.el); }
+      shown.get(p.id).update(p);
+    }
+    el.hidden = !el.children.length;
+  };
+  const card = (first) => {
+    let p = first;
+    const left = h('span', { class: 'muted' });
+    const link = h('p', { class: 'muted' });
+    const tick = () => { left.textContent = p.expires_at > nowS() ? `ещё ${span(p.expires_at - nowS())}` : 'срок вышел'; };
+    const update = (next) => {
+      p = next;
+      link.textContent = p.online === false ? 'Компьютер сейчас не на связи. Не закрывайте на нём окно установки и проверьте интернет.' : 'Окно установки на том компьютере открыто и ждёт вашего ответа.';
+      tick();
+    };
+    const t = setInterval(tick, 1000);
+    signal.addEventListener('abort', () => clearInterval(t));
+    const name = h('input', { maxlength: 64, autocomplete: 'off', value: clean(p.hostname) });
+    const answer = async (body) => {
+      try {
+        return await api('POST', `/pairings/${encodeURIComponent(p.id)}`, body);
+      } catch (e) {
+        if (e.status !== 404 && e.status !== 409) throw e;
+        refresh('pairings');
+        throw new Error('Заявка уже закрыта или её срок вышел. Запустите установщик на том компьютере ещё раз.');
+      }
+    };
+    const finish = () => { closed.add(p.id); shown.delete(p.id); clearInterval(t); refresh('pairings'); };
+    const accept = async () => {
+      const label = name.value.trim();
+      const r = await answer(label ? { decision: 'accept', name: label } : { decision: 'accept' });
+      // Занятое имя сервер дополняет номером.
+      await refresh('machines');
+      const a = h('a', { href: `#/m/${Number(r.machine)}` }, 'Открыть компьютер');
+      fill(li, h('p', { role: 'status' }, h('strong', null, 'Подключено: ', bdi(machine(r.machine)?.name ?? (label || p.hostname)), '. '), 'Модули ставятся сами и скоро появятся на странице компьютера. ', a));
+      finish();
+      a.focus();
+    };
+    const deny = async () => { await answer({ decision: 'deny' }); li.remove(); finish(); draw(); toast('Отклонено'); };
+    const li = h('li', { class: 'card pairing' },
+      h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Компьютер ', bdi(p.hostname), ' просит подключиться'), left),
+      h('p', null, 'Код ', h('strong', { class: 'pin', 'aria-label': clean(p.code).split('').join(' ') }, clean(p.code))),
+      h('p', null, 'Сверьте код с экраном того компьютера. Код другой или вы ничего не запускали: отклоните.'),
+      h('dl', { class: 'facts' }, [['Система', `${osName(p)}, ${clean(p.arch)}`], ['Адрес', clean(p.ip)], ['Пользователь', p.user && bdi(p.user)],
+        ['Права', p.privileged ? 'администратор' : 'без прав администратора: будет работать только после входа этого пользователя']].map(([k, v]) => v && [h('dt', null, k), h('dd', null, v)])),
+      h('p', { class: 'muted' }, 'Имя, систему и пользователя компьютер сообщил сам, проверить их нельзя. Верить можно только совпавшему коду.'),
+      link,
+      field('Как назвать компьютер', name),
+      h('div', { class: 'row' }, button('Подключить', accept, 'primary'), button('Отклонить', deny)));
+    update(p);
+    return { el: li, update };
+  };
+  on('pairings', draw, signal);
+  refresh('pairings');
+  draw();
+  return el;
+}
+
+function installView({ signal }) {
+  const body = h('div', { class: 'stack' });
+  const invites = h('div', { class: 'stack' });
+  const target = select([], '', { 'aria-label': 'Система' });
+  const system = h('div');
+  const hint = h('div', { class: 'stack' });
+  const label = h('input', { maxlength: 64, autocomplete: 'off', value: 'Флешка' });
+  const isLinux = () => target.value.includes('-linux');
+  const drawHint = () => fill(hint, isLinux()
+    ? [h('p', null, 'На том компьютере откройте терминал в папке с файлом и выполните:'), h('pre', { class: 'out' }, 'chmod +x homectl-setup\nsudo ./homectl-setup')]
+    : [h('p', null, 'На том компьютере откройте файл двойным щелчком. Windows может спросить дважды:'),
+      h('ol', null, h('li', null, 'Синее окно «Windows защитила ваш компьютер»: «Подробнее», затем «Выполнить в любом случае».'), h('li', null, 'Жёлтое окно «Неизвестный издатель»: «Да».'))]);
+  target.addEventListener('change', drawHint);
+  const get = (spec) => async () => {
+    const r = await request('POST', '/installers/download', { target: target.value, ...spec() }, { signal, timeout: 300000 });
+    const blob = await r.blob().catch(() => { throw new ApiError(0, 'offline', 'Связь оборвалась, файл не скачан.'); });
+    saveAs(blob, isLinux() ? 'homectl-setup' : 'homectl-setup.exe');
+    toast('Файл скачан. Его можно перенести на флешке.');
+  };
+  const open = async () => {
+    if (!label.value.trim()) { label.focus(); throw new Error('Введите название файла.'); }
+    try {
+      await get(() => ({ kind: 'open', name: label.value.trim() }))();
+    } catch (e) {
+      // Приглашение могло появиться, а файл с ним пропасть.
+      if (e.offline) throw new Error('Файл не дошёл. Если он появился в списке ниже, отзовите его и скачайте новый.');
+      throw e;
+    } finally { refresh('installers'); }
+  };
+  const choice = h('div', { class: 'choice' },
+    h('section', { class: 'card' }, h('h2', null, 'С кодом'),
+      h('p', null, 'Запустите файл на компьютере, он покажет код. Сверьте код на этой странице и нажмите «Подключить».'),
+      h('p', { class: 'muted' }, 'Потерять такой файл не страшно: без вашего ответа он никого не подключит.'),
+      h('div', { class: 'row' }, button('Скачать с кодом', get(() => ({ kind: 'code' })), 'primary'))),
+    h('section', { class: 'card' }, h('h2', null, 'Без кода'),
+      h('p', null, 'Запустите файл, и компьютер подключится сразу. Удобно, если компьютеров несколько.'),
+      h('div', { class: 'note warn' }, 'Файл работает, пока вы его не отзовёте: кто его получит, тот подключит к вам свой компьютер. Потеряли, нажмите «Отозвать» в списке ниже, подключённые компьютеры останутся.'),
+      field('Название', label, 'Чтобы узнать файл в списке ниже.'),
+      h('div', { class: 'row' }, button('Скачать без кода', open, 'primary'))));
+  const packages = () => h('a', { href: '#/packages' }, 'Модули');
+  let mark = '';
+  const draw = () => {
+    const wait = stateOf('installers', 'Установщик появится, когда сервер обновится.');
+    if (wait) { mark = ''; fill(invites); return void fill(body, wait); }
+    const all = arr(S.installers.targets).filter((t) => isObj(t) && typeof t.target === 'string');
+    const ready = all.filter((t) => t.ready === true);
+    const old = all.filter((t) => t.ready !== true);
+    const next = JSON.stringify([all, S.installers.min_agent, S.installers.warning]);
+    // Выбор и набранное не должны сбрасываться при каждом обновлении.
+    if (next !== mark) {
+      mark = next;
+      const min = clean(S.installers.min_agent);
+      const was = target.value;
+      ready.sort((a, b) => Number(b.target.includes('-windows')) - Number(a.target.includes('-windows')));
+      target.replaceChildren(...ready.map((t) => h('option', { value: t.target }, platform(t.target))));
+      if (ready.some((t) => t.target === was)) target.value = was;
+      fill(system, ready.length > 1 ? field('Система на том компьютере', target) : ready.length === 1 && h('p', null, 'Для системы: ', platform(ready[0].target)));
+      const stale = old.length > 0 && h('div', { class: 'note' }, `Программа на сервере слишком старая (${old.map((t) => `${platform(t.target)}: ${clean(t.version)}`).join('; ')}), нужна ${min} или новее. Загрузите новую в разделе «`, packages(), '».');
+      const warning = S.installers.warning && h('div', { class: 'note warn' }, h('strong', null, 'Внимание: '), clean(S.installers.warning));
+      fill(body, warning, stale, !all.length && h('div', { class: 'note' }, h('p', null, 'На сервере ещё нет программы, из которой делается установщик. Загрузите сборку агента в разделе «', packages(), '».')),
+        ready.length > 0 && [h('div', { class: 'narrow' }, system), choice, hint, h('p', { class: 'muted' }, 'Модули на новый компьютер ставятся сами.')]);
+      drawHint();
+    }
+    const live = arr(S.installers.invites).filter((x) => isObj(x) && !x.revoked);
+    fill(invites, live.length > 0 && [h('h2', null, 'Действующие файлы без кода'), h('ul', { class: 'list' }, live.map((x) => h('li', null, h('div', { class: 'row' },
+      h('span', { class: 'grow' }, h('strong', null, bdi(x.name)), h('span', { class: 'muted' }, ` ${platform(String(x.target))}. Создан `, timeEl(x.created_at), `, подключено компьютеров: ${Number(x.used)}`)),
+      button('Отозвать', async () => {
+        const ok = await confirmBox('Отозвать файл?', [h('p', null, 'Файл «', bdi(x.name), '» больше никого не подключит, вернуть его нельзя.'), h('p', null, 'Уже подключённые компьютеры останутся. Лишний отключается на его странице.')], 'Отозвать', () => api('DELETE', `/installers/${encodeURIComponent(x.id)}`));
+        if (ok) { toast('Файл отозван'); refresh('installers'); }
+      }, 'danger')))))]);
+  };
+  on('installers', draw, signal);
+  refresh('installers');
+  draw();
+  return { title: 'Установщик', el: [h('h1', { tabindex: -1 }, 'Установщик'), pairingCards(signal),
+    h('p', null, 'Один файл, чтобы подключить другой компьютер. Скачайте, перенесите на флешке и запустите.'), body, invites] };
+}
+
 // ---------- Каркас и переходы ----------
 
-const NAV = [['machines', 'Машины'], ['approvals', 'Подтверждения'], ['tasks', 'Задачи'], ['llm', 'Ассистент'], ['scripts', 'Сценарии'], ['packages', 'Модули'], ['audit', 'Журнал']];
-const VIEWS = { machines: machinesView, m: machineView, group: groupView, approvals: approvalsView, tasks: (c) => (/^\d+$/.test(c.params[0] ?? '') ? taskPage(c) : tasksView(c)), llm: llmView, scripts: scriptsView, packages: packagesView, audit: auditView, more: moreView };
+const NAV = [['machines', 'Машины'], ['approvals', 'Подтверждения'], ['tasks', 'Задачи'], ['install', 'Установщик'], ['llm', 'Ассистент'], ['scripts', 'Сценарии'], ['packages', 'Модули'], ['audit', 'Журнал']];
+const VIEWS = { machines: machinesView, m: machineView, group: groupView, approvals: approvalsView, tasks: (c) => (/^\d+$/.test(c.params[0] ?? '') ? taskPage(c) : tasksView(c)), llm: llmView, scripts: scriptsView, install: installView, packages: packagesView, audit: auditView, more: moreView };
 
-function moreView() {
-  return { title: 'Ещё', el: [h('h1', { tabindex: -1 }, 'Ещё'), h('nav', { 'aria-label': 'Другие разделы' }, h('ul', { class: 'list' }, NAV.slice(3).map(([k, t]) => h('li', null, h('a', { class: 'line', href: `#/${k}` }, t))))), h('div', { class: 'row' }, button('Выйти', signOut))] };
+/** Число ждущих ответа. На телефоне «Установщик» спрятан в «Ещё», поэтому отметка есть и там. */
+const waiting = (k) => (k === 'approvals' ? arr(S.approvals).length : k === 'install' || k === 'more' ? arr(S.pairings).length : 0);
+const counter = () => h('span', { class: 'count', hidden: true });
+function drawCount(k, a) {
+  const c = a.querySelector('.count');
+  const n = waiting(k);
+  c.hidden = !n;
+  c.textContent = n;
+  c.setAttribute('aria-label', `, ждут: ${n}`);
+}
+
+function moreView({ signal }) {
+  const items = NAV.slice(3).map(([k, t]) => [k, h('a', { class: 'line', href: `#/${k}` }, t, counter())]);
+  const draw = () => { for (const [k, a] of items) drawCount(k, a); };
+  on('pairings', draw, signal);
+  draw();
+  return { title: 'Ещё', el: [h('h1', { tabindex: -1 }, 'Ещё'), h('nav', { 'aria-label': 'Другие разделы' }, h('ul', { class: 'list' }, items.map(([, a]) => h('li', null, a)))), h('div', { class: 'row' }, button('Выйти', signOut))] };
 }
 
 const main = h('main', { id: 'main' });
@@ -2449,7 +2625,7 @@ const links = [];
 let current = null;
 
 function shell() {
-  const item = (k, t, cls) => { const a = h('a', { href: `#/${k}`, class: cls }, t, k === 'approvals' && h('span', { class: 'count', hidden: true })); links.push([k, a]); return a; };
+  const item = (k, t, cls) => { const a = h('a', { href: `#/${k}`, class: cls }, t, counter()); links.push([k, a]); return a; };
   const quick = h('ul', { class: 'quick' });
   const drawQuick = () => fill(quick, arr(S.machines).slice(0, 30).map((m) => h('li', null, h('a', { href: `#/m/${m.id}`, 'aria-current': current?.name === 'm' && Number(current.params[0]) === m.id ? 'page' : null }, h('span', { class: m.online ? 'dot on' : 'dot', role: 'img', 'aria-label': m.online ? 'в сети' : 'не в сети' }), bdi(m.name)))));
   on('machines', drawQuick);
@@ -2462,12 +2638,11 @@ function shell() {
 }
 
 function drawChrome() {
-  const n = arr(S.approvals).length;
+  const n = waiting('approvals') + waiting('install');
   for (const [k, a] of links) {
-    const here = current && (k === current.name || (k === 'machines' && ['m', 'group'].includes(current.name)) || (k === 'more' && ['llm', 'scripts', 'packages', 'audit'].includes(current.name)));
+    const here = current && (k === current.name || (k === 'machines' && ['m', 'group'].includes(current.name)) || (k === 'more' && NAV.slice(3).some(([x]) => x === current.name)));
     if (here) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
-    const c = a.querySelector('.count');
-    if (c) { c.hidden = !n; c.textContent = n; c.setAttribute('aria-label', `, ждут: ${n}`); }
+    drawCount(k, a);
   }
   const t = current?.view.title;
   document.title = `${n ? `(${n}) ` : ''}${typeof t === 'function' ? t() : t ?? ''} · homectl`;
@@ -2520,6 +2695,9 @@ function route(first) {
 
 async function boot() {
   on('approvals', () => { drawChrome(); drawBanner(); });
+  on('pairings', drawChrome);
+  // О сгоревшей заявке сервер может и не сообщить.
+  setInterval(() => { if (arr(S.pairings).some((p) => p.expires_at < nowS())) refresh('pairings'); }, 5000);
   on('machines', () => { drawChrome(); drawBanner(); });
   on('tokens', drawBanner);
   on('link', drawBanner);
@@ -2531,7 +2709,7 @@ async function boot() {
   shell();
   addEventListener('hashchange', route);
   route(true);
-  for (const kind of ['approvals', 'tokens', 'modules']) refresh(kind);
+  for (const kind of ['approvals', 'tokens', 'modules', 'pairings']) refresh(kind);
   link.retry();
   drawBanner();
 }

@@ -16,7 +16,11 @@ fi
 if [ -z "${HOMECTL_DIST_KEY:-}" ] && grep -qsF настоящий "$out/KEY"; then
   echo "в $out лежит выпуск с настоящим ключом, тестовым он не заменяется: укажите другой каталог" >&2; exit 1
 fi
+# Без него программы Windows вышли бы без сведений о версии и значка.
+command -v x86_64-w64-mingw32-windres >/dev/null || { echo "нет windres: sudo apt install mingw-w64" >&2; exit 1; }
 commit=$(git -c safe.directory='*' rev-parse --short "$rev^{commit}")
+# Время сборки в файлах Windows: из коммита, чтобы повторная сборка дала те же хеши.
+export SOURCE_DATE_EPOCH; SOURCE_DATE_EPOCH=$(git -c safe.directory='*' log -1 --format=%ct "$commit")
 src="$base/src"; mkdir -p "$base/tmp" "$HOME/.homectl"
 # Вторая сборка стёрла бы исходники первой.
 exec 7>"$base/lock"; flock -n 7 || { echo "идёт другая сборка, ждём" >&2; flock 7; }

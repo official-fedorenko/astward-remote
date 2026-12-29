@@ -126,6 +126,10 @@ summary.line::-webkit-details-marker { display: none; }
 .chip[aria-pressed=true], .keys [aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .dot::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--edge); margin-right: 7px; vertical-align: 0; }
 .dot.on::before { background: var(--ok); border-color: var(--ok); }
+.pairing { border: 2px solid var(--accent); }
+.pin { font-family: var(--mono); font-size: 2.4rem; line-height: 1.2; letter-spacing: .12em; margin-left: 6px; vertical-align: middle; }
+.choice { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); max-width: 60rem; }
+a.line > .count { margin-left: auto; }
 
 .machines { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); }
 .machines > li + li { border-top: 1px solid var(--line); }
