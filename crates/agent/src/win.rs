@@ -10,11 +10,12 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 use windows_sys::{
     core::PWSTR,
     Win32::{
-        Foundation::LocalFree,
+        Foundation::{LocalFree, WAIT_TIMEOUT},
         Security::{
             Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, PSID,
             TOKEN_QUERY, TOKEN_USER,
@@ -31,7 +32,10 @@ use windows_sys::{
                 STD_OUTPUT_HANDLE,
             },
             Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ},
-            Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject, INFINITE},
+            Threading::{
+                GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcessToken,
+                WaitForSingleObject, INFINITE,
+            },
         },
         UI::Shell::{
             ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
@@ -94,15 +98,48 @@ unsafe fn use_console(all: bool) {
     }
 }
 
-/// Запускает `exe` с теми же аргументами и `extra`, но от администратора, и ждёт её конца:
-/// пока это окно держит файл открытым, подменить его между запросом прав и запуском нельзя.
-/// `false`: человек не согласился.
-pub fn run_elevated(exe: &Path, extra: &[&str]) -> io::Result<bool> {
+/// Программа с правами администратора.
+pub struct Elevated(OwnedHandle);
+
+impl Elevated {
+    pub fn pid(&self) -> u32 {
+        // SAFETY: описатель процесса наш.
+        unsafe { GetProcessId(self.0.as_raw_handle()) }
+    }
+
+    /// Закончилась ли за `ms`.
+    pub fn wait(&self, ms: u32) -> bool {
+        // SAFETY: описатель процесса наш.
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), ms) != WAIT_TIMEOUT }
+    }
+
+    /// Ждёт конца и отдаёт код выхода.
+    pub fn finish(self) -> io::Result<u32> {
+        self.wait(INFINITE);
+        let mut code = 0;
+        // SAFETY: описатель процесса наш.
+        check_bool(unsafe { GetExitCodeProcess(self.0.as_raw_handle(), &mut code) })?;
+        Ok(code)
+    }
+}
+
+/// Замена запросу Windows в проверках: ответ человека. Программа запускается без новых прав.
+pub static FAKE_CONSENT: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Запускает `exe` с теми же аргументами и `extra`, но от администратора. Вызвавший ждёт её конца:
+/// пока он держит файл открытым, подменить его между запросом прав и запуском нельзя.
+/// `None`: человек не согласился.
+pub fn run_elevated(exe: &Path, extra: &[&str]) -> io::Result<Option<Elevated>> {
     const ERROR_CANCELLED: i32 = 1223;
     const SHOW_NORMAL: i32 = 1;
     let args = std::env::args_os().skip(1);
     let args = wide(join(args.chain(extra.iter().map(Into::into))));
-    let (exe, verb) = (wide(exe), wide("runas"));
+    let verb = match FAKE_CONSENT.get() {
+        Some(ask) if !ask() => return Ok(None),
+        Some(_) => "open",
+        None => "runas",
+    };
+    let (exe, verb) = (wide(exe), wide(verb));
     // SAFETY: структура допускает нули, строки живут до конца вызова, описатель процесса наш.
     unsafe {
         CoInitializeEx(
@@ -118,15 +155,14 @@ pub fn run_elevated(exe: &Path, extra: &[&str]) -> io::Result<bool> {
         e.lpParameters = args.as_ptr();
         e.nShow = SHOW_NORMAL;
         match check_bool(ShellExecuteExW(&mut e)) {
-            Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED) => return Ok(false),
+            Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED) => return Ok(None),
             r => r?,
         }
-        if !e.hProcess.is_null() {
-            let child = OwnedHandle::from_raw_handle(e.hProcess);
-            WaitForSingleObject(child.as_raw_handle(), INFINITE);
+        if e.hProcess.is_null() {
+            return Err(io::Error::other("процесс не создан"));
         }
+        Ok(Some(Elevated(OwnedHandle::from_raw_handle(e.hProcess))))
     }
-    Ok(true)
 }
 
 /// Путь открытого файла без ссылок по дороге.

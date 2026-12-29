@@ -218,7 +218,7 @@ fn run_window(own: io::Result<Own>, a: Args) -> ExitCode {
         let own = match own {
             Ok(own) => own,
             Err(e) => {
-                ui.tell("Не получилось", &sentence(&e));
+                ui.tell("Не получилось", &sentence(&e.to_string()));
                 return false;
             }
         };
@@ -233,22 +233,26 @@ fn run_window(own: io::Result<Own>, a: Args) -> ExitCode {
             match installer::run(&start, ui) {
                 Ok(_) => return true,
                 Err(_) if ui.closed => return false,
-                Err(e) if !ui.again(&sentence(&e)) => return false,
+                Err(e) if !ui.again(&sentence(&e.to_string())) => return false,
                 Err(_) => {}
             }
         }
     });
-    if done.unwrap_or(false) {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match done {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => crate::window::TOLD.into(),
+        Err(e) => {
+            crate::window::alert(&format!(
+                "Не удалось показать окно установщика: {e}.\nЗапустите этот файл ещё раз."
+            ));
+            crate::window::TOLD.into()
+        }
     }
 }
 
 /// Текст ошибки, с которого начинается сообщение.
 #[cfg(windows)]
-fn sentence(e: &io::Error) -> String {
-    let text = e.to_string();
+pub(crate) fn sentence(text: &str) -> String {
     let mut rest = text.chars();
     let first = rest.next().into_iter().flat_map(char::to_uppercase);
     let text: String = first.chain(rest).collect();

@@ -6,7 +6,7 @@
 
 use crate::{
     installer::Ui,
-    win::{check_bool, wide},
+    win::{check_bool, wide, Elevated},
     PRODUCT,
 };
 use std::{
@@ -24,9 +24,10 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         CreateFontIndirectW, DeleteObject, DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW,
-        GetSysColor, GetSysColorBrush, InvalidateRect, MonitorFromWindow, ReleaseDC, SelectObject,
-        SetBkColor, SetTextColor, COLOR_WINDOW, COLOR_WINDOWTEXT, DT_CALCRECT, DT_EDITCONTROL,
-        DT_NOPREFIX, DT_WORDBREAK, HFONT, LOGPIXELSY, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        GetSysColor, GetSysColorBrush, InvalidateRect, MonitorFromWindow, RedrawWindow, ReleaseDC,
+        SelectObject, SetBkColor, SetTextColor, COLOR_WINDOW, COLOR_WINDOWTEXT, DT_CALCRECT,
+        DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, HFONT, LOGPIXELSY, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_UPDATENOW,
     },
     System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -43,6 +44,10 @@ const TEXT: i32 = 1003;
 const BUTTON: i32 = 101;
 const REFRESH: u32 = WM_APP;
 const FINISH: u32 = WM_APP + 1;
+/// Спрятать окно до следующего сообщения.
+const HIDE: u32 = WM_APP + 2;
+/// Код выхода: не вышло, и человек об этом уже прочёл. Единицу даёт и диспетчер задач.
+pub const TOLD: u8 = 3;
 
 #[derive(Clone, Copy)]
 enum Act {
@@ -79,9 +84,15 @@ pub fn run(work: impl FnOnce(&mut Window) -> bool + Send + 'static) -> io::Resul
     let hwnd = create()?;
     DIALOG.store(hwnd as isize, SeqCst);
     let worker = thread::Builder::new().spawn(move || {
-        let ok = work(&mut Window { closed: false });
-        post(FINISH);
-        ok
+        // И после паники: иначе окно осталось бы навсегда.
+        struct End;
+        impl Drop for End {
+            fn drop(&mut self) {
+                post(FINISH);
+            }
+        }
+        let _end = End;
+        work(&mut Window { closed: false })
     })?;
     // SAFETY: обычный цикл сообщений своего потока.
     unsafe {
@@ -105,6 +116,44 @@ pub fn owner() -> HWND {
     } else {
         null_mut()
     }
+}
+
+/// Последнее средство, когда своего окна нет.
+pub fn alert(text: &str) {
+    let flags = MB_OK | MB_ICONERROR | MB_SETFOREGROUND;
+    // SAFETY: строки живут до конца вызова.
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(text).as_ptr(),
+            wide(PRODUCT).as_ptr(),
+            flags,
+        )
+    };
+}
+
+/// Видимое окно процесса.
+fn window_of(pid: u32) -> Option<HWND> {
+    unsafe extern "system" fn check(h: HWND, l: LPARAM) -> i32 {
+        let want = &mut *(l as *mut (u32, HWND));
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        if pid != want.0 || IsWindowVisible(h) == 0 {
+            return 1;
+        }
+        want.1 = h;
+        0
+    }
+    let mut want: (u32, HWND) = (pid, null_mut());
+    // SAFETY: указатель живёт до конца перебора.
+    unsafe { EnumWindows(Some(check), &raw mut want as LPARAM) };
+    (!want.1.is_null()).then_some(want.1)
+}
+
+/// Ждёт, пока окно обработает сообщение.
+fn send(message: u32) {
+    // SAFETY: без указателей. Поток окна отвечает всегда: сам он ничего не ждёт.
+    unsafe { SendMessageW(DIALOG.load(SeqCst) as HWND, message, 0, 0) };
 }
 
 fn post(message: u32) {
@@ -182,6 +231,32 @@ impl Ui for Window {
         });
     }
 
+    fn before_rights(&mut self) {
+        self.status("Windows просит разрешение", "Нажмите «Да».", false);
+        // Запросу нужен видимый владелец, иначе он остаётся свёрнутым на панели задач.
+        send(REFRESH);
+    }
+
+    fn hand_over(&mut self, to: &Elevated) {
+        self.status("Продолжение в новом окне", "Сейчас оно откроется.", false);
+        // SAFETY: без указателей.
+        unsafe { AllowSetForegroundWindow(to.pid()) };
+        // До появления второго окна первое остаётся: на экране всегда что-то есть.
+        while !to.wait(30) {
+            let Some(other) = window_of(to.pid()) else {
+                continue;
+            };
+            // SAFETY: без указателей.
+            unsafe {
+                if GetForegroundWindow() == DIALOG.load(SeqCst) as HWND {
+                    SetForegroundWindow(other);
+                }
+            }
+            send(HIDE);
+            return;
+        }
+    }
+
     fn code(&mut self, code: &str, hostname: &str, minutes: u64) {
         self.show(View {
             heading: "Подтвердите в панели".into(),
@@ -252,7 +327,7 @@ fn act(a: Option<Act>) {
             // Замок не даёт установке начаться, пока программа завершается.
             let view = lock(&VIEW);
             if matches!(&*view, Some(v) if matches!(v.close, Some(Act::Quit))) {
-                std::process::exit(1);
+                std::process::exit(TOLD.into());
             }
         }
         None => {}
@@ -487,13 +562,28 @@ unsafe fn refresh(hwnd: HWND) {
     if is_first {
         SHOWN.store(true, SeqCst);
         ShowWindow(hwnd, SW_SHOWNORMAL);
-        SetForegroundWindow(hwnd);
+        if SetForegroundWindow(hwnd) == 0 {
+            // Фокус Windows не отдала. Пусть окно хотя бы не окажется под чужими.
+            for place in [HWND_TOPMOST, HWND_NOTOPMOST] {
+                SetWindowPos(
+                    hwnd,
+                    place,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
     if !v.buttons.is_empty() {
         let id = BUTTON + v.default as i32;
         SendMessageW(hwnd, DM_SETDEFID, id as usize, 0);
         SendMessageW(hwnd, WM_NEXTDLGCTL, GetDlgItem(hwnd, id) as usize, 1);
     }
+    // Сразу: запрос прав затемняет экран вместе с тем, что нарисовано.
+    RedrawWindow(hwnd, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> isize {
@@ -501,6 +591,13 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -
         WM_INITDIALOG => 0,
         FINISH => {
             DestroyWindow(hwnd);
+            1
+        }
+        HIDE => {
+            // Без содержимого запоздавший `REFRESH` окно не вернёт.
+            *lock(&VIEW) = None;
+            ShowWindow(hwnd, SW_HIDE);
+            SHOWN.store(false, SeqCst);
             1
         }
         WM_DESTROY => {

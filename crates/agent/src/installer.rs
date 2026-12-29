@@ -44,6 +44,14 @@ pub trait Ui {
     }
     /// Что происходит сейчас. Текстовый режим говорит об этом сам.
     fn status(&mut self, _text: &str, _detail: &str, _can_cancel: bool) {}
+    /// Сейчас Windows спросит про права администратора.
+    #[cfg(windows)]
+    fn before_rights(&mut self) {
+        self.say("Сейчас Windows спросит разрешение на изменения, ответьте «Да».");
+    }
+    /// Права дали: дальше говорит окно другой программы.
+    #[cfg(windows)]
+    fn hand_over(&mut self, _to: &crate::win::Elevated) {}
     fn code(&mut self, code: &str, hostname: &str, minutes: u64) {
         self.say(&format!(
             "\n  Компьютер: {hostname}\n  Код:\n\n{}\n\
@@ -99,6 +107,7 @@ pub(crate) enum Identity<'a> {
 }
 
 const NEED_RIGHTS: &str = "нужны права администратора, ничего не установлено";
+const NOT_REMOVED: &str = "нужны права администратора, программа не удалена";
 
 pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
     let (setup, o) = (s.own.setup.as_ref(), s.options);
@@ -119,6 +128,7 @@ pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
     }
     // Ключ установки, которая стоит, но не запускается.
     let mut damaged = None;
+    let mut damaged_user = false;
     if let Some(p) = o.installed()? {
         let state = if s.remove || setup::is_working(&p) {
             format!("{PRODUCT} уже установлен и работает.")
@@ -133,6 +143,7 @@ pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
             return offer_removal(s, &p, &state, ui);
         }
         damaged = Some(o.key(p.service)?);
+        damaged_user = !p.service;
     }
     if s.remove {
         ui.tell("Программа уже удалена.", "");
@@ -146,7 +157,9 @@ pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
              запустите этот файл без прав администратора, и она восстановится",
         ));
     }
-    let only_user = !service && broken_user && o.at(true)?.is_none();
+    // Повреждённую установку пользователя чинят без прав, даже если её ключ потерян: окно
+    // с правами отправило бы обратно.
+    let only_user = !service && (damaged_user || broken_user && o.at(true)?.is_none());
     if !service && !only_user {
         if ui.is_window() {
             if s.may_elevate {
@@ -409,12 +422,11 @@ fn offer_removal(s: &Start, p: &Place, state: &str, ui: &mut dyn Ui) -> io::Resu
         ui.say("Ничего не изменено.");
         return Ok(End::Done);
     }
-    let refused = "программа не удалена: нужны права администратора";
     if p.service && !sysinfo::privileged() {
-        if ask_rights(s, true, ui).map_err(|_| io::Error::other(refused))? {
+        if ask_rights(s, true, ui)? {
             return Ok(End::HandedOver);
         }
-        return Err(io::Error::other(refused));
+        return Err(io::Error::other(NOT_REMOVED));
     }
     ui.status("Удаляю программу…", "", false);
     setup::uninstall(p)?;
@@ -426,35 +438,54 @@ fn offer_removal(s: &Start, p: &Place, state: &str, ui: &mut dyn Ui) -> io::Resu
     Ok(End::Done)
 }
 
-/// `true`: права дали, и всё остальное сделало другое окно. В окне отказ это ошибка: её можно
-/// повторить. В текстовом режиме `false`.
+/// `true`: права дали, и всё остальное сделало другое окно. В окне отказ можно повторить сразу,
+/// а если человек закрыл его, это ошибка. В текстовом режиме отказ это `false`.
 #[cfg(windows)]
 fn ask_rights(s: &Start, remove: bool, ui: &mut dyn Ui) -> io::Result<bool> {
-    let mut why = String::new();
-    if s.may_elevate {
-        ui.say("Сейчас Windows спросит разрешение на изменения, ответьте «Да».");
-        let sid = crate::win::my_sid().ok();
-        let mut extra = vec![NO_ELEVATE];
-        extra.extend(sid.iter().flat_map(|sid| [FROM_USER, sid]));
-        extra.extend(remove.then_some(REMOVE));
-        match crate::win::run_elevated(&s.own.path, &extra) {
-            Ok(true) => return Ok(true),
-            Ok(false) => {}
-            Err(e) => {
-                why = format!(
-                    "\nWindows не дала запустить программу с правами администратора: {e}\n\
-                     Если файл лежит на сетевом диске, скопируйте его на этот компьютер."
-                )
+    let need = if remove { NOT_REMOVED } else { NEED_RIGHTS };
+    if !s.may_elevate {
+        if ui.is_window() {
+            return Err(io::Error::other(need));
+        }
+        ui.say("Прав администратора нет, а для службы они нужны.");
+        return Ok(false);
+    }
+    let sid = crate::win::my_sid().ok();
+    let mut extra = vec![NO_ELEVATE];
+    extra.extend(sid.iter().flat_map(|sid| [FROM_USER, sid]));
+    extra.extend(remove.then_some(REMOVE));
+    loop {
+        ui.before_rights();
+        let why = match crate::win::run_elevated(&s.own.path, &extra) {
+            Ok(Some(child)) => {
+                ui.hand_over(&child);
+                let code = child.finish()?;
+                if code == 0 || code == u32::from(crate::window::TOLD) {
+                    return Ok(true);
+                }
+                // Сказать человеку об этом больше некому.
+                return Err(io::Error::other(format!(
+                    "окно с правами администратора неожиданно закрылось (код {code:#x}), \
+                     работа могла остаться незаконченной; запустите этот файл ещё раз, \
+                     и он проверит, что успело сделаться"
+                )));
             }
+            Ok(None) => String::new(),
+            Err(e) => format!(
+                "\nWindows не дала запустить программу с правами администратора: {e}\n\
+                 Если файл лежит на сетевом диске, скопируйте его на этот компьютер."
+            ),
+        };
+        if !ui.is_window() {
+            ui.say(&format!(
+                "Прав администратора нет, а для службы они нужны.{why}"
+            ));
+            return Ok(false);
+        }
+        if !ui.again(&crate::cli::sentence(&format!("{need}{why}"))) {
+            return Err(io::Error::other(need));
         }
     }
-    if ui.is_window() {
-        return Err(io::Error::other(format!("{NEED_RIGHTS}{why}")));
-    }
-    ui.say(&format!(
-        "Прав администратора нет, а для службы они нужны.{why}"
-    ));
-    Ok(false)
 }
 
 #[cfg(unix)]

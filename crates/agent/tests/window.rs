@@ -16,7 +16,7 @@ use serde_json::json;
 use std::{
     fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -52,7 +52,13 @@ unsafe extern "system" fn find(h: HWND, l: LPARAM) -> i32 {
 
 impl App {
     fn start(file: &PathBuf, args: &[&str]) -> Self {
+        Self::start_in(file, args, None)
+    }
+
+    /// `fake`: каталог, через который тест отвечает вместо Windows.
+    fn start_in(file: &PathBuf, args: &[&str], fake: Option<&Path>) -> Self {
         let mut c = Command::new(file);
+        c.envs(fake.map(|dir| ("HOMECTL_TEST_SETUP", dir)));
         // Пустое устройство не перенаправленный ввод: откроется окно.
         c.args(args).stdin(Stdio::null());
         let child = c.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
@@ -67,6 +73,11 @@ impl App {
             child,
             hwnd: want.1,
         }
+    }
+
+    fn is_visible(&self) -> bool {
+        // SAFETY: без указателей.
+        unsafe { IsWindowVisible(self.hwnd) != 0 }
     }
 
     fn text(&self, id: i32) -> String {
@@ -87,8 +98,12 @@ impl App {
     }
 
     fn press(&self, id: i32) {
+        // Не `BM_CLICK`: в неактивном окне он может не сработать.
         // SAFETY: без указателей.
-        unsafe { PostMessageW(GetDlgItem(self.hwnd, id), BM_CLICK, 0, 0) };
+        unsafe {
+            let button = GetDlgItem(self.hwnd, id);
+            PostMessageW(self.hwnd, WM_COMMAND, id as usize, button as isize)
+        };
     }
 
     fn command(&self, message: u32, w: usize) {
@@ -126,13 +141,17 @@ impl App {
     }
 
     /// Программа закончила, с каким итогом.
-    fn end(mut self) -> bool {
+    fn end(self) -> bool {
+        self.code() == 0
+    }
+
+    fn code(mut self) -> i32 {
         let mut code = None;
         until("конец", || {
             code = self.child.try_wait().unwrap();
             code.is_some()
         });
-        code.unwrap().success()
+        code.unwrap().code().unwrap()
     }
 
     fn has_console(&self) -> bool {
@@ -158,6 +177,39 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
         assert!(Instant::now() < until, "не дождались: {what}");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Видимое окно с таким заголовком внутри.
+fn window_with(heading: &str) -> HWND {
+    struct Want(Vec<u16>, HWND);
+    unsafe extern "system" fn check(h: HWND, l: LPARAM) -> i32 {
+        let want = &mut *(l as *mut Want);
+        let mut buf = [0u16; 256];
+        // Чужие окна не спрашиваются: у них нет такого элемента.
+        let label = GetDlgItem(h, HEADING);
+        if IsWindowVisible(h) == 0 || label.is_null() {
+            return 1;
+        }
+        let mut n = 0;
+        SendMessageTimeoutW(
+            label,
+            WM_GETTEXT,
+            buf.len(),
+            buf.as_mut_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            1000,
+            &mut n,
+        );
+        if buf[..n] == want.0[..] {
+            want.1 = h;
+            return 0;
+        }
+        1
+    }
+    let mut want = Want(heading.encode_utf16().collect(), std::ptr::null_mut());
+    // SAFETY: указатель живёт до конца перебора.
+    unsafe { EnumWindows(Some(check), &raw mut want as LPARAM) };
+    want.1
 }
 
 struct Clean(Place);
@@ -345,4 +397,166 @@ fn installer_window() {
     );
     assert!(text.contains("code=1"), "{text}");
     drop(clean);
+}
+
+/// Запрос прав заменён ответом теста, остальное настоящее: `ShellExecuteEx`, два процесса, окна.
+#[test]
+#[ignore = "ставит настоящий автозапуск и открывает окна"]
+fn rights_window() {
+    assert!(!privileged(), "только без прав администратора");
+    let name = format!("homectl-test-rights-{}", std::process::id());
+    let place = Place::new(false, Some(&name), None, None).unwrap();
+    let _clean = Clean(place.clone());
+    let (server, dir) = (Server::new(), TempDir::new());
+    let file = dir.0.join("astward-remote-setup.exe");
+    fs::copy(built("examples/testsetup"), &file).unwrap();
+    let setup: Setup = serde_json::from_value(json!({"e": [server.endpoint(0)]})).unwrap();
+    let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    f.write_all(&encode(&setup).unwrap()).unwrap();
+    drop(f);
+    let put = |name: &str, text: &str| fs::write(dir.0.join(name), text).unwrap();
+    let start = || {
+        let app = App::start_in(&file, &["--service-name", &name], Some(&dir.0));
+        // Окно видно уже во время запроса, закрыть его нельзя.
+        app.wait(HEADING, "Windows просит разрешение");
+        assert!(app.text(TEXT).contains("Нажмите «Да»"));
+        assert!(app.is_visible() && app.text(FIRST).is_empty() && app.text(SECOND).is_empty());
+        app.command(WM_CLOSE, 0);
+        app
+    };
+    // SAFETY: без указателей.
+    let front = || unsafe { GetForegroundWindow() };
+    // Второе окно видно, первое спрятано, фокус перешёл. Если за компьютером работают в другой
+    // программе, Windows фокус не отдаёт и первому окну: тогда проверять нечего.
+    let second = |app: &App, heading: &str| {
+        let was_front = front() == app.hwnd;
+        let mut hwnd = std::ptr::null_mut();
+        until("второе окно", || {
+            hwnd = window_with(heading);
+            !hwnd.is_null() && hwnd != app.hwnd
+        });
+        until("первое спрятано", || !app.is_visible());
+        if was_front {
+            until("фокус", || front() == hwnd);
+        }
+        eprintln!(
+            "{heading}: фокус был у первого окна: {was_front}, теперь у второго: {}",
+            front() == hwnd
+        );
+        hwnd
+    };
+    // SAFETY: без указателей.
+    let close = |hwnd: HWND| unsafe {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    };
+
+    // Отказ, повтор, согласие.
+    let app = start();
+    app.shot("asking");
+    put("answer", "no");
+    app.wait(HEADING, "Не получилось");
+    app.wait(TEXT, "Нужны права администратора, ничего не установлено.");
+    app.press(FIRST);
+    app.wait(HEADING, "Windows просит разрешение");
+    assert!(app.text(FIRST).is_empty());
+    put("answer", "yes");
+    app.wait(HEADING, "Продолжение в новом окне");
+    thread::sleep(Duration::from_millis(700));
+    assert!(app.is_visible());
+    put("child", "ok");
+    let hwnd = second(&app, "Второе окно");
+    thread::sleep(Duration::from_millis(300));
+    assert!(!app.is_visible());
+    close(hwnd);
+    assert_eq!(app.code(), 0);
+
+    // Отказ и «Закрыть».
+    let app = start();
+    put("answer", "no");
+    app.wait(HEADING, "Не получилось");
+    app.press(SECOND);
+    assert_eq!(app.code(), 3);
+
+    // Второе окно само сказало об ошибке: первое не повторяет.
+    let app = start();
+    put("answer", "yes");
+    put("child", "real");
+    let hwnd = second(&app, "Не получилось");
+    close(hwnd);
+    assert_eq!(app.code(), 0);
+
+    // Второе упало, не успев открыть окно, и упало посреди работы.
+    for child in ["dead", "killed"] {
+        let app = start();
+        put("answer", "yes");
+        put("child", child);
+        if child == "killed" {
+            second(&app, "Не получилось");
+            put("kill", "x");
+        }
+        app.wait(TEXT, "неожиданно закрылось");
+        until("первое снова видно", || app.is_visible());
+        if child == "killed" {
+            app.shot("crashed");
+        }
+        app.press(FIRST);
+        app.wait(HEADING, "Windows просит разрешение");
+        put("answer", "no");
+        app.wait(TEXT, "Нужны права администратора");
+        app.press(SECOND);
+        assert_eq!(app.code(), 3);
+    }
+
+    // Своё окно пропало: остаётся сообщение Windows.
+    let app = start();
+    put("answer", "panic");
+    let mut found: (u32, HWND) = (app.child.id(), std::ptr::null_mut());
+    until("сообщение", || {
+        // SAFETY: указатель живёт до конца перебора.
+        unsafe { EnumWindows(Some(find), &raw mut found as LPARAM) };
+        !found.1.is_null() && found.1 != app.hwnd
+    });
+    close(found.1);
+    assert_eq!(app.code(), 3);
+    assert!(!place.program.exists());
+
+    // Повреждённая установка пользователя без ключа чинится без прав.
+    let plain = ["--no-elevate", "--service-name", &name];
+    let install = |args: &[&str], fake| {
+        let app = App::start_in(&file, args, fake);
+        let mut p = loop {
+            let (p, hello) = server.accept();
+            if hello.temporary {
+                break p;
+            }
+        };
+        assert!(!app.text(HEADING).contains("разрешение"));
+        p.send(Control::Welcome(Welcome {
+            proto: 1,
+            server_time: 0,
+        }));
+        let (agent, _) = server.welcome();
+        app.wait(HEADING, "Готово");
+        app.press(FIRST);
+        assert_eq!(app.code(), 0);
+        (agent, p.key)
+    };
+    let copy = dir.0.join("copy.exe");
+    fs::copy(&file, &copy).unwrap();
+    let (agent, old) = install(&plain, None);
+    until("файл удалён", || !file.exists());
+    fs::rename(&copy, &file).unwrap();
+    service::stop(&place).unwrap();
+    // Раньше нельзя: агент начал бы подключаться заново.
+    drop(agent);
+    until("программа испорчена", || {
+        fs::write(place.exe(), "junk").is_ok()
+    });
+    let key = fs::read_dir(&place.data).unwrap().flatten();
+    let key = key
+        .map(|e| e.path())
+        .find(|p| p.file_name().unwrap() == "agent.key");
+    fs::write(key.expect("файл ключа"), "junk").unwrap();
+    let (_agent, new) = install(&plain[1..], Some(&dir.0));
+    assert_ne!(new, old);
 }

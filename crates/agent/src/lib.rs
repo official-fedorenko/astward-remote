@@ -19,7 +19,7 @@ pub mod sysinfo;
 pub mod transfer;
 pub mod update;
 #[cfg(windows)]
-mod win;
+pub mod win;
 #[cfg(windows)]
 pub mod window;
 
