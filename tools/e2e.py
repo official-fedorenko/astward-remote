@@ -323,9 +323,10 @@ def test_installer_code(ids):
     for osname in ("windows", "linux"):
         before = {m["id"] for m in machines()}; file, sha = download(osname, kind="code"); i = Installed(osname, file)
         def ask():
-            i.put(file); i.start(""); p = until("заявка", lambda: next(iter(requests()), 0)); until("код на экране", lambda: f"\n  {p['code']}\n" in i.text().replace("\r", ""))
+            i.put(file); i.start("д\n"); p = until("заявка", lambda: next(iter(requests()), 0)); until("код на экране", lambda: f"\n  {p['code']}\n" in i.text().replace("\r", ""))
             assert p["os"] == osname and not p["privileged"] and not i.traces(), (p, i.traces()); return f"/pairings/{p['id']}"
         try:
+            i.start("н\n"); i.ended(False, "ничего не установлено", *([] if i.win else [f"sudo '{i.file}'"])); assert not requests() and not i.traces() and i.there(), i.traces()
             code, r = api("POST", ask(), {"decision": "deny"}); assert code == 200, (code, r)
             i.ended(False, "отклонил", "ничего не установлено"); assert not i.traces() and {m["id"] for m in machines()} == before, i.traces()
             code, r = api("POST", ask(), {"decision": "accept", "name": "e2e " + osname}); assert code == 200, (code, r); i.ended(True)
@@ -340,13 +341,13 @@ def test_installer_closed_windows(ids):
     """Три подряд закрытых окна не мешают четвёртому; выключенный приём отказывает сразу."""
     not_admin(); i = Installed("windows", download("windows", kind="code")[0])
     def ask():
-        i.start(""); p = until("заявка на связи", lambda: next((p for p in requests() if p["online"]), 0)); until("код на экране", lambda: f"\n  {p['code']}\n" in i.text().replace("\r", "")); return p
+        i.start("д\n"); p = until("заявка на связи", lambda: next((p for p in requests() if p["online"]), 0)); until("код на экране", lambda: f"\n  {p['code']}\n" in i.text().replace("\r", "")); return p
     try:
         for _ in range(3): ask(); i.p.kill(); i.p.wait(); until("окно закрыто", lambda: not any(p["online"] for p in requests()))
         assert len(requests()) == 3, requests()
         p = ask(); assert len(requests()) == 3, requests(); code, r = api("POST", f"/pairings/{p['id']}", {"decision": "deny"}); assert code == 200, (code, r); i.ended(False, "отклонил")
         for p in requests(): assert api("POST", f"/pairings/{p['id']}", {"decision": "deny"})[0] == 200
-        pairing(False); i.start(""); i.ended(False, "выключено в панели", "ничего не установлено"); assert not requests() and not i.traces(), i.traces()
+        pairing(False); i.start("д\n"); i.ended(False, "выключено в панели", "ничего не установлено"); assert not requests() and not i.traces(), i.traces()
     finally:
         i.remove(); pairing(True)
         for p in requests(): api("POST", f"/pairings/{p['id']}", {"decision": "deny"})
@@ -359,11 +360,11 @@ def test_installer_open(ids):
         try:
             pairing(False)  # файлам без кода выключатель не мешает
             for i in (a, b):
-                i.start(""); i.ended(True); until("файл без кода удалён", lambda: not i.there())
+                i.start("д\n"); i.ended(True); until("файл без кода удалён", lambda: not i.there())
                 mine.append(connected(osname, before | set(mine), i, sha, invite()["id"])); assert i.traces() and not requests()
             v = invite(); assert v["used"] == 2 and not v["revoked"], v
             code, r = api("DELETE", f"/installers/{v['id']}"); assert code < 300, (code, r)
-            c.start(""); c.ended(False, "владелец его отозвал", "ничего не установлено"); assert not c.traces(), c.traces()
+            c.start("д\n"); c.ended(False, "владелец его отозвал", "ничего не установлено"); assert not c.traces(), c.traces()
             v = invite(); assert v["used"] == 2 and v["revoked"], v
             now = {m["id"]: m["online"] for m in machines()}; assert set(now) == before | set(mine), now
             for m in mine: assert now[m] and run(m, "exit 7")["exit_code"] == 7, m
