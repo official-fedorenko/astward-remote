@@ -45,3 +45,7 @@ Claude управляет машинами через консольный `home
 | `deploy/` | служба systemd и настройка nginx |
 | `tools/` | проверка, сборка, выпуск |
 | `docs/` | [решения и состояние](docs/decisions.md), [протокол](docs/protocol.md), [модули](docs/plugins.md), [устройство](docs/design.md), [установка](docs/deploy.md) |
+
+## Лицензия
+
+[MIT](LICENSE). Терминал в панели: xterm.js, тоже MIT.
