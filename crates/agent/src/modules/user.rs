@@ -126,7 +126,6 @@ mod imp {
 mod imp {
     use crate::win::check_bool;
     use std::{
-        ffi::c_void,
         io,
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         ptr::null_mut,
@@ -186,18 +185,26 @@ mod imp {
 
         pub fn environment(&self) -> io::Result<Environment> {
             let mut p = null_mut();
-            // SAFETY: блок освобождает Environment.
-            unsafe { check_bool(CreateEnvironmentBlock(&mut p, self.token(), 0))? };
-            Ok(Environment(p))
+            // SAFETY: блок копируется до двойного нуля и освобождается.
+            let mut block = unsafe {
+                check_bool(CreateEnvironmentBlock(&mut p, self.token(), 0))?;
+                let start = p.cast::<u16>();
+                let len = (0..).take_while(|&i| *start.add(i) != 0 || *start.add(i + 1) != 0);
+                let block = std::slice::from_raw_parts(start, len.count() + 1).to_vec();
+                DestroyEnvironmentBlock(p);
+                block
+            };
+            const TASK_OF: &str = homectl_module_sdk::TASK_OF;
+            if let Some(dir) = std::env::var_os(TASK_OF) {
+                let mut line = std::ffi::OsString::from(format!("{TASK_OF}="));
+                line.push(dir);
+                block.extend(crate::win::wide(line));
+            }
+            block.push(0);
+            Ok(Environment(block))
         }
     }
 
-    pub struct Environment(pub *mut c_void);
-
-    impl Drop for Environment {
-        fn drop(&mut self) {
-            // SAFETY: блок создан CreateEnvironmentBlock.
-            unsafe { DestroyEnvironmentBlock(self.0) };
-        }
-    }
+    /// `ИМЯ=значение`, каждая строка завершена нулём, в конце ещё один.
+    pub struct Environment(pub Vec<u16>);
 }

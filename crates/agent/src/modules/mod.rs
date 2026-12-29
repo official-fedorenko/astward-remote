@@ -24,9 +24,10 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
-        Arc, Mutex, RwLock, RwLockReadGuard,
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 pub(crate) fn fail(code: &str, message: impl Into<String>) -> TaskError {
@@ -65,8 +66,12 @@ pub struct Leaver(Arc<Shared>);
 
 impl Leaver {
     pub fn leave(&self) {
-        self.0.leave.store(true, Ordering::Release);
+        self.0.leave().get_or_insert_with(Instant::now);
         self.0.notifier.wake();
+    }
+
+    pub fn is_leaving(&self) -> bool {
+        self.0.leave().is_some()
     }
 }
 
@@ -78,7 +83,7 @@ struct Shared {
     is_installed: AtomicBool,
     after: Mutex<Option<After>>,
     /// Отдельно от `after`: смена адресов не должна отменить обновление.
-    leave: AtomicBool,
+    leave: Mutex<Option<Instant>>,
     disabled: Vec<String>,
     allow_unsigned: bool,
     run_user: Option<String>,
@@ -88,6 +93,10 @@ struct Shared {
 }
 
 impl Shared {
+    fn leave(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.leave.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn is_disabled(&self, name: &str) -> bool {
         self.disabled.iter().any(|d| d == name)
     }
@@ -135,7 +144,7 @@ impl Registry {
             data: data.clone(),
             is_installed: AtomicBool::new(false),
             after: Mutex::default(),
-            leave: AtomicBool::new(false),
+            leave: Mutex::default(),
             disabled: config.disabled_modules.clone(),
             allow_unsigned: config.allow_unsigned_modules,
             run_user: config.run_user.clone(),
@@ -161,9 +170,14 @@ impl Registry {
     pub fn after(&self) -> Option<After> {
         let first = *self.shared.after.lock().unwrap_or_else(|e| e.into_inner());
         first.or_else(|| {
-            let leave = self.shared.leave.load(Ordering::Acquire);
+            let leave = self.shared.leave().is_some();
             leave.then_some(After::Leave)
         })
+    }
+
+    /// Сколько уже ждёт обновление.
+    pub fn leaving_for(&self) -> Option<Duration> {
+        self.shared.leave().map(|t| t.elapsed())
     }
 
     pub fn leaver(&self) -> Leaver {
@@ -172,10 +186,8 @@ impl Registry {
 
     pub fn take_after(&self) -> Option<After> {
         let mut a = self.shared.after.lock().unwrap_or_else(|e| e.into_inner());
-        a.take().or_else(|| {
-            let leave = self.shared.leave.swap(false, Ordering::AcqRel);
-            leave.then_some(After::Leave)
-        })
+        a.take()
+            .or_else(|| self.shared.leave().take().map(|_| After::Leave))
     }
 
     pub fn infos(&self) -> Vec<ModuleInfo> {

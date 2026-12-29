@@ -1,5 +1,5 @@
 use crate::{
-    invalid,
+    invalid, log,
     place::Place,
     runner::Stopper,
     setup::{self, End},
@@ -171,14 +171,66 @@ pub fn hint(place: &Place) -> Option<String> {
 
 pub fn remove_program(place: &Place) -> io::Result<()> {
     fs::remove_file(place.exe())?;
+    let _ = fs::remove_file(place.old_exe());
     let _ = fs::remove_dir(&place.program);
     Ok(())
 }
 
 /// Ставит `<bin>.new` на место программы: на диске всегда есть либо прежняя, либо новая.
 pub fn replace_program(place: &Place) -> io::Result<()> {
+    let old = place.old_exe();
+    let _ = fs::remove_file(&old);
+    // Без копии обновление всё равно годится, только вернуться после него будет не к чему.
+    if let Err(e) = fs::hard_link(place.exe(), &old) {
+        log!("прежняя программа не сохранена: {e}");
+    }
     fs::rename(place.new_exe(), place.exe())?;
+    // Замена уже видна, и отказ `fsync` её не отменяет.
+    let _ = fs::File::open(&place.program).and_then(|d| d.sync_all());
+    Ok(())
+}
+
+pub fn put_back(place: &Place) -> io::Result<()> {
+    fs::rename(place.old_exe(), place.exe())?;
     fs::File::open(&place.program)?.sync_all()
+}
+
+/// Запущена ли эта программа задачей агента: `sudo` и смена пользователя стирают окружение,
+/// но не родителей. Отсоединённую программу родитель вот-вот отпустит, это надо переждать.
+pub fn is_started_by(place: &Place) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while has_ancestor(place) {
+        if std::time::Instant::now() > until {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
+fn has_ancestor(place: &Place) -> bool {
+    let ours = [place.exe(), place.new_exe(), place.old_exe()];
+    let mut pid = std::process::id();
+    // Предел на случай, если номера сменятся во время обхода.
+    for _ in 0..64 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        // Имя программы в скобках может содержать что угодно, после него состояние и родитель.
+        let mut rest = stat.rsplit(')').next().unwrap_or("").split_whitespace();
+        pid = rest.nth(1).and_then(|p| p.parse().ok()).unwrap_or(0);
+        if pid <= 1 {
+            return false;
+        }
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
+        let exe = exe.to_string_lossy();
+        let exe = Path::new(exe.strip_suffix(" (deleted)").unwrap_or(&exe));
+        // Команда самого агента, `-install` из `-install`, задачей не считается.
+        let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let mode = line.split(|&b| b == 0).nth(1).unwrap_or(b"");
+        if ours.iter().any(|o| o == exe) && [&b"-service"[..], b"-trial"].contains(&mode) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn run_service(place: Place) -> io::Result<()> {

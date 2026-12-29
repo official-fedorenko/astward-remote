@@ -57,6 +57,26 @@ impl Install {
         r
     }
 
+    /// Кладёт `exec` без подписи и разрешает его.
+    fn add_exec(&self) {
+        let config = self.place.data.join("config.json");
+        let mut c: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(c.get("enroll_token"), None);
+        c["allow_unsigned_modules"] = json!(true);
+        fs::write(&config, c.to_string()).unwrap();
+        let module = self.place.program.join("modules").join("exec");
+        fs::create_dir_all(&module).unwrap();
+        let exec = built("exec");
+        let bytes = fs::read(&exec).unwrap();
+        let actions = &["run", "spawn", "shell"];
+        fs::write(
+            module.join("manifest.json"),
+            manifest("exec", "0.1.0", &bytes, actions),
+        )
+        .unwrap();
+        fs::copy(&exec, module.join(exec.file_name().unwrap())).unwrap();
+    }
+
     fn assert_gone(&self) {
         let until = Instant::now() + Duration::from_secs(20);
         while self.place.program.exists() || self.place.data.exists() {
@@ -140,22 +160,7 @@ fn install_live_and_uninstall() {
     }
 
     // Повторная установка перезапускает агента и сохраняет ключ и настройки.
-    let config = i.place.data.join("config.json");
-    let mut c: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    assert_eq!(c.get("enroll_token"), None);
-    c["allow_unsigned_modules"] = json!(true);
-    fs::write(&config, c.to_string()).unwrap();
-    let module = i.place.program.join("modules").join("exec");
-    fs::create_dir_all(&module).unwrap();
-    let exec = built("exec");
-    let bytes = fs::read(&exec).unwrap();
-    let actions = &["run", "spawn", "shell"];
-    fs::write(
-        module.join("manifest.json"),
-        manifest("exec", "0.1.0", &bytes, actions),
-    )
-    .unwrap();
-    fs::copy(&exec, module.join(exec.file_name().unwrap())).unwrap();
+    i.add_exec();
     // Прежнее соединение не рвётся: старый агент успел бы переподключиться до остановки.
     let _first = p;
     let (mut p, hello) = i.install(&server, &[]);
@@ -200,6 +205,13 @@ fn install_live_and_uninstall() {
     let f = run(&mut p, 6, who, &format!("\"{}\" -uninstall", exe.display()));
     assert_eq!(f.done().exit_code, Some(1), "{f:?}");
     assert!(f.text(2).contains("exec.spawn"), "{}", f.text(2));
+    #[cfg(unix)]
+    {
+        // Как у sudo: метки в окружении нет, но родители те же.
+        let cmd = format!("env -u HOMECTL_TASK_OF \"{}\" -uninstall", exe.display());
+        let f = run(&mut p, 7, who, &cmd);
+        assert!(f.text(2).contains("exec.spawn"), "{}", f.text(2));
+    }
     assert!(homectl_agent::service::is_ours(&i.place).unwrap());
     let other = Place {
         bin: "other".into(),
@@ -261,6 +273,19 @@ fn install_live_and_uninstall() {
     i.call("-uninstall", &[]);
     i.assert_gone();
     println!("-uninstall: чисто");
+
+    // И отсоединённой задачей самого агента.
+    fs::write(tmp.0.join("connect"), server.connect_string("tok-3")).unwrap();
+    let args = ["--connect-file", &file, "--bin-name", &i.place.bin];
+    let _first = i.install(&server, &args);
+    i.add_exec();
+    let (mut p, _) = i.install(&server, &[]);
+    let cmd = format!("\"{}\" -uninstall", i.place.exe().display());
+    let args = json!({"cmd": cmd, "detached": true});
+    p.start_as(who, 1, "exec", "spawn", args, Some(60_000));
+    while p.try_recv().is_some() {}
+    i.assert_gone();
+    println!("-uninstall через exec.spawn: чисто");
 }
 
 fn crash(i: &Install) {

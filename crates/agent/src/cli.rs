@@ -188,10 +188,18 @@ fn execute(args: Args) -> io::Result<()> {
             let p = o.find()?;
             return setup::uninstall(&p.ok_or_else(|| io::Error::other("установка не найдена"))?);
         }
-        Mode::Service => return service::run_service(own()?),
+        Mode::Service => {
+            let place = own()?;
+            update::guard(&place);
+            return service::run_service(place);
+        }
         Mode::Trial => return update::run_trial(),
         #[cfg(windows)]
-        Mode::Background => return service::run_background(own()?),
+        Mode::Background => {
+            let place = own()?;
+            update::guard(&place);
+            return service::run_background(place);
+        }
         Mode::Status if args.data.is_none() => {
             if let Some(p) = o.find()? {
                 return setup::status(Some(&p), PathBuf::new());

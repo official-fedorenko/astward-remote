@@ -78,7 +78,8 @@ pub(crate) fn mark_tasks(place: &Place) {
 
 /// Остановка агента завершила бы его задачу вместе с этой программой на полпути.
 fn refuse_own_task(place: &Place) -> io::Result<()> {
-    if std::env::var_os(TASK_OF).is_some_and(|d| same_file(Path::new(&d), &place.data)) {
+    let marked = std::env::var_os(TASK_OF).is_some_and(|d| same_file(Path::new(&d), &place.data));
+    if marked || service::is_started_by(place) {
         return Err(io::Error::other(
             "эта команда запущена через самого агента, и его остановка её прервёт; \
              обновляйте и удаляйте агента из панели или запустите через exec.spawn",
@@ -144,33 +145,13 @@ pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Res
     }
 
     place.create()?;
-    if old.is_some() {
-        service::stop(&place)?;
-    }
-    let data = place.open()?;
-    let lock = wait_lock(&data)?;
-    if let Some(c) = &connect {
-        if data.register(c)? {
-            say!("создан новый ключ машины");
-        } else {
-            say!("эта строка подключения уже использована, ключ прежний");
+    replace(o, &place, connect.as_deref(), old.is_some()).inspect_err(|_| {
+        // Прежняя программа цела, и без неё машина пропала бы.
+        if old.is_some() && place.exe().exists() && service::start(&place).is_ok() {
+            say!("установка не удалась, прежний агент запущен снова");
         }
-    }
-    if let Some(user) = o.run_user.clone().or_else(service::default_user) {
-        let mut c = data.config()?;
-        if o.run_user.is_some() || c.run_user.is_none() {
-            c.run_user = Some(user);
-            data.save_config(&c)?;
-        }
-    }
-    data.forget_status();
-    // Поставленное вручную важнее незаконченного обновления и прошлых неудач.
-    data.forget_journal();
-    place.save()?;
-    copy_program(&place)?;
-    drop(lock);
-    service::enable(&place)?;
-    service::start(&place)?;
+    })?;
+    let data = Data::peek(&place.data, &place.program);
 
     say!("homectl-agent {VERSION} установлен");
     say!("  {}: {}", kind(&place), place.name);
@@ -194,6 +175,37 @@ pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Res
         }
     }
     Ok(())
+}
+
+/// Остановка прежнего агента, замена программы и запуск.
+fn replace(o: &Options, place: &Place, connect: Option<&str>, had_old: bool) -> io::Result<()> {
+    if had_old {
+        service::stop(place)?;
+    }
+    let data = place.open()?;
+    let lock = wait_lock(&data)?;
+    if let Some(c) = connect {
+        if data.register(c)? {
+            say!("создан новый ключ машины");
+        } else {
+            say!("эта строка подключения уже использована, ключ прежний");
+        }
+    }
+    if let Some(user) = o.run_user.clone().or_else(service::default_user) {
+        let mut c = data.config()?;
+        if o.run_user.is_some() || c.run_user.is_none() {
+            c.run_user = Some(user);
+            data.save_config(&c)?;
+        }
+    }
+    data.forget_status();
+    // Поставленное вручную важнее незаконченного обновления и прошлых неудач.
+    data.forget_journal();
+    place.save()?;
+    copy_program(place)?;
+    drop(lock);
+    service::enable(place)?;
+    service::start(place)
 }
 
 fn kind(p: &Place) -> &'static str {
@@ -324,6 +336,9 @@ pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<End> {
     mark_tasks(place);
     let version = &update::rules().version;
     log!("homectl-agent {version}, {} {}", kind(place), place.name);
+    if update::was_put_back() {
+        return Ok(End::Restart);
+    }
     let stopper = Stopper::new()?;
     let mut ready = Some(ready);
     let mut trial = update::recover(place, &data);
@@ -345,7 +360,10 @@ pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<End> {
             f(stopper.clone());
         }
         match agent.run() {
-            Exit::Stopped => return Ok(End::Stopped),
+            Exit::Stopped => {
+                update::stopped_normally(&data);
+                return Ok(End::Stopped);
+            }
             Exit::Uninstall => break,
             Exit::Leave => trial = update::recover(place, &data),
         }

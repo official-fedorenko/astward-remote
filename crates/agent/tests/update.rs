@@ -118,6 +118,15 @@ impl Host {
         }
     }
 
+    /// То же, пока сервер отвечает на ping этого соединения.
+    fn until_on(&self, p: &mut Peer, what: &str, f: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !f() {
+            assert!(Instant::now() < until, "не дождались: {what}");
+            p.assert_silent_but_credit(Duration::from_millis(50));
+        }
+    }
+
     fn assert_installed(&self, bytes: &[u8]) {
         assert!(fs::read(self.place.exe()).unwrap() == bytes);
         self.until("лишние файлы убраны", || {
@@ -180,6 +189,9 @@ fn update_waits_for_tasks_and_replaces_the_program() {
     // Идущая задача доработает на прежней программе.
     h.until("загрузка", || h.journal().trial.is_some());
     p.assert_silent_but_credit(Duration::from_millis(800));
+    // Повторное нажатие готовое не стирает.
+    p.send(Control::UpdateOffer(offer(NEW, &bytes)));
+    assert_eq!(error(&mut p), refused("waiting"));
     p.eof(1);
     p.finish(1);
     assert_closed(p);
@@ -187,7 +199,7 @@ fn update_waits_for_tasks_and_replaces_the_program() {
     let mut p = h.welcome(NEW);
     assert_eq!(p.key, key);
     p.task(2, "test", "echo", Value::Null, None);
-    h.until("замена", || h.journal().trial.is_none());
+    h.until_on(&mut p, "замена", || h.journal().trial.is_none());
     // Принята, но выйдет только без задач.
     p.assert_silent_but_credit(Duration::from_millis(800));
     p.data(2, b"abc");
@@ -288,6 +300,112 @@ fn program_that_keeps_losing_the_connection_is_returned() {
         p.drop_connection();
     }
     assert_eq!(h.journal().returned, Some(build(&bytes)));
+}
+
+/// Посторонний вывод не заслоняет сроки.
+#[test]
+fn noisy_program_is_returned_in_time() {
+    let bytes = new_version(json!({"trial": "noisy"}));
+    let h = Host::staged(json!({"welcome": 3000}), &bytes, 0);
+    let (mut p, _) = h.accept(NEW);
+    p.reject("unknown_device", 0);
+    assert_returned(&h, &bytes);
+}
+
+/// Процесс жив и соединение открыто, но агент уже ничего не делает.
+#[test]
+fn program_that_freezes_after_welcome_is_returned() {
+    let bytes = new_version(json!({"trial": "freeze", "after": 1500}));
+    let tail = json!({"probation": 4000, "silence": 2000});
+    let h = Host::staged(tail, &bytes, 0);
+    let p = h.welcome(NEW);
+    assert_closed(p);
+    assert_returned(&h, &bytes);
+}
+
+/// Сервер молчит: `welcome` без ответов на ping не считается связью.
+#[test]
+fn welcome_without_pongs_is_not_enough() {
+    let bytes = new_version(json!({}));
+    let h = Host::staged(json!({"probation": 100, "silence": 1500}), &bytes, 0);
+    let _silent = h.welcome(NEW);
+    assert_returned(&h, &bytes);
+}
+
+/// Зависла уже после замены: завершается и запускается обычным образом.
+#[test]
+fn program_that_freezes_after_acceptance_is_restarted() {
+    let bytes = new_version(json!({"trial": "freeze", "after": 4000}));
+    let h = Host::staged(json!({"hung": 1500}), &bytes, 0);
+    let mut p = h.welcome(NEW);
+    p.task(1, "test", "echo", Value::Null, None);
+    h.until_on(&mut p, "замена", || h.journal().trial.is_none());
+    assert_closed(p);
+    let _p = h.welcome(NEW);
+    h.assert_installed(&bytes);
+}
+
+/// Испытание прошла, а обычный запуск сломан: прежняя возвращается на четвёртый раз.
+#[test]
+fn program_that_cannot_start_normally_is_put_back() {
+    let bytes = new_version(json!({"start": "crash"}));
+    let mut h = Host::staged(json!({}), &bytes, 0);
+    assert_closed(h.welcome(NEW));
+    h.until("первый запуск", || {
+        h.journal().fresh.is_some_and(|f| f.starts == 1)
+    });
+    for starts in 2..=3 {
+        thread::sleep(Duration::from_millis(200));
+        h.stop();
+        h.start();
+        h.until("запуск", || {
+            h.journal().fresh.is_some_and(|f| f.starts == starts)
+        });
+        assert!(h.place.old_exe().exists());
+    }
+    h.stop();
+    h.start();
+    assert_returned(&h, &bytes);
+}
+
+/// Антивирус держит новый файл: прежний всё это время на месте.
+#[cfg(windows)]
+#[test]
+fn busy_file_only_delays_the_replacement() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let bytes = new_version(json!({}));
+    let h = Host::staged(json!({}), &bytes, 0);
+    let mut p = h.welcome(NEW);
+    let mut open = fs::OpenOptions::new();
+    // Только общее чтение: переименовать нельзя.
+    let held = open.read(true).share_mode(1).open(h.place.new_exe());
+    let held = held.unwrap();
+    for _ in 0..30 {
+        p.assert_silent_but_credit(Duration::from_millis(50));
+        assert!(h.place.exe().exists() && h.journal().trial.is_some());
+    }
+    drop(held);
+    assert_closed(p);
+    let _p = h.welcome(NEW);
+    h.assert_installed(&bytes);
+}
+
+#[test]
+fn endless_tasks_do_not_block_the_update() {
+    let mut h = Host::new(json!({"drain": 500, "force": 3000}));
+    h.dir.install("test", &built("examples/testmod"), &["echo"]);
+    h.start();
+    let mut p = h.welcome(OLD);
+    p.task(1, "test", "echo", Value::Null, None);
+    let bytes = new_version(json!({}));
+    p.send(Control::UpdateOffer(offer(NEW, &bytes)));
+    p.serve(&bytes);
+    h.until_on(&mut p, "загрузка", || h.journal().trial.is_some());
+    p.assert_silent_but_credit(Duration::from_millis(1000));
+    p.start(2, "test", "echo", Value::Null, None);
+    assert_eq!(p.finish(2).error(), "update_pending");
+    assert_closed(p);
+    let _p = h.welcome(NEW);
 }
 
 #[test]
@@ -412,9 +530,10 @@ fn torn_download_is_dropped() {
         ..Journal::default()
     });
     h.start();
-    let _p = h.welcome(OLD);
+    let mut p = h.welcome(OLD);
+    assert_eq!(error(&mut p), refused("download"));
     let j = h.journal();
-    assert!(j.trial.is_none() && j.returned.is_none());
+    assert!(j.trial.is_none() && j.returned.is_none() && j.dropped.is_none());
     assert!(!h.place.new_exe().exists());
 }
 
@@ -447,7 +566,7 @@ fn uninstall_works_before_and_after_acceptance() {
         if accepted {
             // Задача удерживает испытуемого после замены файлов.
             p.task(7, "test", "echo", Value::Null, None);
-            h.until("замена", || h.journal().trial.is_none());
+            h.until_on(&mut p, "замена", || h.journal().trial.is_none());
         }
         p.task(9, "core", "uninstall", Value::Null, Some(60_000));
         // Вторая задача обрывается вместе с соединением.

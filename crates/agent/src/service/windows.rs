@@ -566,25 +566,67 @@ pub fn run_background(place: Place) -> io::Result<()> {
     }
     match r? {
         End::Stopped => Ok(()),
-        End::Restart => start(&place),
+        End::Restart => {
+            // Кроме этого процесса, запустить новую программу до следующего входа некому.
+            let until = Instant::now() + Duration::from_secs(120);
+            loop {
+                match start(&place) {
+                    Err(e) if Instant::now() < until => log!("новая программа не запускается: {e}"),
+                    r => return r,
+                }
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
     }
 }
 
 /// Ставит `<bin>.new` на место программы. Работающую программу Windows заменить не даёт,
 /// только переименовать, а между двумя переименованиями автозапуску было бы нечего запускать.
 /// Поэтому оба идут одной транзакцией NTFS.
+/// Занятый файл это ошибка, которую стоит повторить: прежняя программа остаётся на месте.
 pub fn replace_program(place: &Place) -> io::Result<()> {
     let (exe, new, old) = (place.exe(), place.new_exe(), place.old_exe());
-    let _ = fs::remove_file(&old);
-    let transacted = setup::retry(|| rename_both([(&exe, &old), (&new, &exe)]));
-    let Err(e) = transacted else {
+    match fs::remove_file(&old) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    rename_pair([(&exe, &old), (&new, &exe)])
+}
+
+pub fn put_back(place: &Place) -> io::Result<()> {
+    let (exe, new, old) = (place.exe(), place.new_exe(), place.old_exe());
+    let _ = fs::remove_file(&new);
+    setup::retry(|| rename_pair([(&exe, &new), (&old, &exe)]))
+}
+
+/// Метка в окружении задач доходит и до программ пользователя.
+pub fn is_started_by(_: &Place) -> bool {
+    false
+}
+
+/// Первое переименование освобождает место второму.
+fn rename_pair(moves: [(&Path, &Path); 2]) -> io::Result<()> {
+    const INVALID_FUNCTION: i32 = 1;
+    const NOT_SUPPORTED: i32 = 50;
+    const NOT_IMPLEMENTED: i32 = 120;
+    const TRANSACTIONAL_CONFLICT: i32 = 6800;
+    let Err(e) = rename_both(moves) else {
         return Ok(());
     };
-    // Другая файловая система или отключённые транзакции.
+    let unsupported = e.raw_os_error().is_some_and(|c| match c {
+        INVALID_FUNCTION | NOT_SUPPORTED | NOT_IMPLEMENTED => true,
+        TRANSACTIONAL_CONFLICT => false,
+        // Ошибки диспетчера транзакций и транзакций NTFS.
+        c => (6700..6900).contains(&c),
+    });
+    if !unsupported {
+        return Err(e);
+    }
     log!("замена одной транзакцией не удалась: {e}");
-    setup::retry(|| fs::rename(&exe, &old))?;
-    setup::retry(|| fs::rename(&new, &exe)).inspect_err(|_| {
-        let _ = setup::retry(|| fs::rename(&old, &exe));
+    let [(exe, aside), (from, _)] = moves;
+    fs::rename(exe, aside)?;
+    setup::retry(|| fs::rename(from, exe)).inspect_err(|_| {
+        let _ = setup::retry(|| fs::rename(aside, exe));
     })
 }
 

@@ -26,6 +26,12 @@ fn main() -> ExitCode {
         version: t["version"].as_str().unwrap_or("0.1.0").into(),
         welcome: ms("welcome", 20_000),
         probation: ms("probation", 300),
+        ping: ms("ping", 100),
+        silence: ms("silence", 5000),
+        hung: ms("hung", 10_000),
+        replace: ms("replace", 10_000),
+        drain: ms("drain", 3_600_000),
+        force: ms("force", 86_400_000),
         retry_after: ms("retry", 0),
         linger: ms("linger", 500),
     });
@@ -44,7 +50,35 @@ fn main() -> ExitCode {
                     std::process::abort();
                 });
             }
+            Some("noisy") => {
+                thread::spawn(|| loop {
+                    println!("отладочный вывод");
+                    println!("{}", "x".repeat(500));
+                });
+            }
+            // Поток соединения встанет на следующем же слове.
+            Some("freeze") => {
+                let after = ms("after", 1000);
+                thread::spawn(move || {
+                    thread::sleep(after);
+                    let _held = std::io::stdout().lock();
+                    thread::sleep(Duration::from_secs(60));
+                });
+            }
             _ => {}
+        }
+    } else if t["start"] == "crash" {
+        // Обычный запуск сломан почти с самого начала.
+        if let Some(place) = homectl_agent::place::Place::own() {
+            update::guard(&place);
+            if !update::was_put_back() {
+                return ExitCode::from(4);
+            }
+            #[cfg(unix)]
+            let end = homectl_agent::service::run_service(place);
+            #[cfg(windows)]
+            let end = homectl_agent::service::run_background(place);
+            return ExitCode::from(u8::from(end.is_err()));
         }
     }
     cli::main()

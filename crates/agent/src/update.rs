@@ -6,9 +6,11 @@
 //! файлы местами только после успеха. Поэтому перезагрузка в любой момент возвращает
 //! управление программе, которая заведомо работала.
 //!
-//! Разговор с испытуемым, строками: он пишет `online`, `offline`, `uninstall`; прежний пишет
-//! `finish` (выйти, когда не останется задач), а закрытый stdin значит «выйти сейчас».
-//! Новые версии должны понимать эти слова: прежней программой может быть любая старая.
+//! Разговор с испытуемым, строками. Первая с обеих сторон `proto 1`. Дальше испытуемый пишет
+//! `online`, `pong` (сервер ответил), `offline`, `uninstall`; прежний пишет `finish` (выйти,
+//! когда не останется задач), а закрытый stdin значит «выйти сейчас». Незнакомое пропускается.
+//! Эти слова заморожены: прежней программой может быть любая старая версия. `pong` нужен и
+//! после `finish`, иначе прежняя сочтёт новую зависшей.
 
 use crate::{
     invalid, log,
@@ -34,7 +36,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{channel, Receiver, RecvTimeoutError},
+        mpsc::{sync_channel, Receiver, RecvTimeoutError},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -49,6 +51,12 @@ const MAX_KNOWN: usize = 32;
 /// Сколько испытуемый завершается сам, прежде чем его убьют.
 const LEAVE: Duration = Duration::from_secs(8);
 const TICK: Duration = Duration::from_millis(100);
+/// Ответов сервера для успеха: одно соединение ещё не значит, что новая программа жива.
+const PONGS: u32 = 2;
+/// Слов за один проход: болтливая программа не должна заслонить сроки.
+const MAX_WORDS: usize = 64;
+const WORDS: [&str; 4] = ["online", "pong", "offline", "uninstall"];
+const PROTO: &str = "proto 1";
 
 /// Правила обновления. Меняет их только тестовая программа, `examples/testagent.rs`.
 pub struct Rules {
@@ -58,6 +66,17 @@ pub struct Rules {
     pub welcome: Duration,
     /// Столько соединение должно продержаться, чтобы испытание удалось.
     pub probation: Duration,
+    /// Как часто испытуемый спрашивает сервер.
+    pub ping: Duration,
+    /// Молчание испытуемого на связи: до принятия это неудача...
+    pub silence: Duration,
+    /// ...а после него повод завершить и запустить обычным образом.
+    pub hung: Duration,
+    /// Сколько пытаться заменить файл, который держит, например, антивирус.
+    pub replace: Duration,
+    /// Сколько ждать конца задач, принимая новые, и сколько всего.
+    pub drain: Duration,
+    pub force: Duration,
     pub retry_after: Duration,
     /// Сколько ждать предложения, если сервер впустил только ради обновления.
     pub linger: Duration,
@@ -70,6 +89,12 @@ impl Default for Rules {
             version: VERSION.into(),
             welcome: Duration::from_secs(120),
             probation: Duration::from_secs(10),
+            ping: Duration::from_secs(5),
+            silence: Duration::from_secs(30),
+            hung: Duration::from_secs(3 * 60),
+            replace: Duration::from_secs(60),
+            drain: Duration::from_secs(3600),
+            force: Duration::from_secs(24 * 3600),
             retry_after: Duration::from_secs(10 * 60),
             linger: Duration::from_secs(30),
         }
@@ -95,6 +120,12 @@ pub struct Journal {
     /// Не прошла испытание. Засчитывается, когда ответит сервер: без него виновата сеть.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returned: Option<Build>,
+    /// Загружено, но до испытания или замены не дошло; сборка не виновата.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<String>,
+    /// Принята, но обычным запуском с сервером ещё не связалась. Прежняя лежит в `<bin>.old`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<Trial>,
     /// Засчитанные неудачи по SHA-256.
     #[serde(default)]
     pub failures: BTreeMap<String, Failure>,
@@ -145,6 +176,16 @@ impl Journal {
         f.count = f.count.saturating_add(1);
         f.at = now();
         f.count
+    }
+
+    /// Файлы уже заменены.
+    fn accept(&mut self, t: Trial, place: &Place) {
+        self.trial = None;
+        self.failures.remove(&t.build.sha256);
+        self.fresh = place.old_exe().exists().then_some(Trial {
+            build: t.build,
+            starts: 0,
+        });
     }
 
     /// Можно ли ещё раз пробовать эту сборку.
@@ -206,38 +247,52 @@ impl Updater {
         });
     }
 
-    /// Прежняя программа после возврата дождалась ответа сервера.
-    pub fn settle(&self) {
-        let Some(b) = self.data.journal().returned else {
-            return;
-        };
-        let version = b.version.clone();
-        let counted = self.edit(|j| j.returned.take().map(|b| j.count(b)));
-        match counted {
-            Ok(Some(n)) => log!("версия {version} не прошла испытание, неудача {n}"),
-            Ok(None) => {}
-            Err(e) => log!("update.json не записан: {e}"),
+    /// Сервер ответил этой программе: `welcome` или отказом.
+    pub fn settle(&self, welcome: bool) {
+        let j = self.data.journal();
+        if j.fresh.is_some() && welcome {
+            let _ = retry(|| fs::remove_file(self.place.old_exe()));
         }
-        self.report("update_failed", version);
+        let done = j.fresh.is_some() && welcome;
+        if !done && j.returned.is_none() && j.dropped.is_none() {
+            return;
+        }
+        let edited = self.edit(|j| {
+            if welcome {
+                j.fresh = None;
+            }
+            j.dropped = None;
+            j.returned.take().map(|b| j.count(b));
+        });
+        if let Err(e) = edited {
+            log!("update.json не записан: {e}");
+        }
+        if let Some(b) = j.returned {
+            log!("версия {} не прошла испытание", b.version);
+            self.report("update_failed", b.version);
+        }
+        if let Some(why) = j.dropped {
+            self.report("update_refused", why);
+        }
     }
 
     pub fn offer(self: &Arc<Self>, offer: SignedManifest) {
         if self.busy.swap(true, Ordering::AcqRel) {
-            return self.report("update_refused", "busy");
+            // Загруженное ждёт конца задач, и второе предложение не должно его стереть.
+            let ready = self.leaver.is_leaving();
+            return self.report("update_refused", if ready { "waiting" } else { "busy" });
         }
         let me = self.clone();
-        let work = move || {
-            match me.prepare(&offer) {
-                Ok(version) => {
-                    log!("обновление {version} загружено");
-                    me.leaver.leave();
-                }
-                Err((code, why)) => {
-                    log!("обновление отклонено: {why}");
-                    me.report("update_refused", code);
-                }
+        let work = move || match me.prepare(&offer) {
+            Ok(version) => {
+                log!("обновление {version} загружено");
+                me.leaver.leave();
             }
-            me.busy.store(false, Ordering::Release);
+            Err((code, why)) => {
+                log!("обновление отклонено: {why}");
+                me.report("update_refused", code);
+                me.busy.store(false, Ordering::Release);
+            }
         };
         if thread::Builder::new().spawn(work).is_err() {
             self.busy.store(false, Ordering::Release);
@@ -303,28 +358,88 @@ fn check_file(path: &Path, sha256: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Новая программа могла разучиться работать службой, и заметить это некому, кроме неё самой.
+/// Зовётся первым делом в обычном запуске: после трёх запусков без `welcome` ставит прежнюю.
+static PUT_BACK: AtomicBool = AtomicBool::new(false);
+
+pub fn was_put_back() -> bool {
+    PUT_BACK.load(Ordering::Relaxed)
+}
+
+pub fn guard(place: &Place) {
+    if !place.old_exe().exists() {
+        return;
+    }
+    let Ok(data) = place.open() else {
+        return;
+    };
+    let mut j = data.journal();
+    // Второй запуск рядом с работающим агентом не считается.
+    let (Some(f), Ok(false)) = (&mut j.fresh, data.is_running()) else {
+        return;
+    };
+    f.starts += 1;
+    if f.starts > MAX_STARTS {
+        if let Err(e) = service::put_back(place) {
+            log!("прежняя программа не возвращена: {e}");
+            return;
+        }
+        log!("новая программа не связалась с сервером за {MAX_STARTS} запуска, возвращена прежняя");
+        j.returned = j.fresh.take().map(|f| f.build);
+        PUT_BACK.store(true, Ordering::Relaxed);
+    }
+    save(&data, &j);
+}
+
+/// Остановка по просьбе системы не неудача.
+pub fn stopped_normally(data: &Data) {
+    let mut j = data.journal();
+    if let Some(f) = j.fresh.as_mut().filter(|f| f.starts > 0) {
+        f.starts = 0;
+        save(data, &j);
+    }
+}
+
+/// Автозапуску всегда должно быть что запускать.
+fn ensure_program(place: &Place) -> bool {
+    let exe = place.exe();
+    exe.exists()
+        || [place.old_exe(), place.new_exe()]
+            .iter()
+            .any(|from| from.exists() && retry(|| fs::rename(from, &exe)).is_ok())
+}
+
 /// Разбирает, на чём прервалось прошлое обновление. `Some`: испытание надо начать или повторить.
 pub fn recover(place: &Place, data: &Data) -> Option<Trial> {
+    if !ensure_program(place) {
+        log!("нет файла {}", place.exe().display());
+        return None;
+    }
     let mut j = data.journal();
-    let trial = j.trial.take();
-    if let Some(t) = &trial {
+    if j.fresh.is_some() && !place.old_exe().exists() {
+        j.fresh = None;
+        save(data, &j);
+    }
+    if let Some(t) = j.trial.take() {
         let version = log::clean(&t.build.version, 64);
         if check_file(&place.exe(), &t.build.sha256).is_ok() {
             // Питание пропало между заменой файлов и записью об успехе.
             log!("обновление до {version} завершено");
-            j.failures.remove(&t.build.sha256);
+            j.accept(t, place);
         } else if let Err(e) = check_file(&place.new_exe(), &t.build.sha256) {
             log!("обновление {version} отброшено: {e}");
+            j.dropped = Some("download".into());
         } else if t.starts >= MAX_STARTS {
             log!("обновление {version} отброшено: испытание прерывалось {MAX_STARTS} раза");
-            j.returned = Some(t.build.clone());
+            j.returned = Some(t.build);
         } else {
-            return trial;
+            return Some(t);
         }
         save(data, &j);
     }
     // Прежний процесс Windows отпускает свой файл, только когда выйдет.
-    for path in [place.new_exe(), place.old_exe()] {
+    let old = j.fresh.is_none().then(|| place.old_exe());
+    for path in [Some(place.new_exe()), old].into_iter().flatten() {
         match retry(|| fs::remove_file(&path)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => log!("{}: {e}", path.display()),
             _ => {}
@@ -353,7 +468,7 @@ pub enum Outcome {
 struct Trainee {
     child: Child,
     stdin: Option<ChildStdin>,
-    lines: Receiver<String>,
+    lines: Receiver<&'static str>,
 }
 
 impl Trainee {
@@ -370,39 +485,52 @@ impl Trainee {
         service::default_signals(&mut c);
         let mut child = spawn(&mut c)?;
         let stdin = child.stdin.take();
-        let (tx, lines) = channel();
+        let (tx, lines) = sync_channel(MAX_WORDS);
         if let Some(out) = child.stdout.take() {
-            // Слова короткие; длинная строка значит, что это не наш агент.
             let read = move || {
                 let mut out = BufReader::new(out);
-                let mut line = String::new();
-                while io::Read::take(&mut out, 64)
-                    .read_line(&mut line)
-                    .is_ok_and(|n| n > 0)
-                {
-                    if tx.send(line.trim().to_owned()).is_err() {
+                let (mut line, mut is_start) = (Vec::new(), true);
+                loop {
+                    line.clear();
+                    // Слова короткие, длинная строка читается кусками и пропускается.
+                    let mut part = io::Read::take(&mut out, 64);
+                    if !part.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
                         return;
                     }
-                    line.clear();
+                    let is_end = line.ends_with(b"\n");
+                    let text = std::str::from_utf8(&line).unwrap_or("").trim();
+                    let word = WORDS.into_iter().find(|w| *w == text);
+                    // Посторонний вывод отбрасывается здесь: ни память, ни сроки он не займёт.
+                    if let Some(w) = word.filter(|_| is_start && is_end) {
+                        if tx.send(w).is_err() {
+                            return;
+                        }
+                    }
+                    is_start = is_end;
                 }
             };
             thread::Builder::new().spawn(read)?;
         }
-        Ok(Self {
+        let mut t = Self {
             child,
             stdin,
             lines,
-        })
+        };
+        t.say(PROTO);
+        Ok(t)
     }
 
-    /// Следующее слово; ждёт не больше `TICK`.
-    fn word(&self) -> Option<String> {
+    /// Накопившиеся слова; первого ждёт не больше `TICK`.
+    fn words(&self) -> Vec<&'static str> {
         match self.lines.recv_timeout(TICK) {
-            Ok(w) => Some(w),
-            Err(RecvTimeoutError::Timeout) => None,
+            Ok(w) => [w]
+                .into_iter()
+                .chain(self.lines.try_iter().take(MAX_WORDS))
+                .collect(),
+            Err(RecvTimeoutError::Timeout) => Vec::new(),
             Err(RecvTimeoutError::Disconnected) => {
                 thread::sleep(TICK);
-                None
+                Vec::new()
             }
         }
     }
@@ -411,9 +539,9 @@ impl Trainee {
         !matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn finish(&mut self) {
+    fn say(&mut self, word: &str) {
         if let Some(i) = &mut self.stdin {
-            let _ = i.write_all(b"finish\n").and_then(|()| i.flush());
+            let _ = writeln!(i, "{word}").and_then(|()| i.flush());
         }
     }
 }
@@ -457,41 +585,68 @@ pub fn watch(place: &Place, data: &Data, mut trial: Trial, stop: &Stopper) -> Ou
     log!("испытание версии {version}");
     let end = observe(place, stop, || {
         let mut j = data.journal();
-        j.trial = None;
-        j.failures.remove(&trial.build.sha256);
+        j.accept(trial.clone(), place);
         save(data, &j);
         log!("версия {version} принята");
     });
-    let why = match end {
+    let (why, at_fault) = match end {
         Ok(outcome) => return outcome,
-        Err(why) => why,
+        Err(Failed::Program(why)) => (why, true),
+        Err(Failed::Replace(e)) => (format!("файл не заменён: {e}"), false),
     };
     log!("версия {version} не принята: {why}; работает прежняя");
     let mut j = data.journal();
     j.trial = None;
-    j.returned = Some(trial.build);
+    if at_fault {
+        j.returned = Some(trial.build);
+    } else {
+        j.dropped = Some("replace".into());
+    }
     save(data, &j);
-    let _ = retry(|| fs::remove_file(place.new_exe()));
+    if ensure_program(place) {
+        let _ = retry(|| fs::remove_file(place.new_exe()));
+    }
     Outcome::Returned
 }
 
+enum Failed {
+    Program(String),
+    /// Программа годная, но на место не встала.
+    Replace(io::Error),
+}
+
 /// `Err`: новая программа не подошла, и её процесса уже нет.
-fn observe(place: &Place, stop: &Stopper, accepted: impl FnOnce()) -> Result<Outcome, String> {
+fn observe(place: &Place, stop: &Stopper, accepted: impl FnOnce()) -> Result<Outcome, Failed> {
     let rules = rules();
-    let mut t = Trainee::start(&place.new_exe()).map_err(|e| format!("не запускается: {e}"))?;
-    let deadline = Instant::now() + rules.welcome;
+    let fail = |why: String| Err(Failed::Program(why));
+    let mut t = match Trainee::start(&place.new_exe()) {
+        Ok(t) => t,
+        Err(e) => return fail(format!("не запускается: {e}")),
+    };
+    let mut deadline = Instant::now() + rules.welcome;
     let mut online: Option<Instant> = None;
+    let mut pongs = 0;
     let mut accepted = Some(accepted);
     let mut uninstall = false;
+    let mut replacing: Option<Instant> = None;
+    let (mut heard, mut pass) = (Instant::now(), Instant::now());
     loop {
+        // Компьютер спал: испытуемый в этом не виноват.
+        let slept = pass.elapsed();
+        pass = Instant::now();
+        if slept > Duration::from_secs(10) {
+            deadline += slept;
+            heard = pass;
+        }
         // Выход проверяется до чтения: последние слова уже в канале.
         let exited = t.has_exited();
-        while let Some(w) = t.word() {
-            match w.as_str() {
-                "online" => online = Some(Instant::now()),
+        for w in t.words() {
+            heard = Instant::now();
+            match w {
+                "online" => (online, pongs) = (Some(heard), 0),
+                "pong" => pongs += 1,
                 "offline" => online = None,
-                "uninstall" => uninstall = true,
-                _ => {}
+                _ => uninstall = true,
             }
         }
         if uninstall && exited {
@@ -505,23 +660,48 @@ fn observe(place: &Place, stop: &Stopper, accepted: impl FnOnce()) -> Result<Out
                 return Ok(Outcome::Replaced);
             }
             let status = t.child.wait().map_or(String::new(), |s| s.to_string());
-            return Err(format!("программа завершилась ({status})"));
+            return fail(format!("программа завершилась ({status})"));
         }
+        let quiet = heard.elapsed();
         if accepted.is_none() || uninstall {
+            if quiet >= rules.hung {
+                log!("новая программа зависла");
+                let _ = t.child.kill();
+            }
             continue;
         }
-        match online {
-            Some(since) if since.elapsed() >= rules.probation => {
-                service::replace_program(place).map_err(|e| format!("файл не заменён: {e}"))?;
-                if let Some(f) = accepted.take() {
-                    f();
+        let stable = |since: Instant| since.elapsed() >= rules.probation && pongs >= PONGS;
+        if online.is_some_and(stable) {
+            match service::replace_program(place) {
+                Ok(()) => {
+                    if let Some(f) = accepted.take() {
+                        f();
+                    }
+                    t.say("finish");
                 }
-                t.finish();
+                Err(e) => {
+                    let since = *replacing.get_or_insert_with(|| {
+                        log!("файл пока не заменить: {e}");
+                        Instant::now()
+                    });
+                    if since.elapsed() >= rules.replace {
+                        return Err(Failed::Replace(e));
+                    }
+                }
             }
-            None if Instant::now() >= deadline => {
-                return Err(format!("нет связи {} с", rules.welcome.as_secs()));
-            }
-            _ => {}
+            continue;
+        }
+        if online.is_some() && quiet >= rules.silence {
+            return fail(format!("молчит {} с", quiet.as_secs()));
+        }
+        // Связь могла появиться в последний миг, ей нужно время проявить себя.
+        let end = if online.is_some() {
+            deadline + rules.silence
+        } else {
+            deadline
+        };
+        if Instant::now() >= end {
+            return fail(format!("нет связи {} с", rules.welcome.as_secs()));
         }
     }
 }
@@ -540,7 +720,8 @@ pub fn run_trial() -> io::Result<()> {
     // Блокировку данных держит прежняя программа.
     let mut agent = Agent::new(place.open()?)?;
     agent.set_installed(None);
-    agent.on_link = Some(|on| say(if on { "online" } else { "offline" }));
+    say(PROTO);
+    agent.on_link = Some(say);
     let (stopper, leaver) = (agent.stopper(), agent.leaver());
     thread::Builder::new().spawn(move || {
         let mut line = String::new();

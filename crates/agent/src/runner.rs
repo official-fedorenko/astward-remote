@@ -51,8 +51,8 @@ pub struct Agent {
     /// Интерактивная задача без ввода и вывода; тесты уменьшают.
     pub idle_limit: Duration,
     pub trial_limit: Duration,
-    /// Соединение принято сервером (`true`) или закончилось.
-    pub on_link: Option<fn(bool)>,
+    /// `online`, `pong`, `offline`: о чём испытуемый сообщает прежней программе.
+    pub on_link: Option<fn(&str)>,
 }
 
 /// Почему агент закончил работу.
@@ -288,7 +288,7 @@ impl Agent {
         match link.greet(self.hello(), HANDSHAKE) {
             Ok(Greeting::Welcome(_)) => {}
             Ok(Greeting::Reject(r)) => {
-                self.settle();
+                self.settle(false);
                 if r.update && self.updater.is_some() {
                     log!("{}: сервер впустил только ради обновления", ep.url);
                     let end = self.session(link, false);
@@ -312,14 +312,14 @@ impl Agent {
         }
         log!("{}: на связи", ep.url);
         self.status("online", ep, String::new());
-        self.settle();
+        self.settle(true);
         if let Some(f) = self.on_link {
-            f(true);
+            f("online");
         }
         let since = Instant::now();
         let end = self.session(link, true);
         if let Some(f) = self.on_link {
-            f(false);
+            f("offline");
         }
         let reason = end
             .err()
@@ -327,9 +327,9 @@ impl Agent {
         Attempt::Closed(since.elapsed(), reason)
     }
 
-    fn settle(&self) {
+    fn settle(&self, welcome: bool) {
         if let Some(u) = &self.updater {
-            u.settle();
+            u.settle(welcome);
         }
     }
 
@@ -339,6 +339,7 @@ impl Agent {
             transfers: &self.transfers,
             updater: self.updater.as_ref(),
             idle_limit: self.idle_limit,
+            on_link: self.on_link,
             full,
         };
         session::run(link, work, &self.stop)

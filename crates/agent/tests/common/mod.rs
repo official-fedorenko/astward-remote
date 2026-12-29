@@ -200,7 +200,10 @@ impl Peer {
             let plain = self.session.decrypt(&wire).unwrap();
             return Some(match Frame::decode(&plain).unwrap() {
                 Frame::Control(j) => match Control::parse(j).unwrap() {
-                    Control::Ping(_) => continue,
+                    Control::Ping(s) => {
+                        self.send(Control::Pong(s));
+                        continue;
+                    }
                     c => Msg::Control(c),
                 },
                 Frame::Data { id, stream, bytes } => {
@@ -225,8 +228,13 @@ impl Peer {
 
     /// Тишина, если не считать `credit`; соединение живо.
     pub fn assert_silent_but_credit(&mut self, wait: Duration) {
-        self.ws.get_ref().set_read_timeout(Some(wait)).unwrap();
+        let until = Instant::now() + wait;
         loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            self.ws.get_ref().set_read_timeout(Some(left)).unwrap();
             match self.ws.read() {
                 Ok(Message::Binary(b)) => {
                     let plain = self.session.decrypt(&b).unwrap();
@@ -234,7 +242,11 @@ impl Peer {
                         panic!("данные");
                     };
                     let c = Control::parse(j).unwrap();
-                    assert!(matches!(c, Control::Credit(_) | Control::Ping(_)), "{c:?}");
+                    match c {
+                        Control::Credit(_) => {}
+                        Control::Ping(s) => self.send(Control::Pong(s)),
+                        c => panic!("{c:?}"),
+                    }
                 }
                 Ok(m) => panic!("{m:?}"),
                 Err(tungstenite::Error::Io(e))

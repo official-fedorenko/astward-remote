@@ -115,6 +115,7 @@ pub struct Work<'a> {
     /// Нет у запущенного вручную и у испытуемого.
     pub updater: Option<&'a Arc<Updater>>,
     pub idle_limit: Duration,
+    pub on_link: Option<fn(&str)>,
     /// `false`: протокол не подошёл, сервер ждёт только обновления.
     pub full: bool,
 }
@@ -145,6 +146,11 @@ pub fn run(link: Link, work: Work<'_>, stop: &Stopper) -> io::Result<()> {
 impl Run<'_> {
     fn main_loop(&mut self, rx: &Receiver<ModuleEvent>, stop: &Stopper) -> io::Result<()> {
         let mut last_rx = Instant::now();
+        let on_link = self.work.on_link;
+        let heartbeat = || match on_link {
+            Some(_) => rules().ping,
+            None => heartbeat(),
+        };
         let mut ping_at = Instant::now() + heartbeat();
         let mut seq = 0;
         let mut leave_at = None;
@@ -165,7 +171,7 @@ impl Run<'_> {
             let now = Instant::now();
             leave_at = match self.work.registry.after() {
                 None => None,
-                Some(After::Leave) if !self.tasks.is_empty() => None,
+                Some(After::Leave) if !self.tasks.is_empty() && !self.is_overdue() => None,
                 Some(_) => leave_at.or(Some(now + FAREWELL)),
             };
             if self.work.full || self.work.updater.is_some_and(|u| u.is_busy()) {
@@ -214,6 +220,12 @@ impl Run<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Обновление ждало достаточно, задачи обрываются.
+    fn is_overdue(&self) -> bool {
+        let waits = self.work.registry.leaving_for();
+        waits.is_some_and(|w| w >= rules().force)
     }
 
     fn timers(&mut self) -> io::Result<()> {
@@ -278,7 +290,11 @@ impl Run<'_> {
                 }
             }
             Control::Ping(s) => return self.link.control(&Control::Pong(s)),
-            Control::Pong(_) => {}
+            Control::Pong(_) => {
+                if let Some(f) = self.work.on_link {
+                    f("pong");
+                }
+            }
             Control::ModuleDescribe(m) => {
                 let Some((manifest, signature)) = self.work.registry.manifest(&m.name) else {
                     return self.link.error("unknown_module", &m.name);
@@ -326,7 +342,13 @@ impl Run<'_> {
                 RunAsWire::System => RunAs::System,
             },
         };
-        let started = if self.tasks.len() >= MAX_TASKS {
+        let waits = self.work.registry.leaving_for();
+        let started = if t.module != "core" && waits.is_some_and(|w| w >= rules().drain) {
+            Err(TaskError {
+                code: "update_pending".into(),
+                message: "агент ждёт конца задач, чтобы обновиться; повторите позже".into(),
+            })
+        } else if self.tasks.len() >= MAX_TASKS {
             Err(TaskError {
                 code: "internal".into(),
                 message: format!("уже идёт {MAX_TASKS} задач"),

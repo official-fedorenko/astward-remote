@@ -175,7 +175,9 @@ mod imp {
         let dir = wide(m.dir());
         let mut desktop = wide("winsta0\\default");
         let env = user.map(User::environment).transpose()?;
-        let env = env.as_ref().map_or(null_mut(), |e| e.0);
+        let env = env
+            .as_ref()
+            .map_or(null(), |e| e.0.as_ptr().cast::<c_void>());
         let flags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
         // SAFETY: всё, на что ведут указатели, живёт до конца функции.
         let child = unsafe {
