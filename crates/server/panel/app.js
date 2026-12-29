@@ -2069,8 +2069,22 @@ function infoTab({ id, m, signal }) {
     toast('Сохранено');
   };
   const revoke = async () => {
-    const ok = await confirmBox('Отозвать доступ машины?', [h('p', null, h('strong', null, bdi(machineName(id))), ' отключится и исчезнет из списка. Ключ отклоняется навсегда: чтобы вернуть машину, агента придётся поставить заново с новой строкой.'),
-      h('p', null, 'Сам агент на компьютере останется, но связаться с сервером не сможет.')], 'Отозвать', () => api('DELETE', `/machines/${id}`));
+    await refresh('installers');
+    const own = invites().find((x) => !x.revoked && x.id === machine(id)?.invite);
+    const others = invites().filter((x) => !x.revoked && x !== own);
+    const more = own ? invited(own).filter((x) => x.id !== id) : [];
+    const file = own && check(['Отозвать и файл без кода «', bdi(own.name), '»']);
+    const ok = await confirmBox('Отозвать доступ машины?', [h('p', null, h('strong', null, bdi(machineName(id))), ' отключится и исчезнет из списка. Её ключ отклоняется навсегда: чтобы вернуть компьютер, удалите на нём агента и поставьте заново установщиком или новой строкой подключения.'),
+      h('p', null, 'Сам агент на компьютере останется, но связаться с сервером не сможет.'),
+      file && h('div', { class: 'note warn' }, h('p', null, 'Этот компьютер подключили файлом без кода. Если компьютер украли или файл мог на нём остаться, отметьте:'), file.el,
+        h('p', { class: 'muted' }, 'Отозванный файл никого больше не подключит, и на флешке тоже. ', more.length > 0 && ['Подключённые им компьютеры останутся: ', names(more), '.'])),
+      others.length > 0 && h('p', null, own ? 'Есть и другие действующие файлы без кода: ' : 'Есть действующие файлы без кода: ', commas(others.map((x) => bdi(x.name))), '. Если такой файл мог остаться на этом компьютере, отзовите и его в разделе «Установщик».'),
+      failed.installers && !absent(failed.installers) && note('Не удалось проверить, есть ли действующие файлы без кода. Посмотрите потом в разделе «Установщик»: таким файлом этот компьютер можно подключить снова.')], 'Отозвать', async () => {
+      // Сначала файл: иначе между двумя запросами компьютер успел бы подключиться снова.
+      if (file?.box.checked) await revokeInvite(own.id);
+      await api('DELETE', `/machines/${id}`);
+    });
+    refresh('installers');
     if (ok) { toast('Доступ отозван'); location.hash = '#/machines'; refresh('machines'); }
   };
   const uninstall = async () => {
@@ -2159,7 +2173,7 @@ const ACTIONS = {
   'machine.update': 'Машина изменена', 'machine.revoke': 'Доступ машины отозван', 'task.create': 'Задача создана', 'task.finish': 'Задача закончена', 'task.send': 'Задача отправлена на машину', 'task.cancel': 'Задача отменена', 'task.input': 'Файл принят сервером', 'module.upload': 'Модуль загружен на сервер',
   'agent.upload': 'Сборка агента загружена на сервер', 'machine.update_offer': 'Обновление агента отправлено', 'machine.update_result': 'Результат обновления агента', 'token.create': 'Токен создан', 'token.delete': 'Токен удалён', 'llm.mode': 'Режим ассистента изменён',
   'llm.stop': 'Стоп: доступ ассистента остановлен', 'llm.decision': 'Ответ на запрос ассистента', 'llm.rule.delete': 'Разрешение «всегда» отозвано', 'llm.grant.delete': 'Разрешение на 15 минут отозвано',
-  'installer.create': 'Создан файл без кода', 'installer.revoke': 'Файл без кода отозван', 'pair.request': 'Компьютер просит подключиться', 'pair.accept': 'Компьютер подключён по коду', 'pair.deny': 'Заявка компьютера отклонена',
+  'installer.create': 'Создан файл без кода', 'installer.revoke': 'Файл без кода отозван', 'installer.pairing': 'Приём подключений по коду', 'pair.request': 'Компьютер просит подключиться', 'pair.accept': 'Компьютер подключён по коду', 'pair.deny': 'Заявка компьютера отклонена',
   'admin.reset': 'Пароль и код панели сброшены', 'task.refused': 'Задача ассистента отклонена',
   'script.create': 'Сценарий создан', 'script.update': 'Сценарий изменён', 'script.delete': 'Сценарий удалён',
 };
@@ -2447,6 +2461,16 @@ function saveAs(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
+const invites = () => arr(S.installers?.invites).filter(isObj);
+const invited = (x) => arr(S.machines).filter((m) => m.invite === x.id);
+const commas = (items) => items.map((x, i) => [i > 0 && ', ', x]);
+const names = (machines, href) => commas(machines.map((m) => (href ? h('a', { href: `#/m/${m.id}` }, bdi(m.name)) : bdi(m.name))));
+
+async function revokeInvite(id) {
+  // 404: уже отозван, например в другой вкладке.
+  try { await api('DELETE', `/installers/${encodeURIComponent(id)}`); } catch (e) { if (e.status !== 404) throw e; }
+}
+
 /** Заявки компьютеров, запустивших установщик «с кодом». */
 function pairingCards(signal) {
   const el = h('ul', { class: 'cards' });
@@ -2518,7 +2542,18 @@ function pairingCards(signal) {
 
 function installView({ signal }) {
   const body = h('div', { class: 'stack' });
-  const invites = h('div', { class: 'stack' });
+  const files = h('div', { class: 'stack' });
+  const off = h('p', { class: 'muted', role: 'status' });
+  const accepting = check('Принимать подключения по коду', { async onchange() {
+    const { box } = accepting;
+    box.disabled = true;
+    try { await api('PUT', '/installers/pairing', { enabled: box.checked }); } catch (e) { toast(explain(e), true); }
+    await refresh('installers');
+    box.disabled = false;
+    draw();
+    if (document.activeElement === document.body) box.focus();
+  } });
+  const codes = h('div', { hidden: true }, accepting.el, off);
   const target = select([], '', { 'aria-label': 'Система' });
   const system = h('div');
   const hint = h('div', { class: 'stack' });
@@ -2557,9 +2592,10 @@ function installView({ signal }) {
       h('div', { class: 'row' }, button('Скачать без кода', open, 'primary'))));
   const packages = () => h('a', { href: '#/packages' }, 'Модули');
   let mark = '';
+  let filesMark = '';
   const draw = () => {
     const wait = stateOf('installers', 'Установщик появится, когда сервер обновится.');
-    if (wait) { mark = ''; fill(invites); return void fill(body, wait); }
+    if (wait) { mark = filesMark = ''; codes.hidden = true; fill(files); return void fill(body, wait); }
     const all = arr(S.installers.targets).filter((t) => isObj(t) && typeof t.target === 'string');
     const ready = all.filter((t) => t.ready === true);
     const old = all.filter((t) => t.ready !== true);
@@ -2579,19 +2615,47 @@ function installView({ signal }) {
         ready.length > 0 && [h('div', { class: 'narrow' }, system), choice, hint, h('p', { class: 'muted' }, 'Модули на новый компьютер ставятся сами.')]);
       drawHint();
     }
-    const live = arr(S.installers.invites).filter((x) => isObj(x) && !x.revoked);
-    fill(invites, live.length > 0 && [h('h2', null, 'Действующие файлы без кода'), h('ul', { class: 'list' }, live.map((x) => h('li', null, h('div', { class: 'row' },
-      h('span', { class: 'grow' }, h('strong', null, bdi(x.name)), h('span', { class: 'muted' }, ` ${platform(String(x.target))}. Создан `, timeEl(x.created_at), `, подключено компьютеров: ${Number(x.used)}`)),
-      button('Отозвать', async () => {
-        const ok = await confirmBox('Отозвать файл?', [h('p', null, 'Файл «', bdi(x.name), '» больше никого не подключит, вернуть его нельзя.'), h('p', null, 'Уже подключённые компьютеры останутся. Лишний отключается на его странице.')], 'Отозвать', () => api('DELETE', `/installers/${encodeURIComponent(x.id)}`));
-        if (ok) { toast('Файл отозван'); refresh('installers'); }
-      }, 'danger')))))]);
+    codes.hidden = typeof S.installers.pairing !== 'boolean';
+    if (!accepting.box.disabled) {
+      accepting.box.checked = S.installers.pairing === true;
+      const text = S.installers.pairing ? '' : 'Сейчас выключено: файлы с кодом никого не подключат, пока вы не включите снова. Файлы без кода и подключённые компьютеры работают как обычно.';
+      if (off.textContent !== text) off.textContent = text;
+    }
+    drawFiles();
   };
+  const drawFiles = () => {
+    const all = invites();
+    const next = JSON.stringify(all.map((x) => [x, invited(x).map((m) => [m.id, m.name])]));
+    // Без перемен не трогаем: иначе свёрнутый список закрывался бы сам, а кнопка теряла фокус.
+    if (next === filesMark) return;
+    filesMark = next;
+    const wasOpen = files.querySelector('details')?.open;
+    const row = (x) => {
+      const now = invited(x);
+      return h('li', null, h('div', { class: 'row' },
+        h('span', { class: 'grow' }, h('strong', null, bdi(x.name)), h('span', { class: 'muted' }, ` ${platform(String(x.target))}. Создан `, timeEl(x.created_at), `, подключений: ${Number(x.used)}`)),
+        !x.revoked && button('Отозвать', () => revokeFile(x), 'danger')),
+      now.length > 0 && h('p', null, 'Компьютеры: ', names(now, true)));
+    };
+    const live = all.filter((x) => !x.revoked);
+    const dead = all.filter((x) => x.revoked);
+    fill(files, live.length > 0 && [h('h2', null, 'Действующие файлы без кода'), h('ul', { class: 'list' }, live.map(row))],
+      dead.length > 0 && h('details', { open: wasOpen }, h('summary', null, `Отозванные файлы: ${dead.length}`), h('ul', { class: 'list' }, dead.map(row))));
+  };
+  const revokeFile = async (x) => {
+    await refresh('machines');
+    const now = invited(x);
+    const ok = await confirmBox('Отозвать файл?', [h('p', null, 'Файл «', bdi(x.name), '» больше никого не подключит, вернуть его нельзя.'),
+      now.length > 0 ? [h('p', null, 'Этим файлом подключены и останутся подключёнными:'), h('ul', null, now.map((m) => h('li', null, bdi(m.name)))), h('p', null, 'Незнакомый компьютер отключите на его странице: «Сведения», затем «Отозвать доступ».')]
+        : h('p', null, 'Компьютеров, подключённых этим файлом, сейчас в списке нет.')], 'Отозвать', () => revokeInvite(x.id));
+    if (ok) { toast('Файл отозван'); refresh('installers'); }
+  };
+  on('machines', () => S.installers && drawFiles(), signal);
   on('installers', draw, signal);
   refresh('installers');
   draw();
   return { title: 'Установщик', el: [h('h1', { tabindex: -1 }, 'Установщик'), pairingCards(signal),
-    h('p', null, 'Один файл, чтобы подключить другой компьютер. Скачайте, перенесите на флешке и запустите.'), body, invites] };
+    h('p', null, 'Один файл, чтобы подключить другой компьютер. Скачайте, перенесите на флешке и запустите.'), codes, body, files] };
 }
 
 // ---------- Каркас и переходы ----------
