@@ -3,6 +3,7 @@
 pub mod access;
 pub mod cli;
 pub mod endpoint;
+pub mod installer;
 pub mod link;
 pub mod log;
 pub mod modules;
@@ -19,6 +20,8 @@ pub mod update;
 #[cfg(windows)]
 mod win;
 
+/// Название для людей. Имена служб, программ и каталогов остаются `homectl`.
+pub const PRODUCT: &str = "Astward Remote";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) fn invalid(text: impl Into<String>) -> std::io::Error {

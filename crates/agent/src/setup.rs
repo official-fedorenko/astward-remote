@@ -1,18 +1,20 @@
 //! Установка, удаление и `-status`.
 
 use crate::{
-    endpoint, invalid, log,
+    endpoint,
+    installer::{self, Machine, Ui},
+    invalid, log,
     place::{same_file, Place},
     runner::{Agent, Exit, Stopper},
     service,
     state::{Data, Status},
     sysinfo,
     update::{self, Outcome},
-    VERSION,
+    PRODUCT, VERSION,
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -32,7 +34,7 @@ pub struct Options {
 }
 
 macro_rules! say {
-    ($($t:tt)*) => { let _ = writeln!(io::stdout(), $($t)*); };
+    ($($t:tt)*) => {{ let _ = writeln!(io::stdout(), $($t)*); }};
 }
 
 impl Options {
@@ -54,17 +56,23 @@ impl Options {
         }
         let first = sysinfo::privileged();
         for service in [first, !first] {
-            let wanted = self.place(service)?;
-            match Place::read(&wanted.program) {
-                // Запись о службе в каталоге пользователя подложена.
-                Ok(p) if p.service != service => {}
-                Ok(p) if self.service_name.as_ref().is_some_and(|n| *n != p.name) => {}
-                Ok(p) => return Ok(Some(p)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+            if let Some(p) = self.at(service)? {
+                return Ok(Some(p));
             }
         }
         Ok(None)
+    }
+
+    /// Установка для всей системы или для этого пользователя.
+    pub(crate) fn at(&self, service: bool) -> io::Result<Option<Place>> {
+        match Place::read(&self.place(service)?.program) {
+            // Запись о службе в каталоге пользователя подложена.
+            Ok(p) if p.service != service => Ok(None),
+            Ok(p) if self.service_name.as_ref().is_some_and(|n| *n != p.name) => Ok(None),
+            Ok(p) => Ok(Some(p)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -99,10 +107,17 @@ fn refuse_foreign(place: &Place) -> io::Result<()> {
     )))
 }
 
-/// `ask` запрашивает строку подключения, если без неё не обойтись.
-pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Result<()> {
-    let service = sysinfo::privileged();
-    let mut place = o.place(service)?;
+/// Кем машина будет для сервера.
+enum Identity<'a> {
+    /// Прежней.
+    Keep,
+    Connect(&'a str),
+    Accepted(&'a Machine),
+}
+
+/// Проверки, которые ничего не меняют: куда ставить и что там уже стоит.
+fn prepare(o: &Options) -> io::Result<(Place, Option<Place>)> {
+    let mut place = o.place(sysinfo::privileged())?;
     let old = match Place::read(&place.program) {
         Ok(p) => Some(p),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -131,6 +146,55 @@ pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Res
     if let Some(user) = &o.run_user {
         crate::modules::check_run_user(user)?;
     }
+    Ok((place, old))
+}
+
+/// Помешает ли что-нибудь установщику.
+pub(crate) fn check_free(o: &Options) -> io::Result<(Place, Option<Place>)> {
+    let (place, old) = prepare(o)?;
+    let data = Data::peek(&place.data, &place.program);
+    if old.is_none() && data.path().exists() && data.is_running()? {
+        return Err(io::Error::other(format!(
+            "агент с каталогом {} уже запущен без установки",
+            place.data.display()
+        )));
+    }
+    Ok((place, old))
+}
+
+/// Установка принятой машины. Неудача убирает всё, что успело появиться.
+pub(crate) fn install_machine(o: &Options, m: &Machine, ui: &mut dyn Ui) -> io::Result<()> {
+    let (place, old) = check_free(o)?;
+    let data = Data::peek(&place.data, &place.program);
+    let done = place
+        .create()
+        .and_then(|()| replace(o, &place, Identity::Accepted(m), old.is_some()));
+    if let Err(e) = done {
+        let _ = service::stop(&place);
+        let _ = wait_lock(&data);
+        let _ = remove(&place);
+        let _ = fs::remove_dir(&place.program);
+        return Err(e);
+    }
+    ui.say(&format!(
+        "  {}: {}\n  программа: {}",
+        place.kind(),
+        place.name,
+        place.exe().display()
+    ));
+    if let Some(hint) = service::hint(&place) {
+        ui.say(&format!("  {hint}"));
+    }
+    ui.say(match first_contact(&data) {
+        Some(s) if s.state == "online" => "\nГотово, компьютер подключён.",
+        _ => "\nПрограмма установлена, но связи с сервером пока нет. Она подключится сама.",
+    });
+    Ok(())
+}
+
+/// `ask` запрашивает строку подключения, если без неё не обойтись.
+pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Result<()> {
+    let (place, old) = prepare(o)?;
 
     // Всё, что может не понравиться во вводе, выясняется до первых изменений.
     let configured = || Data::peek(&place.data, &place.program).config();
@@ -145,7 +209,8 @@ pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Res
     }
 
     place.create()?;
-    replace(o, &place, connect.as_deref(), old.is_some()).inspect_err(|_| {
+    let identity = connect.as_deref().map_or(Identity::Keep, Identity::Connect);
+    replace(o, &place, identity, old.is_some()).inspect_err(|_| {
         // Прежняя программа цела, и без неё машина пропала бы.
         if old.is_some() && place.exe().exists() && service::start(&place).is_ok() {
             say!("установка не удалась, прежний агент запущен снова");
@@ -153,11 +218,11 @@ pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Res
     })?;
     let data = Data::peek(&place.data, &place.program);
 
-    say!("homectl-agent {VERSION} установлен");
-    say!("  {}: {}", kind(&place), place.name);
+    say!("{PRODUCT} {VERSION}: установлено");
+    say!("  {}: {}", place.kind(), place.name);
     say!("  программа: {}", place.exe().display());
     say!("  данные: {}", place.data.display());
-    if !service {
+    if !place.service {
         say!("  работает от вашего имени; службой ставится от администратора (root)");
     }
     if let Some(hint) = service::hint(&place) {
@@ -178,18 +243,17 @@ pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Res
 }
 
 /// Остановка прежнего агента, замена программы и запуск.
-fn replace(o: &Options, place: &Place, connect: Option<&str>, had_old: bool) -> io::Result<()> {
+fn replace(o: &Options, place: &Place, identity: Identity, had_old: bool) -> io::Result<()> {
     if had_old {
         service::stop(place)?;
     }
     let data = place.open()?;
     let lock = wait_lock(&data)?;
-    if let Some(c) = connect {
-        if data.register(c)? {
-            say!("создан новый ключ машины");
-        } else {
-            say!("эта строка подключения уже использована, ключ прежний");
-        }
+    match identity {
+        Identity::Keep => {}
+        Identity::Connect(c) if data.register(c)? => say!("создан новый ключ машины"),
+        Identity::Connect(_) => say!("эта строка подключения уже использована, ключ прежний"),
+        Identity::Accepted(m) => data.adopt(&m.key, &m.endpoints)?,
     }
     if let Some(user) = o.run_user.clone().or_else(service::default_user) {
         let mut c = data.config()?;
@@ -206,14 +270,6 @@ fn replace(o: &Options, place: &Place, connect: Option<&str>, had_old: bool) -> 
     drop(lock);
     service::enable(place)?;
     service::start(place)
-}
-
-fn kind(p: &Place) -> &'static str {
-    if p.service {
-        "служба"
-    } else {
-        "автозапуск пользователя"
-    }
 }
 
 fn first_contact(data: &Data) -> Option<Status> {
@@ -259,7 +315,13 @@ fn copy_program(place: &Place) -> io::Result<()> {
     let new = place.new_exe();
     let mut f = create_program(&new)?;
     // Не fs::copy: оно перенесло бы права источника и метку «скачано из интернета».
-    io::copy(&mut File::open(from)?, &mut f)?;
+    // Настройки установщика остаются в нём: программа должна совпасть с подписанной.
+    let mut from = File::open(from)?;
+    let (_, size) = installer::split(&mut from)?;
+    from.rewind()?;
+    if io::copy(&mut from.take(size), &mut f)? != size {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     f.sync_all()?;
     drop(f);
     // Windows отпускает файл закончившегося процесса не сразу.
@@ -295,7 +357,7 @@ pub fn uninstall(place: &Place) -> io::Result<()> {
         drop(wait_lock(&data)?);
     }
     remove(place)?;
-    say!("{} {} удалён", kind(place), place.name);
+    say!("{PRODUCT}: удалено ({} {})", place.kind(), place.name);
     Ok(())
 }
 
@@ -335,7 +397,7 @@ pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<End> {
     };
     mark_tasks(place);
     let version = &update::rules().version;
-    log!("homectl-agent {version}, {} {}", kind(place), place.name);
+    log!("homectl-agent {version}, {} {}", place.kind(), place.name);
     if update::was_put_back() {
         return Ok(End::Restart);
     }
@@ -377,10 +439,10 @@ pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<End> {
 
 pub fn status(place: Option<&Place>, dir: PathBuf) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    writeln!(out, "homectl-agent {VERSION}")?;
+    writeln!(out, "{PRODUCT} {VERSION}")?;
     let data = match place {
         Some(p) => {
-            writeln!(out, "{}: {} ({})", kind(p), p.name, service::state(p))?;
+            writeln!(out, "{}: {} ({})", p.kind(), p.name, service::state(p))?;
             writeln!(out, "программа: {}", p.exe().display())?;
             Data::peek(&p.data, &p.program)
         }

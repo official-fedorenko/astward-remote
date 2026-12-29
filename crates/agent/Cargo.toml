@@ -2,6 +2,7 @@
 name = "homectl-agent"
 version = "0.2.0"
 edition = "2021"
+description = "Astward Remote: агент"
 
 [lib]
 name = "homectl_agent"

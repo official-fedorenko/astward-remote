@@ -1,10 +1,11 @@
 use crate::{
     invalid, log,
-    place::Place,
+    place::{Place, DEFAULT_NAME},
     runner::Stopper,
     setup::{self, End},
     state::Data,
     win::{check_bool, wide},
+    PRODUCT,
 };
 use homectl_manifest::sha256_hex;
 use std::{
@@ -217,10 +218,15 @@ pub fn enable(place: &Place) -> io::Result<()> {
     }
     let m = manager(SC_MANAGER_CREATE_SERVICE)?;
     let name = wide(&place.name);
-    let title = wide(format!("homectl agent ({})", place.name));
+    // Видимые имена служб тоже не должны повторяться.
+    let title = wide(if place.name == DEFAULT_NAME {
+        PRODUCT.into()
+    } else {
+        format!("{PRODUCT} ({})", place.name)
+    });
     let line = wide(command_line(place, "-service"));
     let mut about =
-        wide("Агент homectl: удалённое управление этим компьютером с сервера владельца.");
+        wide("Astward Remote: удалённое управление этим компьютером с сервера владельца.");
     // SAFETY: строки и структуры живут до конца вызовов.
     unsafe {
         let s = sc(CreateServiceW(

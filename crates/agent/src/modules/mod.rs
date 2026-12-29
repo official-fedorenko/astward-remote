@@ -45,6 +45,17 @@ pub(crate) fn check_run_user(name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) fn home(user: &str) -> Option<PathBuf> {
+    let user = user::User::find(Some(user)).ok()??;
+    Some(user.home().into())
+}
+
+/// `run_user` нужен только службе Linux.
+pub(crate) fn has_user(run_user: Option<&str>) -> bool {
+    !crate::sysinfo::privileged() || user::User::find(run_user).is_ok_and(|u| u.is_some())
+}
+
 /// `thread::spawn` паникует, если поток создать нельзя.
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     let b = thread::Builder::new().name(name.into());
@@ -209,8 +220,7 @@ impl Registry {
 
     /// Есть ли от чьего имени выполнять `run_as=user`.
     pub fn has_user(&self) -> bool {
-        let find = || user::User::find(self.shared.run_user.as_deref());
-        !crate::sysinfo::privileged() || find().is_ok_and(|u| u.is_some())
+        has_user(self.shared.run_user.as_deref())
     }
 
     pub fn start(

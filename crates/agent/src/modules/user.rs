@@ -71,6 +71,10 @@ mod imp {
             }))
         }
 
+        pub fn home(&self) -> &std::ffi::OsStr {
+            &self.env[std::ffi::OsStr::new("HOME")]
+        }
+
         pub fn apply(&self, cmd: &mut Command) {
             cmd.env_clear().envs(&self.env);
             let (uid, gid, groups) = (self.uid, self.gid, self.groups.clone());

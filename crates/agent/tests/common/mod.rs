@@ -83,6 +83,12 @@ impl Server {
         }
     }
 
+    /// Никто не подключался.
+    pub fn assert_nobody(&self) {
+        self.listener.set_nonblocking(true).unwrap();
+        assert!(self.listener.accept().is_err());
+    }
+
     pub fn welcome(&self) -> (Peer, Hello) {
         let (mut peer, hello) = self.accept();
         peer.send(Control::Welcome(Welcome {

@@ -125,6 +125,14 @@ impl Place {
         same_file(&p.exe(), &exe).then_some(p)
     }
 
+    pub fn kind(&self) -> &'static str {
+        if self.service {
+            "служба"
+        } else {
+            "автозапуск пользователя"
+        }
+    }
+
     pub fn save(&self) -> io::Result<()> {
         let s = Saved {
             service: self.service,

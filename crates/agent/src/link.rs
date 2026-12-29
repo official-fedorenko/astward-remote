@@ -3,8 +3,8 @@
 use crate::invalid;
 use homectl_noise::{Initiator, Session};
 use homectl_proto::{
-    msg::{ErrorMsg, Hello, Reject, Welcome},
-    Control, Frame, ParseError, Transport, PROTO_MAX, PROTO_MIN,
+    msg::{ErrorMsg, Hello, Pair, Reject, Seq, Welcome},
+    Control, Frame, ParseError, Transport, DEAD_AFTER_S, HEARTBEAT_MIN_S, PROTO_MAX, PROTO_MIN,
 };
 use std::{
     io,
@@ -19,6 +19,8 @@ pub struct Link {
 pub enum Greeting {
     Welcome(Welcome),
     Reject(Reject),
+    /// Заявка ждёт владельца, решение даст `decision`.
+    Pair(Pair),
 }
 
 impl Link {
@@ -49,18 +51,56 @@ impl Link {
             let Some(plain) = self.recv(left(deadline)?)? else {
                 continue;
             };
-            match self.parse(&plain)? {
-                Some(Message::Control(Control::Welcome(w))) => {
-                    if !(PROTO_MIN..=PROTO_MAX).contains(&w.proto) {
-                        return Err(invalid("сервер выбрал неизвестную версию"));
-                    }
-                    return Ok(Greeting::Welcome(w));
-                }
-                Some(Message::Control(Control::Reject(r))) => return Ok(Greeting::Reject(r)),
-                Some(_) => return Err(invalid("вместо welcome пришло другое сообщение")),
-                None => {}
+            if let Some(g) = self.greeting(&plain)? {
+                return Ok(g);
             }
         }
+    }
+
+    /// Ждёт, пока владелец решит, принять ли машину. Срок заявки считает сервер.
+    pub fn decision(&mut self) -> io::Result<Greeting> {
+        let mut last_rx = Instant::now();
+        let mut ping_at = last_rx;
+        let mut seq = 0;
+        loop {
+            let now = Instant::now();
+            let dead_at = last_rx + Duration::from_secs(DEAD_AFTER_S);
+            if now >= dead_at {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if now >= ping_at {
+                seq += 1;
+                self.control(&Control::Ping(Seq { seq }))?;
+                ping_at = now + Duration::from_secs(HEARTBEAT_MIN_S);
+            }
+            let Some(plain) = self.recv(ping_at.min(dead_at) - now)? else {
+                continue;
+            };
+            last_rx = Instant::now();
+            if let Some(g) = self.greeting(&plain)? {
+                return Ok(g);
+            }
+        }
+    }
+
+    fn greeting(&mut self, plain: &[u8]) -> io::Result<Option<Greeting>> {
+        let g = match self.parse(plain)? {
+            Some(Message::Control(Control::Welcome(w))) => {
+                if !(PROTO_MIN..=PROTO_MAX).contains(&w.proto) {
+                    return Err(invalid("сервер выбрал неизвестную версию"));
+                }
+                Greeting::Welcome(w)
+            }
+            Some(Message::Control(Control::Reject(r))) => Greeting::Reject(r),
+            Some(Message::Control(Control::Pair(p))) => Greeting::Pair(p),
+            Some(Message::Control(Control::Ping(s))) => {
+                self.control(&Control::Pong(s))?;
+                return Ok(None);
+            }
+            Some(Message::Control(Control::Pong(_))) | None => return Ok(None),
+            Some(_) => return Err(invalid("вместо welcome пришло другое сообщение")),
+        };
+        Ok(Some(g))
     }
 
     /// `InvalidInput`: сообщение не помещается в кадр, соединение цело.

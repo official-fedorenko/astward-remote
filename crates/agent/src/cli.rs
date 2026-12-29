@@ -1,7 +1,7 @@
 //! Командная строка агента. См. docs/design.md.
 
 use crate::{
-    log,
+    installer, log,
     place::{Place, DEFAULT_NAME},
     runner::Agent,
     service,
@@ -40,6 +40,8 @@ enum Mode {
     Background,
     /// Запускает прежняя программа при обновлении.
     Trial,
+    /// Без режима у файла с настройками подключения.
+    Installer,
 }
 
 #[derive(Default)]
@@ -47,9 +49,11 @@ struct Args {
     mode: Mode,
     options: Options,
     data: Option<PathBuf>,
+    no_elevate: bool,
 }
 
-fn parse(mut list: impl Iterator<Item = String>) -> Result<Args, String> {
+/// `installer`: к программе дописаны настройки подключения.
+fn parse(mut list: impl Iterator<Item = String>, installer: bool) -> Result<Args, String> {
     let mut a = Args::default();
     while let Some(arg) = list.next() {
         let name = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
@@ -93,6 +97,10 @@ fn parse(mut list: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.data = Some(value()?.into());
                 continue;
             }
+            _ if installer && arg == installer::NO_ELEVATE => {
+                a.no_elevate = true;
+                continue;
+            }
             // Сам аргумент не печатается: это могла быть строка подключения.
             _ => return Err("неизвестный аргумент".into()),
         };
@@ -102,10 +110,14 @@ fn parse(mut list: impl Iterator<Item = String>) -> Result<Args, String> {
         a.mode = mode;
     }
     let o = &a.options;
+    if installer && a.mode == Mode::None && o.connect.is_none() && a.data.is_none() {
+        a.mode = Mode::Installer;
+    }
     let names = o.service_name.is_some() || o.bin_name.is_some() || o.install_dir.is_some();
     let fits = match a.mode {
         Mode::None => o.connect.is_some() && !names,
         Mode::Run => !names,
+        Mode::Installer => true,
         Mode::Install => a.data.is_none(),
         Mode::Uninstall => a.data.is_none() && o.connect.is_none(),
         Mode::Status => o.connect.is_none(),
@@ -113,7 +125,7 @@ fn parse(mut list: impl Iterator<Item = String>) -> Result<Args, String> {
             !names && o.connect.is_none() && a.data.is_none()
         }
     };
-    if !fits || o.run_user.is_some() && a.mode != Mode::Install {
+    if !fits || o.run_user.is_some() && !matches!(a.mode, Mode::Install | Mode::Installer) {
         return Err("аргументы не подходят к режиму".into());
     }
     Ok(a)
@@ -125,10 +137,19 @@ pub fn main() -> ExitCode {
     // args() паникует на аргументе не в Unicode.
     let list = std::env::args_os().skip(1);
     let list: Vec<_> = list.map(|a| a.to_string_lossy().into_owned()).collect();
-    if list.is_empty() && io::stdin().is_terminal() {
+    let setup = installer::own();
+    let is_installer = !matches!(setup, Ok(None));
+    if !is_installer && list.is_empty() && io::stdin().is_terminal() {
         return finish(double_click(), true);
     }
-    match parse(list.into_iter()) {
+    match parse(list.into_iter(), is_installer) {
+        Ok(a) if a.mode == Mode::Installer => {
+            let run = |s| installer::run(&s, &a.options, !a.no_elevate, &mut Console);
+            match setup.and_then(|s| s.map_or(Ok(installer::End::Done), run)) {
+                Ok(installer::End::HandedOver) => ExitCode::SUCCESS,
+                r => finish(r.map(drop), true),
+            }
+        }
         Ok(a) => finish(execute(a), false),
         Err(e) => {
             let _ = writeln!(io::stderr(), "{e}\n\n{USAGE}");
@@ -159,6 +180,32 @@ fn prompt(text: &str) -> io::Result<String> {
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
     Ok(line.trim().to_owned())
+}
+
+struct Console;
+
+impl installer::Ui for Console {
+    fn say(&mut self, text: &str) {
+        let _ = writeln!(io::stdout(), "{text}");
+    }
+
+    fn confirm(&mut self, question: &str) -> bool {
+        loop {
+            let _ = write!(io::stdout(), "{question} (д/н): ");
+            let _ = io::stdout().flush();
+            let mut line = String::new();
+            // Отвечать некому: конец ввода это «нет».
+            if !matches!(io::stdin().read_line(&mut line), Ok(n) if n > 0) {
+                return false;
+            }
+            // Одна «y» не годится: в английской раскладке так выходит «н».
+            match line.trim().to_lowercase().as_str() {
+                "д" | "да" | "yes" => return true,
+                "н" | "нет" | "no" | "n" => return false,
+                _ => {}
+            }
+        }
+    }
 }
 
 fn ask() -> io::Result<String> {

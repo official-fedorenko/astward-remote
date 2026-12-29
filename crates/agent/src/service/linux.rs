@@ -4,6 +4,7 @@ use crate::{
     runner::Stopper,
     setup::{self, End},
     state::write_file,
+    PRODUCT,
 };
 use std::{
     env, fs, io,
@@ -72,7 +73,7 @@ fn unit(place: &Place) -> String {
     };
     let start = exec_start(place);
     format!(
-        "[Unit]\nDescription=homectl agent\n{after}StartLimitIntervalSec=0\n\n\
+        "[Unit]\nDescription={PRODUCT}\n{after}StartLimitIntervalSec=0\n\n\
          [Service]\n{start}\nRestart=always\nRestartSec=5\n\
          KillMode=process\nUMask=0022\n\n\
          [Install]\nWantedBy={wanted}\n"

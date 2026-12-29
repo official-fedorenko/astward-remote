@@ -235,6 +235,17 @@ impl Data {
         Ok(true)
     }
 
+    /// Машина, которую сервер уже знает: токен ей не нужен. Локальные запреты сохраняются.
+    pub fn adopt(&self, key: &[u8; 32], endpoints: &[Endpoint]) -> io::Result<()> {
+        self.write(KEY, STANDARD.encode(key).as_bytes())?;
+        self.edit_config(|c| {
+            c.endpoints = endpoints.into();
+            c.previous_endpoints = None;
+            c.enroll_token = None;
+            c.enrolled_with = None;
+        })
+    }
+
     /// Наибольшие ставившиеся версии модулей. Испорченный файл это отказ, а не «ограничений нет».
     fn versions(&self) -> io::Result<BTreeMap<String, String>> {
         match read_small(&self.dir.join(VERSIONS)) {

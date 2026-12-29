@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const HANDSHAKE: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(10);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// Сколько ждать `welcome` по новым адресам.
 const TRIAL: Duration = Duration::from_secs(120);
@@ -300,6 +300,11 @@ impl Agent {
                 }
                 return Attempt::Rejected(r);
             }
+            Ok(Greeting::Pair(_)) => {
+                return Attempt::Failed(crate::invalid(
+                    "сервер ждёт подтверждения, о котором не просили",
+                ));
+            }
             Err(e) => return Attempt::Failed(e),
         }
         if self.config.enroll_token.take().is_some() {
@@ -353,19 +358,11 @@ impl Agent {
 
     fn hello(&self) -> Hello {
         Hello {
-            proto_min: PROTO_MIN,
-            proto_max: PROTO_MAX,
-            agent_version: update::rules().version.clone(),
-            hostname: sysinfo::hostname(),
-            os: std::env::consts::OS.into(),
-            arch: std::env::consts::ARCH.into(),
-            privileged: sysinfo::privileged(),
             user_session: self.registry.has_user(),
-            net: sysinfo::net(),
             modules: self.registry.infos(),
             meta: sysinfo::meta(self.data.config_sha256()),
             enroll_token: self.config.enroll_token.clone(),
-            pair: false,
+            ..hello()
         }
     }
 
@@ -383,6 +380,25 @@ impl Agent {
         if let Err(e) = self.data.save_status(&s) {
             log!("status.json не записан: {e}");
         }
+    }
+}
+
+/// Сведения о машине, для которых установка не нужна.
+pub(crate) fn hello() -> Hello {
+    Hello {
+        proto_min: PROTO_MIN,
+        proto_max: PROTO_MAX,
+        agent_version: update::rules().version.clone(),
+        hostname: sysinfo::hostname(),
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        privileged: sysinfo::privileged(),
+        user_session: false,
+        net: sysinfo::net(),
+        modules: Vec::new(),
+        meta: sysinfo::meta(String::new()),
+        enroll_token: None,
+        pair: false,
     }
 }
 
