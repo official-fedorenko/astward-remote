@@ -2,6 +2,7 @@
 
 use crate::{
     installer, log,
+    own::Own,
     place::{Place, DEFAULT_NAME},
     runner::Agent,
     service,
@@ -50,9 +51,11 @@ struct Args {
     options: Options,
     data: Option<PathBuf>,
     no_elevate: bool,
+    from_user: Option<String>,
+    remove: bool,
 }
 
-/// `installer`: к программе дописаны настройки подключения.
+/// `installer`: отсутствие режима значит установщик.
 fn parse(mut list: impl Iterator<Item = String>, installer: bool) -> Result<Args, String> {
     let mut a = Args::default();
     while let Some(arg) = list.next() {
@@ -101,6 +104,14 @@ fn parse(mut list: impl Iterator<Item = String>, installer: bool) -> Result<Args
                 a.no_elevate = true;
                 continue;
             }
+            _ if installer && arg == installer::REMOVE => {
+                a.remove = true;
+                continue;
+            }
+            _ if installer && arg == installer::FROM_USER => {
+                a.from_user = Some(value()?);
+                continue;
+            }
             // Сам аргумент не печатается: это могла быть строка подключения.
             _ => return Err("неизвестный аргумент".into()),
         };
@@ -137,25 +148,44 @@ pub fn main() -> ExitCode {
     // args() паникует на аргументе не в Unicode.
     let list = std::env::args_os().skip(1);
     let list: Vec<_> = list.map(|a| a.to_string_lossy().into_owned()).collect();
-    let setup = installer::own();
-    let is_installer = !matches!(setup, Ok(None));
-    if !is_installer && list.is_empty() && io::stdin().is_terminal() {
-        return finish(double_click(), true);
-    }
-    match parse(list.into_iter(), is_installer) {
-        Ok(a) if a.mode == Mode::Installer => {
-            let run = |s| installer::run(&s, &a.options, !a.no_elevate, &mut Console);
-            match setup.and_then(|s| s.map_or(Ok(installer::End::Done), run)) {
-                Ok(installer::End::HandedOver) => ExitCode::SUCCESS,
-                r => finish(r.map(drop), true),
+    // Настройки ищутся, только если режим не задан: службе свой файл открывать незачем.
+    if let Ok(a) = parse(list.iter().cloned(), true) {
+        if a.mode == Mode::Installer {
+            match Own::open() {
+                Ok(own) if own.setup.is_none() => {}
+                own => return run_installer(own, &a),
             }
         }
+    }
+    if list.is_empty() && io::stdin().is_terminal() {
+        return finish(double_click(), true);
+    }
+    match parse(list.into_iter(), false) {
         Ok(a) => finish(execute(a), false),
         Err(e) => {
             let _ = writeln!(io::stderr(), "{e}\n\n{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+fn run_installer(own: io::Result<Own>, a: &Args) -> ExitCode {
+    let run = |own: Own| {
+        let start = installer::Start {
+            own: &own,
+            options: &a.options,
+            may_elevate: !a.no_elevate,
+            from_user: a.from_user.as_deref(),
+            remove: a.remove,
+        };
+        let end = installer::run(&start, &mut Console);
+        // Файл закрывается, когда человек уже дочитал окно.
+        match end {
+            Ok(installer::End::HandedOver) => ExitCode::SUCCESS,
+            r => finish(r.map(drop), true),
+        }
+    };
+    own.map_or_else(|e| finish(Err(e), true), run)
 }
 
 fn finish(r: io::Result<()>, wait: bool) -> ExitCode {

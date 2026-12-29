@@ -3,11 +3,13 @@
 use crate::invalid;
 use std::{
     ffi::{OsStr, OsString},
+    fs::File,
     io,
     os::windows::{
-        ffi::OsStrExt,
-        io::{FromRawHandle, OwnedHandle},
+        ffi::{OsStrExt, OsStringExt},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
+    path::{Path, PathBuf},
 };
 use windows_sys::{
     core::PWSTR,
@@ -17,45 +19,97 @@ use windows_sys::{
             Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, PSID,
             TOKEN_QUERY, TOKEN_USER,
         },
+        Storage::FileSystem::GetFinalPathNameByHandleW,
         System::{
             Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE},
-            Console::GetConsoleWindow,
-            Threading::{GetCurrentProcess, OpenProcessToken},
+            Console::{FreeConsole, GetConsoleWindow},
+            Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ},
+            Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject, INFINITE},
         },
-        UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW},
+        UI::Shell::{
+            ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+            SHELLEXECUTEINFOW,
+        },
     },
 };
 
-/// Запускает эту программу ещё раз с теми же аргументами и `extra`, но от администратора.
+/// Запускает `exe` с теми же аргументами и `extra`, но от администратора, и ждёт её конца:
+/// пока это окно держит файл открытым, подменить его между запросом прав и запуском нельзя.
 /// `false`: человек не согласился.
-pub fn run_elevated(extra: &str) -> io::Result<bool> {
+pub fn run_elevated(exe: &Path, extra: &[&str]) -> io::Result<bool> {
     const ERROR_CANCELLED: i32 = 1223;
     const SHOW_NORMAL: i32 = 1;
-    let exe = wide(std::env::current_exe()?);
-    let args = std::env::args_os().skip(1).chain([extra.into()]);
-    let args = wide(join(args));
-    let verb = wide("runas");
-    // SAFETY: структура допускает нули, строки живут до конца вызова.
-    let started = unsafe {
+    let args = std::env::args_os().skip(1);
+    let args = wide(join(args.chain(extra.iter().map(Into::into))));
+    let (exe, verb) = (wide(exe), wide("runas"));
+    // SAFETY: структура допускает нули, строки живут до конца вызова, описатель процесса наш.
+    unsafe {
         CoInitializeEx(
             std::ptr::null(),
             (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
         );
         let mut e: SHELLEXECUTEINFOW = std::mem::zeroed();
         e.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-        // Этот процесс сразу выйдет, поэтому запуск должен закончиться до возврата.
-        e.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        e.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS;
         e.hwnd = GetConsoleWindow();
         e.lpVerb = verb.as_ptr();
         e.lpFile = exe.as_ptr();
         e.lpParameters = args.as_ptr();
         e.nShow = SHOW_NORMAL;
-        check_bool(ShellExecuteExW(&mut e))
-    };
-    match started {
-        Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED) => Ok(false),
-        r => r.map(|()| true),
+        match check_bool(ShellExecuteExW(&mut e)) {
+            Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED) => return Ok(false),
+            r => r?,
+        }
+        // Это окно больше не нужно.
+        FreeConsole();
+        if !e.hProcess.is_null() {
+            let child = OwnedHandle::from_raw_handle(e.hProcess);
+            WaitForSingleObject(child.as_raw_handle(), INFINITE);
+        }
     }
+    Ok(true)
+}
+
+/// Путь открытого файла без ссылок по дороге.
+pub fn final_path(f: &File) -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    // SAFETY: длина буфера передана.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    let path = String::from_utf16(buf.get(..n).filter(|p| !p.is_empty())?).ok()?;
+    // Запуск от администратора вид `\\?\` не понимает.
+    let path = path.strip_prefix(r"\\?\")?;
+    let path = match path.strip_prefix(r"UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.to_owned(),
+    };
+    (path.len() < 260).then(|| path.into())
+}
+
+/// Каталог профиля из системного реестра. SID пришёл аргументом, поэтому путь оттуда не берётся.
+pub fn profile_dir(sid: &str) -> Option<PathBuf> {
+    let good = |c: char| c.is_ascii_digit() || c == '-';
+    if sid.len() > 184 || !sid.strip_prefix("S-1-")?.chars().all(good) {
+        return None;
+    }
+    let key = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}");
+    let mut buf = [0u16; 1024];
+    let mut size = size_of_val(&buf) as u32;
+    // SAFETY: размер буфера в байтах передан.
+    let e = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(key).as_ptr(),
+            wide("ProfileImagePath").as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let end = buf.iter().position(|&c| c == 0)?;
+    (e == 0 && end > 0).then(|| OsString::from_wide(&buf[..end]).into())
 }
 
 /// Командная строка по правилам `CommandLineToArgvW`.
@@ -124,7 +178,6 @@ pub fn own_token(access: u32) -> io::Result<OwnedHandle> {
 }
 
 pub fn my_sid() -> io::Result<String> {
-    use std::os::windows::io::AsRawHandle;
     let token = own_token(TOKEN_QUERY)?;
     let mut buf = [0u64; 32];
     let mut got = 0;
@@ -148,6 +201,15 @@ pub fn my_sid() -> io::Result<String> {
 mod tests {
     use super::*;
     use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+    #[test]
+    fn profile_comes_from_the_registry() {
+        let home = profile_dir(&my_sid().unwrap()).unwrap();
+        assert!(home.is_dir(), "{home:?}");
+        for bad in ["", "S-1-", r"S-1-5\..\x", "x", "S-1-5-21-0"] {
+            assert_eq!(profile_dir(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn arguments_survive_the_command_line() {

@@ -10,17 +10,19 @@ use crate::{
     log,
     modules::has_user,
     net::{self, Notifier},
+    own::Own,
     place::Place,
     runner::{self, HANDSHAKE},
     service,
     session::random_up_to,
     setup::{self, Options},
+    state::Known,
     sysinfo, PRODUCT, VERSION,
 };
-use homectl_proto::setup::{decode, Setup, MAX_TAIL};
+use homectl_proto::setup::Setup;
 use std::{
-    fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -43,39 +45,63 @@ pub struct Machine {
 #[derive(Debug, PartialEq)]
 pub enum End {
     Done,
-    /// Дальше работает новое окно с правами администратора.
+    /// Всё сделало новое окно с правами администратора.
     HandedOver,
 }
 
-/// Настройки из конца файла программы и длина самой программы.
-pub fn split(f: &mut File) -> io::Result<(Option<Setup>, u64)> {
-    let size = f.metadata()?.len();
-    let mut tail = Vec::new();
-    f.seek(SeekFrom::Start(size.saturating_sub(MAX_TAIL as u64)))?;
-    f.take(MAX_TAIL as u64).read_to_end(&mut tail)?;
-    match decode(&tail) {
-        Ok(Some((setup, cut))) => Ok((Some(setup), size - cut as u64)),
-        Ok(None) => Ok((None, size)),
-        Err(e) => Err(invalid(format!("{e}, скачайте файл заново"))),
-    }
+/// С чем запущен установщик.
+pub struct Start<'a> {
+    pub own: &'a Own,
+    pub options: &'a Options,
+    /// Можно ли просить права администратора.
+    pub may_elevate: bool,
+    /// Чьё окно попросило права: SID пользователя Windows.
+    pub from_user: Option<&'a str>,
+    /// В том окне на вопрос об удалении уже ответили «да».
+    pub remove: bool,
 }
 
-/// Настройки, с которыми запущена эта программа.
-pub fn own() -> io::Result<Option<Setup>> {
-    Ok(split(&mut File::open(std::env::current_exe()?)?)?.0)
+/// Кем машина станет после установки.
+pub(crate) enum Identity<'a> {
+    /// Прежней.
+    Keep,
+    Connect(&'a str),
+    Accepted(&'a Machine),
 }
 
-/// `may_elevate`: можно ли просить права администратора.
-pub fn run(setup: &Setup, o: &Options, may_elevate: bool, ui: &mut dyn Ui) -> io::Result<End> {
+pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
+    let (setup, o) = (s.own.setup.as_ref(), s.options);
+    let setup = setup.ok_or_else(|| invalid("в файле нет настроек подключения"))?;
     ui.say(&format!(
         "{PRODUCT} {VERSION}: подключение этого компьютера к вашему серверу\n"
     ));
     let endpoints = check(setup)?;
-    if already_installed(o, ui)? {
+    if let Some(user) = o.at_other_user(s.from_user) {
+        ui.say(&format!(
+            "{PRODUCT} уже стоит у пользователя {user}, ничего не изменено.\n\
+             Чтобы поставить программу для всего компьютера, запустите этот файл \
+             от имени {user} и согласитесь её удалить."
+        ));
         return Ok(End::Done);
     }
-    if !sysinfo::privileged() {
-        if ask_rights(may_elevate, ui) {
+    if let Some(p) = o.installed()? {
+        return offer_removal(s, &p, ui);
+    }
+    if s.remove {
+        ui.say("Программа уже удалена.");
+        return Ok(End::Done);
+    }
+    let service = sysinfo::privileged();
+    let broken_user = o.broken(false)?.is_some();
+    if service && o.broken(true)?.is_none() && broken_user {
+        return Err(io::Error::other(
+            "программа стояла только для этого пользователя и повреждена; \
+             запустите этот файл без прав администратора, и она восстановится",
+        ));
+    }
+    let only_user = !service && broken_user && o.at(true)?.is_none();
+    if !service && !only_user {
+        if ask_rights(s, false, ui) {
             return Ok(End::HandedOver);
         }
         let question = "Установить только для текущего пользователя? \
@@ -86,23 +112,123 @@ pub fn run(setup: &Setup, o: &Options, may_elevate: bool, ui: &mut dyn Ui) -> io
     }
     // Всё, что может помешать установке, выясняется до того, как потрачено приглашение.
     setup::check_free(o)?;
-    let machine = enroll(endpoints, setup.t.as_deref(), PAUSE_MIN, ui)?;
-    ui.say("Сервер принял компьютер, устанавливаю...");
+    let old = match o.broken(service)? {
+        Some(old) => match revive(&old, &endpoints, ui)? {
+            Some(plan) => Some(plan),
+            None if ui.confirm("Подключить этот компьютер заново?") => {
+                None
+            }
+            None => {
+                ui.say("Ничего не изменено.");
+                return Ok(End::Done);
+            }
+        },
+        None => None,
+    };
+    let plan = match old {
+        Some(plan) => plan,
+        None => {
+            let m = enroll(endpoints, setup.t.as_deref(), PAUSE_MIN, ui)?;
+            ui.say("Сервер принял компьютер, устанавливаю...");
+            Plan::New(m)
+        }
+    };
     loop {
         // Пока владелец сверял код, агента могли поставить из другого окна.
-        if already_installed(o, ui)? {
+        if let Some(p) = o.installed()? {
+            describe(&p, ui);
             return Ok(End::Done);
         }
-        let Err(e) = setup::install_machine(o, &machine, ui) else {
-            return Ok(End::Done);
+        let identity = match &plan {
+            Plan::Keep => Identity::Keep,
+            Plan::New(m) | Plan::Moved(m) => Identity::Accepted(m),
+        };
+        let Err(e) = setup::install_machine(o, identity, s.own, ui) else {
+            break;
         };
         ui.say(&format!("Не удалось установить: {e}"));
         if !ui.confirm("Попробовать ещё раз?") {
-            return Err(io::Error::other(
-                "программа не установлена; лишнюю запись об этом компьютере удалите в панели",
-            ));
+            return Err(io::Error::other(match plan {
+                Plan::New(_) => {
+                    "программа не установлена; лишнюю запись об этом компьютере удалите в панели"
+                }
+                _ => "программа не установлена",
+            }));
         }
     }
+    if setup.t.is_some() && s.own.is_on_builtin_disk() {
+        offer_delete(s.own, ui);
+    }
+    Ok(End::Done)
+}
+
+/// Этим файлом вор подключил бы украденный компьютер заново.
+fn offer_delete(own: &Own, ui: &mut dyn Ui) {
+    let question = "\nС этим файлом к вашему серверу можно подключить любой компьютер. \
+                    Удалить файл отсюда?";
+    if !ui.confirm(question) {
+        return;
+    }
+    match own.delete() {
+        Ok(()) if cfg!(windows) => ui.say("Файл удалится, когда вы закроете это окно."),
+        Ok(()) => ui.say("Файл удалён."),
+        Err(e) => ui.say(&format!("Удалить не вышло ({e}), удалите файл сами.")),
+    }
+}
+
+enum Plan {
+    /// Прежний ключ и прежние адреса.
+    Keep,
+    /// Прежний ключ, адреса из файла: по прежним сервер не ответил.
+    Moved(Machine),
+    New(Machine),
+}
+
+/// Ключ и настройки целы, а программы нет. `None`: прежний ключ больше не годится.
+fn revive(old: &Known, fresh: &[Endpoint], ui: &mut dyn Ui) -> io::Result<Option<Plan>> {
+    ui.say(
+        "Программа с этого компьютера пропала (её мог удалить антивирус), но её ключ и настройки \
+         целы. Восстанавливаю.",
+    );
+    let known = &old.config.endpoints;
+    if !known.iter().any(|a| fresh.iter().any(|b| a.key == b.key)) {
+        ui.say("Раньше этот компьютер был подключён к другому серверу.");
+        return Ok(None);
+    }
+    let notifier = Arc::new(Notifier::new()?);
+    for (list, is_known) in [(known.as_slice(), true), (fresh, false)] {
+        let mut e = Enroll {
+            endpoints: list,
+            token: old.config.enroll_token.as_deref(),
+            pair: false,
+            key: old.key,
+            pause: PAUSE_MIN,
+            notifier: notifier.clone(),
+            code: None,
+            trouble: false,
+            ui: &mut *ui,
+        };
+        let Some(answer) = list.iter().find_map(|ep| e.attempt(ep).ok()) else {
+            continue;
+        };
+        return Ok(match answer.as_deref() {
+            Some("revoked" | "unknown_device" | "bad_token") => {
+                ui.say(
+                    "Владелец отключил этот компьютер, прежний ключ больше не действует. \
+                     Продолжать стоит, только если это ваш компьютер.",
+                );
+                None
+            }
+            None if !is_known => Some(Plan::Moved(Machine {
+                key: old.key,
+                endpoints: fresh.into(),
+            })),
+            // Остальные отказы временные, с ними разберётся сам агент.
+            _ => Some(Plan::Keep),
+        });
+    }
+    ui.say("Сервер сейчас не отвечает, программа подключится позже сама.");
+    Ok(Some(Plan::Keep))
 }
 
 fn check(setup: &Setup) -> io::Result<Vec<Endpoint>> {
@@ -117,36 +243,50 @@ fn check(setup: &Setup) -> io::Result<Vec<Endpoint>> {
     Ok(list)
 }
 
-fn already_installed(o: &Options, ui: &mut dyn Ui) -> io::Result<bool> {
-    #[cfg(unix)]
-    if let Some(user) = o.of_sudo_user() {
-        ui.say(&format!(
-            "{PRODUCT} уже стоит у пользователя {user}, ничего не изменено.\n\
-             Чтобы поставить службу, сначала удалите программу: запустите эту программу от {user} с -uninstall."
-        ));
-        return Ok(true);
-    }
-    let Some(p) = o.installed()? else {
-        return Ok(false);
-    };
+fn describe(p: &Place, ui: &mut dyn Ui) {
     ui.say(&format!(
-        "{PRODUCT} на этом компьютере уже стоит, ничего не изменено.\n  \
-         {} {}: {}\n  программа: {}\n\
-         Чтобы подключить компьютер заново, сначала удалите программу: запустите этот файл с -uninstall.",
+        "{PRODUCT} на этом компьютере уже стоит.\n  {} {}: {}\n  программа: {}\n",
         p.kind(),
         p.name,
-        service::state(&p),
+        service::state(p),
         p.exe().display()
     ));
-    Ok(true)
 }
 
-/// `true`: права дали, и установку продолжит другое окно.
+fn offer_removal(s: &Start, p: &Place, ui: &mut dyn Ui) -> io::Result<End> {
+    if !s.remove {
+        describe(p, ui);
+        if !ui.confirm("Удалить программу с этого компьютера?") {
+            ui.say("Ничего не изменено.");
+            return Ok(End::Done);
+        }
+    }
+    if p.service && !sysinfo::privileged() {
+        if ask_rights(s, true, ui) {
+            return Ok(End::HandedOver);
+        }
+        return Err(io::Error::other(
+            "программа не удалена: нужны права администратора",
+        ));
+    }
+    setup::uninstall(p)?;
+    ui.say(
+        "Чтобы подключить компьютер снова, запустите этот файл ещё раз. \
+         Прежнюю запись о нём удалите в панели.",
+    );
+    Ok(End::Done)
+}
+
+/// `true`: права дали, и всё остальное сделало другое окно.
 #[cfg(windows)]
-fn ask_rights(may_elevate: bool, ui: &mut dyn Ui) -> bool {
-    if may_elevate {
+fn ask_rights(s: &Start, remove: bool, ui: &mut dyn Ui) -> bool {
+    if s.may_elevate {
         ui.say("Сейчас Windows спросит разрешение на изменения, ответьте «Да».");
-        match crate::win::run_elevated(NO_ELEVATE) {
+        let sid = crate::win::my_sid().ok();
+        let mut extra = vec![NO_ELEVATE];
+        extra.extend(sid.iter().flat_map(|sid| [FROM_USER, sid]));
+        extra.extend(remove.then_some(REMOVE));
+        match crate::win::run_elevated(&s.own.path, &extra) {
             Ok(true) => return true,
             Ok(false) => {}
             Err(e) => ui.say(&format!(
@@ -155,22 +295,23 @@ fn ask_rights(may_elevate: bool, ui: &mut dyn Ui) -> bool {
             )),
         }
     }
-    ui.say("Прав администратора нет, поэтому службу поставить нельзя.");
+    ui.say("Прав администратора нет, а для службы они нужны.");
     false
 }
 
 #[cfg(unix)]
-fn ask_rights(_: bool, ui: &mut dyn Ui) -> bool {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let exe = exe.to_string_lossy().replace('\'', r"'\''");
+fn ask_rights(s: &Start, _: bool, ui: &mut dyn Ui) -> bool {
+    let exe = s.own.path.to_string_lossy().replace('\'', r"'\''");
     ui.say(&format!(
-        "Чтобы поставить службу, нужны права root. Запустите так:\n  sudo '{exe}'\n"
+        "Для службы нужны права root. Запустите так:\n  sudo '{exe}'\n"
     ));
     false
 }
 
-/// Аргумент новому окну: права уже спрашивали, второй раз не надо.
+/// Аргументы новому окну. Права уже спрашивали, второй раз не надо.
 pub const NO_ELEVATE: &str = "--no-elevate";
+pub const FROM_USER: &str = "--from-user";
+pub const REMOVE: &str = "--remove";
 
 /// Подключает машину с новым ключом, который пока есть только в памяти.
 /// Ошибка значит, что сервер отказал и человек больше не пробует.
@@ -186,6 +327,7 @@ pub fn enroll(
     let mut e = Enroll {
         endpoints: &endpoints,
         token,
+        pair: token.is_none(),
         key,
         pause,
         notifier: Arc::new(Notifier::new()?),
@@ -212,6 +354,9 @@ fn refusal(code: &str, invited: bool) -> (String, bool) {
         "pair_denied" => "Владелец отклонил подключение этого компьютера.",
         "pair_expired" => "Время вышло: подключение никто не подтвердил.",
         "pair_busy" => "Подтверждения ждёт слишком много компьютеров. Подождите несколько минут.",
+        "pair_off" => {
+            "Подключение по коду выключено в панели, включите его в разделе «Установщик»."
+        }
         "bad_token" | "unknown_device" if invited => {
             return (
                 "Приглашение в этом файле больше не действует: владелец его отозвал. \
@@ -240,6 +385,7 @@ fn refusal(code: &str, invited: bool) -> (String, bool) {
 struct Enroll<'a> {
     endpoints: &'a [Endpoint],
     token: Option<&'a str>,
+    pair: bool,
     key: [u8; 32],
     pause: Duration,
     notifier: Arc<Notifier>,
@@ -286,7 +432,8 @@ impl Enroll<'_> {
         let mut hello = runner::hello();
         hello.user_session = has_user(service::default_user().as_deref());
         hello.enroll_token = self.token.map(Into::into);
-        hello.pair = self.token.is_none();
+        hello.pair = self.pair;
+        hello.temporary = true;
         let mut greeting = link.greet(hello, HANDSHAKE)?;
         loop {
             match greeting {
@@ -375,19 +522,36 @@ impl From<&homectl_proto::setup::Endpoint> for Endpoint {
 }
 
 impl Options {
-    /// Под `sudo` каталог вызвавшего пользователя уже не свой, а второй агент ему не нужен.
-    #[cfg(unix)]
-    fn of_sudo_user(&self) -> Option<String> {
-        let user = service::default_user()?;
-        let name = self.service_name.as_deref();
-        let dir = crate::modules::home(&user)?
-            .join(".local/share")
-            .join(name.unwrap_or(crate::place::DEFAULT_NAME));
-        dir.join("install.json").exists().then_some(user)
+    /// Установка другого пользователя, от чьего имени просили права: у `sudo` это тот, кто его
+    /// вызвал, у Windows тот, чьё окно спросило администратора. Второй агент ему не нужен.
+    fn at_other_user(&self, from_user: Option<&str>) -> Option<String> {
+        #[cfg(unix)]
+        let (user, dir) = {
+            let _ = from_user;
+            let user = service::default_user()?;
+            let home = crate::modules::home(&user)?;
+            (user, home.join(".local/share"))
+        };
+        #[cfg(windows)]
+        let (user, dir) = {
+            let sid = from_user.filter(|s| crate::win::my_sid().is_ok_and(|me| me != *s))?;
+            let home = crate::win::profile_dir(sid)?;
+            let user = home.file_name()?.to_string_lossy().into_owned();
+            (user, home.join(r"AppData\Local"))
+        };
+        self.is_under(&dir).then_some(user)
     }
 
-    /// Готовая установка для системы или для этого пользователя. Прерванная на полпути не в счёт:
-    /// иначе её было бы не доделать.
+    /// Стоит ли программа в каталоге пользователя.
+    fn is_under(&self, dir: &Path) -> bool {
+        let name = self.service_name.as_deref();
+        let file = dir
+            .join(name.unwrap_or(crate::place::DEFAULT_NAME))
+            .join("install.json");
+        file.exists()
+    }
+
+    /// Готовая установка для системы или для этого пользователя.
     fn installed(&self) -> io::Result<Option<Place>> {
         for service in [true, false] {
             if let Some(p) = self.at(service)? {
@@ -397,6 +561,11 @@ impl Options {
             }
         }
         Ok(None)
+    }
+
+    /// Ключ и настройки установки, от которой остались только они.
+    fn broken(&self, service: bool) -> io::Result<Option<Known>> {
+        Ok(self.data(service)?.known())
     }
 }
 
@@ -416,8 +585,31 @@ mod tests {
     }
 
     #[test]
+    fn other_user_is_checked() {
+        let dir = std::env::temp_dir().join(format!("homectl-other-{}", std::process::id()));
+        let o = Options::default();
+        assert!(!o.is_under(&dir));
+        std::fs::create_dir_all(dir.join("homectl")).unwrap();
+        std::fs::write(dir.join("homectl").join("install.json"), "").unwrap();
+        let found = o.is_under(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(found);
+        // Свой SID это не другой пользователь, а подложенный текст никуда не ведёт.
+        #[cfg(windows)]
+        for sid in [crate::win::my_sid().unwrap().as_str(), r"S-1-5\..\..", ""] {
+            assert_eq!(o.at_other_user(Some(sid)), None, "{sid}");
+        }
+    }
+
+    #[test]
     fn refusals_are_explained() {
-        for code in ["pair_denied", "pair_expired", "pair_busy", "new_code"] {
+        for code in [
+            "pair_denied",
+            "pair_expired",
+            "pair_busy",
+            "pair_off",
+            "new_code",
+        ] {
             assert!(refusal(code, false).1, "{code}");
         }
         assert!(!refusal("bad_token", true).1);

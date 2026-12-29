@@ -2,8 +2,9 @@
 
 use crate::{
     endpoint,
-    installer::{self, Machine, Ui},
+    installer::{Identity, Ui},
     invalid, log,
+    own::Own,
     place::{same_file, Place},
     runner::{Agent, Exit, Stopper},
     service,
@@ -14,7 +15,7 @@ use crate::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -63,6 +64,15 @@ impl Options {
         Ok(None)
     }
 
+    /// Данные такой установки, даже если `install.json` пропал.
+    pub(crate) fn data(&self, service: bool) -> io::Result<Data> {
+        let p = match self.at(service)? {
+            Some(p) => p,
+            None => self.place(service)?,
+        };
+        Ok(Data::peek(&p.data, &p.program))
+    }
+
     /// Установка для всей системы или для этого пользователя.
     pub(crate) fn at(&self, service: bool) -> io::Result<Option<Place>> {
         match Place::read(&self.place(service)?.program) {
@@ -107,14 +117,6 @@ fn refuse_foreign(place: &Place) -> io::Result<()> {
     )))
 }
 
-/// Кем машина будет для сервера.
-enum Identity<'a> {
-    /// Прежней.
-    Keep,
-    Connect(&'a str),
-    Accepted(&'a Machine),
-}
-
 /// Проверки, которые ничего не меняют: куда ставить и что там уже стоит.
 fn prepare(o: &Options) -> io::Result<(Place, Option<Place>)> {
     let mut place = o.place(sysinfo::privileged())?;
@@ -153,23 +155,36 @@ fn prepare(o: &Options) -> io::Result<(Place, Option<Place>)> {
 pub(crate) fn check_free(o: &Options) -> io::Result<(Place, Option<Place>)> {
     let (place, old) = prepare(o)?;
     let data = Data::peek(&place.data, &place.program);
+    let dir = place.data.display();
+    // Испорченные настройки не дали бы закончить установку.
+    data.config()
+        .map_err(|e| invalid(format!("{e}; исправьте или удалите {dir}")))?;
     if old.is_none() && data.path().exists() && data.is_running()? {
         return Err(io::Error::other(format!(
-            "агент с каталогом {} уже запущен без установки",
-            place.data.display()
+            "агент с каталогом {dir} уже запущен без установки"
         )));
     }
     Ok((place, old))
 }
 
-/// Установка принятой машины. Неудача убирает всё, что успело появиться.
-pub(crate) fn install_machine(o: &Options, m: &Machine, ui: &mut dyn Ui) -> io::Result<()> {
+/// Установка принятой машины. Неудача убирает всё, что успело появиться, но ключ и запреты
+/// прежней установки не трогает.
+pub(crate) fn install_machine(
+    o: &Options,
+    identity: Identity,
+    own: &Own,
+    ui: &mut dyn Ui,
+) -> io::Result<()> {
     let (place, old) = check_free(o)?;
     let data = Data::peek(&place.data, &place.program);
+    let is_new = data.known().is_none();
     let done = place
         .create()
-        .and_then(|()| replace(o, &place, Identity::Accepted(m), old.is_some()));
+        .and_then(|()| replace(o, &place, identity, Some(own), old.is_some()));
     if let Err(e) = done {
+        if !is_new {
+            return Err(e);
+        }
         let _ = service::stop(&place);
         let _ = wait_lock(&data);
         let _ = remove(&place);
@@ -210,7 +225,7 @@ pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Res
 
     place.create()?;
     let identity = connect.as_deref().map_or(Identity::Keep, Identity::Connect);
-    replace(o, &place, identity, old.is_some()).inspect_err(|_| {
+    replace(o, &place, identity, None, old.is_some()).inspect_err(|_| {
         // Прежняя программа цела, и без неё машина пропала бы.
         if old.is_some() && place.exe().exists() && service::start(&place).is_ok() {
             say!("установка не удалась, прежний агент запущен снова");
@@ -243,7 +258,13 @@ pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Res
 }
 
 /// Остановка прежнего агента, замена программы и запуск.
-fn replace(o: &Options, place: &Place, identity: Identity, had_old: bool) -> io::Result<()> {
+fn replace(
+    o: &Options,
+    place: &Place,
+    identity: Identity,
+    own: Option<&Own>,
+    had_old: bool,
+) -> io::Result<()> {
     if had_old {
         service::stop(place)?;
     }
@@ -266,7 +287,7 @@ fn replace(o: &Options, place: &Place, identity: Identity, had_old: bool) -> io:
     // Поставленное вручную важнее незаконченного обновления и прошлых неудач.
     data.forget_journal();
     place.save()?;
-    copy_program(place)?;
+    copy_program(place, own)?;
     drop(lock);
     service::enable(place)?;
     service::start(place)
@@ -307,20 +328,18 @@ pub(crate) fn create_program(path: &Path) -> io::Result<File> {
     open.open(path)
 }
 
-fn copy_program(place: &Place) -> io::Result<()> {
-    let (from, to) = (std::env::current_exe()?, place.exe());
-    if same_file(&from, &to) {
+/// `own`: файл, открытый с начала работы.
+fn copy_program(place: &Place, own: Option<&Own>) -> io::Result<()> {
+    let to = place.exe();
+    if same_file(&std::env::current_exe()?, &to) {
         return Ok(());
     }
     let new = place.new_exe();
     let mut f = create_program(&new)?;
     // Не fs::copy: оно перенесло бы права источника и метку «скачано из интернета».
-    // Настройки установщика остаются в нём: программа должна совпасть с подписанной.
-    let mut from = File::open(from)?;
-    let (_, size) = installer::split(&mut from)?;
-    from.rewind()?;
-    if io::copy(&mut from.take(size), &mut f)? != size {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+    match own {
+        Some(own) => own.copy_to(&mut f)?,
+        None => Own::open()?.copy_to(&mut f)?,
     }
     f.sync_all()?;
     drop(f);
@@ -328,7 +347,7 @@ fn copy_program(place: &Place) -> io::Result<()> {
     retry(|| fs::rename(&new, &to))
 }
 
-pub(crate) fn retry(f: impl Fn() -> io::Result<()>) -> io::Result<()> {
+pub(crate) fn retry(mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         match f() {

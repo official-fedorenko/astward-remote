@@ -671,19 +671,23 @@ pub fn remove_program(place: &Place) -> io::Result<()> {
         let _ = fs::remove_dir(dir);
         return Ok(());
     }
-    let sys = system32();
-    // Пути переданы через окружение: их содержимое cmd как команды не разбирает.
     // `.old`: этот процесс, если его программу только что заменили.
     let script = "for /L %i in (1,1,60) do @(del /F /Q \"%HC_EXE%\" \"%HC_OLD%\" & \
                   rmdir \"%HC_DIR%\" & \
                   if not exist \"%HC_EXE%\" if not exist \"%HC_OLD%\" exit 0) & \"%HC_PING%\" -n 2 127.0.0.1";
+    let env = [("HC_EXE", exe), ("HC_OLD", old), ("HC_DIR", dir.clone())];
+    cmd_later(script, &system32(), &env)
+}
+
+/// Скрипт, который переживёт эту программу. Пути передаются через окружение: их содержимое cmd
+/// как команды не разбирает. В `HC_PING` путь к `ping`, им ждут.
+pub fn cmd_later(script: &str, dir: &Path, env: &[(&str, PathBuf)]) -> io::Result<()> {
+    let sys = system32();
     Command::new(sys.join("cmd.exe"))
         .raw_arg(format!("/D /S /C \"{script}\""))
-        .env("HC_EXE", exe)
-        .env("HC_OLD", old)
-        .env("HC_DIR", dir)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .env("HC_PING", sys.join("ping.exe"))
-        .current_dir(&sys)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

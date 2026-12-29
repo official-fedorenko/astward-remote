@@ -4,10 +4,10 @@ mod common;
 
 use common::*;
 use homectl_agent::{
-    installer::{enroll, split, Machine, Ui},
+    installer::{enroll, Machine, Ui},
+    own::Own,
     sysinfo::privileged,
 };
-use homectl_manifest::sha256_hex;
 use homectl_proto::{
     msg::{Hello, Pair},
     setup::{encode, Setup, MAGIC},
@@ -74,7 +74,7 @@ fn code(p: &mut Peer, code: &str) {
 }
 
 fn asks_for_pairing(h: &Hello) {
-    assert!(h.pair && h.enroll_token.is_none() && h.modules.is_empty());
+    assert!(h.pair && h.temporary && h.enroll_token.is_none() && h.modules.is_empty());
 }
 
 fn public(m: &Machine) -> [u8; 32] {
@@ -91,7 +91,7 @@ fn invitation_goes_as_a_token() {
     // Обрыв до ответа: тот же ключ и то же приглашение.
     let (p, hello) = server.accept();
     assert_eq!(hello.enroll_token.as_deref(), Some("invite"));
-    assert!(!hello.pair);
+    assert!(!hello.pair && hello.temporary);
     let key = p.key;
     p.drop_connection();
     let (p, hello) = server.welcome();
@@ -137,14 +137,37 @@ fn code_survives_a_broken_connection() {
     assert_eq!(public(&t.join().unwrap().ok().unwrap()), key);
 }
 
+/// Заявку вытеснили, пока связи не было: код уже другой. Потом приём заявок выключили.
+#[test]
+fn replaced_code_is_shown_again() {
+    let server = Server::new();
+    let (t, human) = start(&server, None, 0);
+    for text in ["4821", "7350"] {
+        let (mut p, hello) = server.accept();
+        asks_for_pairing(&hello);
+        code(&mut p, text);
+        p.assert_silent_but_credit(Duration::from_millis(300));
+        assert_eq!(human.heard(text), 1);
+        if text == "7350" {
+            p.reject("pair_off", 60);
+        } else {
+            p.drop_connection();
+        }
+    }
+    assert!(t.join().unwrap().is_err());
+    assert_eq!(human.heard("код прежний"), 0);
+    assert_eq!(human.heard("выключено в панели"), 1);
+}
+
 #[test]
 fn refusals_can_be_retried() {
     let server = Server::new();
-    let (t, human) = start(&server, None, 3);
+    let (t, human) = start(&server, None, 4);
     let (mut p, _) = server.accept();
     code(&mut p, "1111");
     p.reject("pair_expired", 0);
     server.accept().0.reject("pair_busy", 0);
+    server.accept().0.reject("pair_off", 0);
     let (mut p, _) = server.accept();
     code(&mut p, "2222");
     p.reject("pair_denied", 0);
@@ -152,7 +175,11 @@ fn refusals_can_be_retried() {
     code(&mut p, "3333");
     p.reject("pair_denied", 0);
     assert!(t.join().unwrap().is_err());
-    for text in ["1111", "2222", "3333", "Время вышло", "слишком много"] {
+    let texts = ["1111", "2222", "3333"];
+    for text in texts
+        .iter()
+        .chain(&["Время вышло", "слишком много", "разделе «Установщик»"])
+    {
         assert_eq!(human.heard(text), 1, "{text}");
     }
     assert_eq!(human.heard("отклонил"), 2);
@@ -173,7 +200,15 @@ fn run(program: &PathBuf, args: &[&str], answers: &str) -> (Option<i32>, String)
     let mut c = Command::new(program);
     c.args(args).stdin(Stdio::piped());
     let c = c.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().unwrap();
+    // Linux: соседний тест в миг запуска своей программы держит и этот файл открытым на запись.
+    let mut child = loop {
+        match c.spawn() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r => break r.unwrap(),
+        }
+    };
     let mut stdin = child.stdin.take().unwrap();
     // Программа могла закончить, не читая ответов.
     let _ = stdin.write_all(answers.as_bytes());
@@ -183,18 +218,52 @@ fn run(program: &PathBuf, args: &[&str], answers: &str) -> (Option<i32>, String)
     (o.status.code(), text(&o.stdout) + &text(&o.stderr))
 }
 
+fn open(path: &PathBuf) -> Own {
+    Own::read(fs::File::open(path).unwrap(), path.clone()).unwrap()
+}
+
 #[test]
 fn tail_is_cut_off() {
     let (dir, server) = (TempDir::new(), Server::new());
     let original = fs::read(built("homectl-agent")).unwrap();
     let path = file(&dir, &encode(&setup(&server, Some("t"))).unwrap());
-    let (found, size) = split(&mut fs::File::open(&path).unwrap()).unwrap();
-    assert_eq!(found.unwrap().t.as_deref(), Some("t"));
-    let all = fs::read(&path).unwrap();
-    assert_eq!(sha256_hex(&all[..size as usize]), sha256_hex(&original));
-    let mut plain = fs::File::open(built("homectl-agent")).unwrap();
-    let (none, size) = split(&mut plain).unwrap();
-    assert!(none.is_none() && size == original.len() as u64);
+    let to = dir.0.join("copy");
+    for (from, token) in [(path, Some("t")), (built("homectl-agent"), None)] {
+        let own = open(&from);
+        assert_eq!(own.setup.as_ref().and_then(|s| s.t.as_deref()), token);
+        // Второй раз копируется при повторной попытке установки.
+        for _ in 0..2 {
+            own.copy_to(&mut fs::File::create(&to).unwrap()).unwrap();
+            assert!(fs::read(&to).unwrap() == original);
+        }
+    }
+}
+
+/// Пока программа работает, её файл не подменить; удалить себя она может.
+#[test]
+fn own_file_is_held() {
+    let me = std::env::current_exe().unwrap();
+    let own = Own::open().unwrap();
+    assert!(own.setup.is_none());
+    println!("встроенный диск: {}", own.is_on_builtin_disk());
+    #[cfg(windows)]
+    {
+        assert_eq!(own.path.file_name(), me.file_name());
+        assert!(fs::rename(&me, me.with_extension("moved")).is_err());
+        assert!(fs::OpenOptions::new().append(true).open(&me).is_err());
+    }
+    #[cfg(unix)]
+    {
+        let (dir, path) = (TempDir::new(), me);
+        let (a, b) = (dir.0.join("a"), dir.0.join("b"));
+        fs::copy(&path, &a).unwrap();
+        let own = open(&a);
+        fs::write(&b, "чужое").unwrap();
+        fs::rename(&b, &a).unwrap();
+        assert!(own.delete().is_err() && a.exists());
+        own.copy_to(&mut fs::File::create(&b).unwrap()).unwrap();
+        assert!(fs::read(&b).unwrap() == fs::read(&path).unwrap());
+    }
 }
 
 #[test]

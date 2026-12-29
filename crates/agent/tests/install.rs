@@ -355,15 +355,18 @@ fn update_under_autostart() {
 }
 
 /// Запускает установщик под именем `i` и заранее отвечает на вопросы.
-fn run_installer(i: &Install, dir: &TempDir, server: &Server, token: Option<&str>) -> Child {
-    let setup = json!({"e": [server.endpoint(0)], "t": token});
-    let setup: Setup = serde_json::from_value(setup).unwrap();
-    let program = dir.0.join(format!("s{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(&i.agent, &program).unwrap();
-    let mut f = fs::OpenOptions::new().append(true).open(&program).unwrap();
+fn run_installer(i: &Install, file: &PathBuf, setup: &Value, answers: &str) -> Child {
+    let setup: Setup = serde_json::from_value(setup.clone()).unwrap();
+    // Прошлый запуск мог удалить файл не сразу.
+    let until = Instant::now() + Duration::from_secs(10);
+    while fs::copy(&i.agent, file).is_err() {
+        assert!(Instant::now() < until, "файл занят");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let mut f = fs::OpenOptions::new().append(true).open(file).unwrap();
     f.write_all(&encode(&setup).unwrap()).unwrap();
     drop(f);
-    let mut c = Command::new(program);
+    let mut c = Command::new(file);
     // Без `--no-elevate` на экране появился бы запрос Windows.
     c.args(["--no-elevate", "--service-name", &i.name])
         .args(["--bin-name", &i.place.bin])
@@ -371,24 +374,30 @@ fn run_installer(i: &Install, dir: &TempDir, server: &Server, token: Option<&str
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = c.spawn().unwrap();
-    // Первый ответ: ставить только для пользователя. Дальше «нет».
-    let yes = if privileged() { "" } else { "д\n" };
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(yes.as_bytes()).unwrap();
+    stdin.write_all(answers.as_bytes()).unwrap();
     child
 }
 
-/// Установщик одним файлом: отказ без следов, с кодом, повторный запуск, без кода.
+/// Установщик одним файлом: отказ без следов, с кодом, повторный запуск, починка, без кода.
 #[test]
 #[ignore = "ставит настоящую службу или автозапуск"]
 fn single_file_installer() {
     const INVITE: &str = "invite-that-must-not-stay";
     let (server, i, dir) = (Server::new(), Install::new("homectl-agent"), TempDir::new());
+    let file = dir.0.join(format!("s{}", std::env::consts::EXE_SUFFIX));
     let original = fs::read(&i.agent).unwrap();
+    let by_code = |s: &Server| json!({"e": [s.endpoint(0)]});
+    let by_invite = |s: &Server| json!({"e": [s.endpoint(0)], "t": INVITE});
+    // Первый вопрос без прав администратора: ставить ли только для пользователя.
+    let first = if privileged() { "" } else { "д\n" };
     let output = |c: Child| {
         let o = c.wait_with_output().unwrap();
         let all = [o.stdout, o.stderr].concat();
-        (o.status.success(), String::from_utf8(all).unwrap())
+        let text = String::from_utf8(all).unwrap();
+        println!("{text}");
+        assert!(!text.contains(INVITE));
+        (o.status.success(), text)
     };
     let pair = |p: &mut Peer| {
         p.send(Control::Pair(Pair {
@@ -396,56 +405,108 @@ fn single_file_installer() {
             expires_in_s: 900,
         }));
     };
+    let accepted = |p: &mut Peer| {
+        p.send(Control::Welcome(homectl_proto::msg::Welcome {
+            proto: 1,
+            server_time: 0,
+        }));
+    };
 
-    let c = run_installer(&i, &dir, &server, None);
+    let c = run_installer(&i, &file, &by_code(&server), first);
     let (mut p, _) = server.accept();
     pair(&mut p);
     p.reject("pair_denied", 0);
     let (ok, text) = output(c);
-    assert!(!ok && text.contains("отклонил"), "{text}");
+    assert!(!ok && text.contains("отклонил"));
     i.assert_gone();
-    println!("отказ: следов нет");
 
-    let c = run_installer(&i, &dir, &server, None);
+    let c = run_installer(&i, &file, &by_code(&server), first);
     let (mut p, hello) = server.accept();
-    assert!(hello.pair && hello.enroll_token.is_none());
+    assert!(hello.pair && hello.temporary && hello.enroll_token.is_none());
     pair(&mut p);
     assert!(!i.place.program.exists() && !i.place.data.exists());
-    p.send(Control::Welcome(homectl_proto::msg::Welcome {
-        proto: 1,
-        server_time: 0,
-    }));
+    accepted(&mut p);
     let key = p.key;
-    let (p, hello) = server.welcome();
-    assert_eq!((p.key, hello.pair, hello.enroll_token), (key, false, None));
-    assert_eq!(hello.privileged, privileged());
+    let (_agent, hello) = server.welcome();
+    assert_eq!(
+        (_agent.key, hello.pair, hello.enroll_token),
+        (key, false, None)
+    );
+    assert!(!hello.temporary && hello.privileged == privileged());
     let (ok, text) = output(c);
-    println!("{text}");
-    assert!(ok && text.contains("Готово, компьютер подключён"), "{text}");
+    assert!(ok && text.contains("Готово, компьютер подключён"));
+    // Файл «с кодом» секрета не хранит, удалять его не предлагают.
+    assert!(!text.contains("Удалить файл") && file.exists());
     assert!(fs::read(i.place.exe()).unwrap() == original);
 
-    // Агент стоит: приглашение не тратится, прежний продолжает работать.
-    let before = fs::read(i.place.data.join("config.json")).unwrap();
-    let (ok, text) = output(run_installer(&i, &dir, &server, Some(INVITE)));
-    assert!(ok && text.contains("уже стоит"), "{text}");
+    // Агент стоит, удалять не согласились: ничего не меняется, приглашение не тратится.
+    let config = i.place.data.join("config.json");
+    let before = fs::read(&config).unwrap();
+    let (ok, text) = output(run_installer(&i, &file, &by_invite(&server), "н\n"));
+    assert!(ok && text.contains("уже стоит") && text.contains("Ничего не изменено"));
     server.assert_nobody();
-    assert!(fs::read(i.place.data.join("config.json")).unwrap() == before);
-    println!("{text}");
-    drop(p);
-    i.call("-uninstall", &[]);
-    i.assert_gone();
-    // Прежний агент мог успеть переподключиться перед удалением.
-    let server = Server::new();
+    assert!(fs::read(&config).unwrap() == before);
 
-    let c = run_installer(&i, &dir, &server, Some(INVITE));
-    let (p, hello) = server.welcome();
-    assert_eq!(hello.enroll_token.as_deref(), Some(INVITE));
-    let key = p.key;
-    let (p, hello) = server.welcome();
+    // Программу удалил антивирус: прежний ключ, местные запреты целы.
+    let mut c: Value = serde_json::from_slice(&before).unwrap();
+    c["disabled_modules"] = json!(["exec"]);
+    fs::write(&config, c.to_string()).unwrap();
+    let lose_program = || {
+        homectl_agent::service::stop(&i.place).unwrap();
+        let data = homectl_agent::state::Data::peek(&i.place.data, &i.place.program);
+        let until = Instant::now() + Duration::from_secs(20);
+        while data.is_running().unwrap() || fs::remove_file(i.place.exe()).is_err() {
+            assert!(Instant::now() < until, "агент не остановился");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let has_ban = || {
+        let c: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        c["disabled_modules"] == json!(["exec"])
+    };
+    lose_program();
+    let c = run_installer(&i, &file, &by_invite(&server), "");
+    let (mut p, hello) = server.accept();
     assert_eq!((p.key, hello.enroll_token), (key, None));
+    assert!(hello.temporary && !hello.pair);
+    accepted(&mut p);
+    let (_agent, hello) = server.welcome();
+    assert_eq!((_agent.key, hello.temporary), (key, false));
     let (ok, text) = output(c);
-    assert!(ok && !text.contains(INVITE), "{text}");
-    assert!(fs::read(i.place.exe()).unwrap() == original);
+    assert!(ok && text.contains("Восстанавливаю") && has_ban());
+
+    // Машина отозвана. Без согласия ничего не меняется, с согласием новый ключ и те же запреты.
+    lose_program();
+    for (answers, again) in [("н\n", false), ("д\nд\n", true)] {
+        let c = run_installer(&i, &file, &by_invite(&server), answers);
+        let (mut p, _) = server.accept();
+        assert_eq!(p.key, key);
+        p.reject("revoked", 0);
+        if !again {
+            let (ok, text) = output(c);
+            assert!(ok && text.contains("Владелец отключил") && text.contains("Ничего"));
+            assert!(!i.place.exe().exists());
+            continue;
+        }
+        let (mut p, hello) = server.accept();
+        assert_eq!(hello.enroll_token.as_deref(), Some(INVITE));
+        assert_ne!(p.key, key);
+        accepted(&mut p);
+        let new = p.key;
+        let (agent, hello) = server.welcome();
+        assert_eq!((agent.key, hello.enroll_token), (new, None));
+        let (ok, text) = output(c);
+        assert!(ok && has_ban());
+        // Файл с приглашением на встроенном диске удаляется после «да».
+        if text.contains("Удалить файл") {
+            let until = Instant::now() + Duration::from_secs(15);
+            while file.exists() {
+                assert!(Instant::now() < until, "файл остался");
+                thread::sleep(Duration::from_millis(100));
+            }
+            println!("файл с приглашением удалён");
+        }
+    }
     for root in [&i.place.program, &i.place.data] {
         for f in fs::read_dir(root).unwrap() {
             // Файл блокировки Windows читать не даёт, но он и пуст.
@@ -453,10 +514,23 @@ fn single_file_installer() {
             assert!(!bytes.windows(INVITE.len()).any(|w| w == INVITE.as_bytes()));
         }
     }
+
+    let (ok, text) = output(run_installer(&i, &file, &by_code(&server), "д\n"));
+    assert!(ok && text.contains("удалено"));
+    i.assert_gone();
+
+    // Без кода на чистый компьютер.
+    let server = Server::new();
+    let c = run_installer(&i, &file, &by_invite(&server), first);
+    let (p, hello) = server.welcome();
+    assert_eq!(hello.enroll_token.as_deref(), Some(INVITE));
+    let key = p.key;
+    let (p, hello) = server.welcome();
+    assert_eq!((p.key, hello.enroll_token), (key, None));
+    assert!(output(c).0 && file.exists());
     drop(p);
     i.call("-uninstall", &[]);
     i.assert_gone();
-    println!("без кода: приглашения на диске нет, удалено чисто");
 }
 
 /// Чужую службу с занятым именем установка не трогает.

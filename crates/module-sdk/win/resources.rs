@@ -104,6 +104,12 @@ fn app_manifest(utf8: bool) -> String {
     } else {
         ""
     };
+    // Библиотеки из таблицы импорта система загружает до `main` и сначала ищет рядом с программой:
+    // подброшенная в «Загрузки» сработала бы с правами администратора.
+    let dlls: String = include_str!("dlls.txt")
+        .lines()
+        .map(|n| format!("\n  <file name=\"{n}\" loadFrom=\"%SystemRoot%\\system32\\{n}\"/>"))
+        .collect();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -118,7 +124,7 @@ fn app_manifest(utf8: bool) -> String {
     <application>
       <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
     </application>
-  </compatibility>{code_page}
+  </compatibility>{code_page}{dlls}
 </assembly>
 "#
     )

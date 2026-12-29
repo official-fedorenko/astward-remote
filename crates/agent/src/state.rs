@@ -65,6 +65,12 @@ pub struct Status {
     pub since: u64,
 }
 
+/// Машина, от которой остались ключ и настройки.
+pub struct Known {
+    pub key: [u8; 32],
+    pub config: Config,
+}
+
 /// Каталог данных агента.
 #[derive(Clone)]
 pub struct Data {
@@ -178,6 +184,14 @@ impl Data {
             Err(e) if e.kind() == io::ErrorKind::NotFound => self.new_key(),
             Err(e) => Err(e),
         }
+    }
+
+    /// Целые ключ и адреса сервера. Ничего не создаёт.
+    pub fn known(&self) -> Option<Known> {
+        let key = endpoint::decode_key(&read_small(&self.dir.join(KEY)).ok()?)?;
+        let config = self.config().ok()?;
+        endpoint::check(&config.endpoints).ok()?;
+        Some(Known { key, config })
     }
 
     fn new_key(&self) -> io::Result<[u8; 32]> {
