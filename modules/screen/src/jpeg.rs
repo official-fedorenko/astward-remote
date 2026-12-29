@@ -136,8 +136,34 @@ fn write(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    pub fn decode(jpeg: &[u8]) -> Image {
+        use windows::Win32::Graphics::Imaging::*;
+        FACTORY.with(|f| {
+            // SAFETY: COM-вызовы, размеры буферов верные.
+            unsafe {
+                let f = f.as_ref().unwrap();
+                let stream = f.CreateStream().unwrap();
+                stream.InitializeFromMemory(jpeg).unwrap();
+                let all = WICDecodeMetadataCacheOnDemand;
+                let d = f.CreateDecoderFromStream(&stream, std::ptr::null(), all);
+                let frame = d.unwrap().GetFrame(0).unwrap();
+                let bgra = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame).unwrap();
+                let (mut width, mut height) = (0, 0);
+                bgra.GetSize(&mut width, &mut height).unwrap();
+                let mut out = vec![0; (width * height * 4) as usize];
+                bgra.CopyPixels(std::ptr::null(), width * 4, &mut out)
+                    .unwrap();
+                Image {
+                    width,
+                    height,
+                    bgra: out,
+                }
+            }
+        })
+    }
 
     fn image() -> Image {
         let line = |y: u32| (0..64u32).flat_map(move |x| [(x * 4) as u8, (y * 4) as u8, 128, 0]);

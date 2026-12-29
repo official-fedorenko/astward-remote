@@ -10,6 +10,8 @@ const MAX_TEXT: usize = 4096;
 pub const MAX_OUT: usize = 2 * 1024 * 1024;
 
 pub const WHOLE: u8 = 1;
+/// За `frame` идёт `video`, а не плитки.
+pub const VIDEO: u8 = 2;
 /// Курсор на другом мониторе.
 pub const ELSEWHERE: (u16, u16) = (u16::MAX, u16::MAX);
 
@@ -43,6 +45,8 @@ pub enum Record {
         max_side: u32,
     },
     Pause(bool),
+    /// Нужен ключевой кадр; `false`: видео не показывается.
+    Video(bool),
 }
 
 /// Собирает записи из кусков любой длины.
@@ -121,6 +125,7 @@ fn read(kind: u8, body: &[u8]) -> Option<Record> {
             max_side: Some(u32::from(b.u16()?)).filter(|&m| side_ok(m.into()))?,
         },
         9 => Record::Pause(b.flag()?),
+        10 => Record::Video(b.flag()?),
         _ => return None,
     };
     b.0.is_empty().then_some(record)
@@ -194,6 +199,25 @@ pub fn tile(number: u32, r: Rect, jpeg: &[u8]) -> Vec<u8> {
     record(3, &[&number.to_le_bytes(), place.as_flattened(), jpeg])
 }
 
+/// Областей не больше, чем помещается в u16: см. `video::areas`.
+pub fn video(number: u32, key: bool, areas: &[Rect], h264: &[u8]) -> Vec<u8> {
+    let places = areas
+        .iter()
+        .flat_map(|r| [r.x as u32, r.y as u32, r.width, r.height].map(short))
+        .collect::<Vec<_>>();
+    let count = short(areas.len() as u32);
+    record(
+        4,
+        &[
+            &number.to_le_bytes(),
+            &[key.into()],
+            &count,
+            places.as_flattened(),
+            h264,
+        ],
+    )
+}
+
 pub fn cursor_shape(size: (u32, u32), hot: (u32, u32), rgba: &[u8]) -> Vec<u8> {
     let head = [size.0, size.1, hot.0, hot.1].map(short);
     record(5, &[head.as_flattened(), rgba])
@@ -222,6 +246,7 @@ mod tests {
         b.extend([1, 0, 0, 0, 7]);
         b.extend([4, 0, 0, 0, 8, 2, 0x80, 0x07]);
         b.extend([2, 0, 0, 0, 9, 1]);
+        b.extend([2, 0, 0, 0, 10, 1, 2, 0, 0, 0, 10, 0]);
         let all = vec![
             Record::Ack(7),
             Record::Move { x: 1, y: 65535 },
@@ -248,6 +273,8 @@ mod tests {
                 max_side: 1920,
             },
             Record::Pause(true),
+            Record::Video(true),
+            Record::Video(false),
         ];
         (b, all)
     }
@@ -282,6 +309,8 @@ mod tests {
             &[1, 0x40, 0, 0],
             &[255, 255, 255, 255],
             &[1, 0, 0, 0, 10],
+            &[2, 0, 0, 0, 10, 2],
+            &[1, 0, 0, 0, 11],
             &[4, 0, 0, 0, 1, 7, 0, 0],
             &[6, 0, 0, 0, 1, 7, 0, 0, 0, 0],
             &[7, 0, 0, 0, 3, 0, 1, 2, 0, 3, 0],
@@ -321,6 +350,15 @@ mod tests {
             tile(1, r, b"JJ"),
             [15, 0, 0, 0, 3, 1, 0, 0, 0, 64, 0, 0, 1, 32, 0, 8, 0, b'J', b'J']
         );
+        let areas = [r, Rect { x: 0, ..r }];
+        assert_eq!(
+            video(7, true, &areas, b"HH"),
+            [
+                26, 0, 0, 0, 4, 7, 0, 0, 0, 1, 2, 0, 64, 0, 0, 1, 32, 0, 8, 0, 0, 0, 0, 1, 32, 0,
+                8, 0, b'H', b'H'
+            ]
+        );
+        assert_eq!(video(7, false, &[], b"")[4..], [4, 7, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
             cursor_shape((1, 1), (0, 0), &[1, 2, 3, 4])[..5],
             [13, 0, 0, 0, 5]

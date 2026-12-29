@@ -6,10 +6,12 @@
 
 #[cfg(windows)]
 mod assist;
+mod avc;
 #[cfg(windows)]
 mod badge;
 #[cfg(windows)]
 mod capture;
+mod convert;
 #[cfg(windows)]
 mod cursor;
 #[cfg(windows)]
@@ -21,6 +23,8 @@ mod flow;
 mod gdi;
 mod geometry;
 #[cfg(windows)]
+mod h264;
+#[cfg(windows)]
 mod input;
 #[cfg(windows)]
 mod jpeg;
@@ -30,6 +34,7 @@ mod live;
 mod steps;
 mod tiles;
 mod types;
+mod video;
 mod wire;
 
 use homectl_module_sdk::{run, Done, Fail, Inputs, Out, Task};

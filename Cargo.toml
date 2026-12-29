@@ -20,6 +20,10 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# Перевод картинки для кодера видео при "z" вчетверо медленнее.
+[profile.release.package.screen]
+opt-level = 3
+
 # Без оптимизации argon2 тянет секунды в каждом тесте.
 [profile.dev.package.argon2]
 opt-level = 3
