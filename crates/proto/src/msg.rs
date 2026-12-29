@@ -19,6 +19,7 @@ control! {
     Hello(Hello) = "hello",
     Welcome(Welcome) = "welcome",
     Reject(Reject) = "reject",
+    Pair(Pair) = "pair",
     Attach(Attach) = "attach",
     Error(ErrorMsg) = "error",
     Modules(Modules) = "modules",
@@ -82,6 +83,16 @@ pub struct Hello {
     pub meta: BTreeMap<String, String>,
     #[serde(default)]
     pub enroll_token: Option<String>,
+    /// Машина просит владельца подключить её кнопкой в панели.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pair: bool,
+}
+
+/// Ответ на `hello` с `pair`: заявка ждёт владельца, код показать на экране.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pair {
+    pub code: String,
+    pub expires_in_s: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

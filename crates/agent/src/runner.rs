@@ -365,6 +365,7 @@ impl Agent {
             modules: self.registry.infos(),
             meta: sysinfo::meta(self.data.config_sha256()),
             enroll_token: self.config.enroll_token.clone(),
+            pair: false,
         }
     }
 

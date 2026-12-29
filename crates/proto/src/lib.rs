@@ -2,6 +2,7 @@
 
 pub mod frame;
 pub mod msg;
+pub mod setup;
 pub mod traits;
 
 pub use frame::{Frame, FrameError};
