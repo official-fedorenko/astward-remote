@@ -242,6 +242,12 @@ impl Video {
 
     /// Отпускает кодер; потом он создастся снова.
     pub fn close(&mut self) {
+        // Успел создаться, но не понадобился: это не неудача.
+        if let State::Starting(worker, _) = &self.state {
+            if let Ok(Some(Ok(_))) = worker.started.try_recv() {
+                (self.tries, self.hangs) = (0, 0);
+            }
+        }
         if !self.over() {
             self.state = State::Idle;
         }
@@ -652,6 +658,18 @@ pub mod tests {
             v.close();
         }
         assert_eq!(v.offer(Instant::now(), 1), Offer::Over);
+    }
+
+    /// Кодер исправен, но каждый раз не успевает понадобиться.
+    #[test]
+    fn unused_good_coder_is_not_a_failure() {
+        let _one = plan(&[Act::Good]);
+        let mut v = Video::new(open, 63, 40).unwrap();
+        for _ in 0..TRIES + 2 {
+            assert_eq!(v.offer(Instant::now(), 1), Offer::Wait);
+            std::thread::sleep(Duration::from_millis(50));
+            v.close();
+        }
     }
 
     #[test]
