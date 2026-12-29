@@ -7,7 +7,7 @@ use crate::{
     modules::{After, Registry},
     runner::Stopper,
     transfer::{Ask, Part, Transfers},
-    update::{rules, Updater},
+    update::{rules, Report, Updater},
 };
 use homectl_proto::{
     frame::{AGENT_ID_BASE, STREAM_RESULT, STREAM_STDIN},
@@ -122,6 +122,11 @@ pub struct Work<'a> {
 
 struct Run<'a> {
     link: Link,
+    /// Номер последнего своего ping.
+    seq: u64,
+    /// Отправленные итоги обновления и ping, ответ на который их подтвердит.
+    reported: Vec<Report>,
+    confirm: Option<u64>,
     work: Work<'a>,
     tasks: HashMap<u64, Active>,
     incoming: HashMap<u64, Incoming>,
@@ -133,6 +138,9 @@ pub fn run(link: Link, work: Work<'_>, stop: &Stopper) -> io::Result<()> {
     let (tx, rx) = sync_channel(QUEUE);
     let mut run = Run {
         link,
+        seq: 0,
+        reported: Vec::new(),
+        confirm: None,
         work,
         tasks: HashMap::new(),
         incoming: HashMap::new(),
@@ -152,7 +160,6 @@ impl Run<'_> {
             None => heartbeat(),
         };
         let mut ping_at = Instant::now() + heartbeat();
-        let mut seq = 0;
         let mut leave_at = None;
         let mut quiet_since = Instant::now();
         while !stop.is_set() {
@@ -179,9 +186,9 @@ impl Run<'_> {
             } else if now >= quiet_since + rules().linger {
                 return Ok(());
             }
-            if now >= ping_at {
-                seq += 1;
-                self.link.control(&Control::Ping(Seq { seq }))?;
+            if now >= ping_at || self.confirm.is_some_and(|c| c > self.seq) {
+                self.seq += 1;
+                self.link.control(&Control::Ping(Seq { seq: self.seq }))?;
                 ping_at = now + heartbeat();
             }
             let dead_at = last_rx + Duration::from_secs(DEAD_AFTER_S);
@@ -290,7 +297,13 @@ impl Run<'_> {
                 }
             }
             Control::Ping(s) => return self.link.control(&Control::Pong(s)),
-            Control::Pong(_) => {
+            Control::Pong(Seq { seq }) => {
+                if self.confirm.is_some_and(|c| seq >= c) {
+                    self.confirm = None;
+                    if let Some(u) = self.work.updater {
+                        u.delivered(&std::mem::take(&mut self.reported));
+                    }
+                }
                 if let Some(f) = self.work.on_link {
                     f("pong");
                 }
@@ -435,7 +448,18 @@ impl Run<'_> {
                     None => Ok(()),
                 }
             }
-            Ask::Error { code, reference } => self.link.error(code, &reference),
+            Ask::Reports => {
+                let list = self.work.updater.map_or(Vec::new(), |u| u.unsent());
+                for r in &list {
+                    self.link.error(&r.code, &r.reference)?;
+                }
+                if !list.is_empty() {
+                    self.reported.extend(list);
+                    // Ответ на ping после них покажет, что они дошли.
+                    self.confirm = Some(self.seq + 1);
+                }
+                Ok(())
+            }
             // Старый сервер ждёт только обновления.
             Ask::Modules if !self.work.full => Ok(()),
             Ask::Modules => {

@@ -37,7 +37,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{sync_channel, Receiver, RecvTimeoutError},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -56,6 +56,8 @@ const PONGS: u32 = 2;
 /// Слов за один проход: болтливая программа не должна заслонить сроки.
 const MAX_WORDS: usize = 64;
 const WORDS: [&str; 4] = ["online", "pong", "offline", "uninstall"];
+/// Недоставленных итогов в памяти.
+const MAX_REPORTS: usize = 8;
 const PROTO: &str = "proto 1";
 
 /// Правила обновления. Меняет их только тестовая программа, `examples/testagent.rs`.
@@ -126,9 +128,19 @@ pub struct Journal {
     /// Принята, но обычным запуском с сервером ещё не связалась. Прежняя лежит в `<bin>.old`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh: Option<Trial>,
+    /// Итог, который сервер ещё не получил.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Report>,
     /// Засчитанные неудачи по SHA-256.
     #[serde(default)]
     pub failures: BTreeMap<String, Failure>,
+}
+
+/// Сообщение `error` серверу.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub code: String,
+    pub reference: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,6 +190,24 @@ impl Journal {
         f.count
     }
 
+    /// Засчитывает возврат и готовит сообщение серверу.
+    fn settle(&mut self) {
+        let mut report = |code: &str, reference| {
+            self.report = Some(Report {
+                code: code.into(),
+                reference,
+            });
+        };
+        if let Some(why) = self.dropped.take() {
+            report("update_refused", why);
+        }
+        if let Some(b) = self.returned.take() {
+            report("update_failed", b.version.clone());
+            log!("версия {} не прошла испытание", b.version);
+            self.count(b);
+        }
+    }
+
     /// Файлы уже заменены.
     fn accept(&mut self, t: Trial, place: &Place) {
         self.trial = None;
@@ -214,6 +244,8 @@ pub struct Updater {
     busy: AtomicBool,
     /// Журнал пишут поток соединения и поток загрузки.
     journal: Mutex<()>,
+    /// Итоги и отправлены ли они в нынешнее соединение.
+    outbox: Mutex<Vec<(Report, bool)>>,
 }
 
 impl Updater {
@@ -225,6 +257,7 @@ impl Updater {
             leaver,
             busy: AtomicBool::new(false),
             journal: Mutex::default(),
+            outbox: Mutex::default(),
         }
     }
 
@@ -240,39 +273,84 @@ impl Updater {
         Ok(r)
     }
 
-    fn report(&self, code: &'static str, reference: impl Into<String>) {
-        self.transfers.ask(Ask::Error {
-            code,
+    fn outbox(&self) -> MutexGuard<'_, Vec<(Report, bool)>> {
+        self.outbox.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn report(&self, code: &str, reference: impl Into<String>) {
+        self.post(Report {
+            code: code.into(),
             reference: reference.into(),
         });
+        self.transfers.ask(Ask::Reports);
+    }
+
+    fn post(&self, r: Report) {
+        let mut out = self.outbox();
+        if !out.iter().any(|(have, is_sent)| *have == r && !is_sent) {
+            if out.len() >= MAX_REPORTS {
+                out.remove(0);
+            }
+            out.push((r, false));
+        }
+    }
+
+    /// Что ещё не отправлено в это соединение.
+    pub fn unsent(&self) -> Vec<Report> {
+        let mut out = self.outbox();
+        let new = out.iter_mut().filter(|(_, is_sent)| !is_sent);
+        new.map(|(r, is_sent)| {
+            *is_sent = true;
+            r.clone()
+        })
+        .collect()
+    }
+
+    /// Сервер ответил на отправленное после этих сообщений, значит, получил и их.
+    pub fn delivered(&self, list: &[Report]) {
+        self.outbox().retain(|(r, _)| !list.contains(r));
+        if self
+            .data
+            .journal()
+            .report
+            .is_some_and(|r| list.contains(&r))
+        {
+            if let Err(e) = self.edit(|j| j.report = None) {
+                log!("update.json не записан: {e}");
+            }
+        }
     }
 
     /// Сервер ответил этой программе: `welcome` или отказом.
     pub fn settle(&self, welcome: bool) {
         let j = self.data.journal();
-        if j.fresh.is_some() && welcome {
+        let done = j.fresh.is_some() && welcome;
+        if done {
             let _ = retry(|| fs::remove_file(self.place.old_exe()));
         }
-        let done = j.fresh.is_some() && welcome;
-        if !done && j.returned.is_none() && j.dropped.is_none() {
-            return;
-        }
-        let edited = self.edit(|j| {
-            if welcome {
-                j.fresh = None;
+        if done || j.returned.is_some() || j.dropped.is_some() {
+            let edited = self.edit(|j| {
+                if welcome {
+                    j.fresh = None;
+                }
+                j.settle();
+            });
+            if let Err(e) = edited {
+                log!("update.json не записан: {e}");
             }
-            j.dropped = None;
-            j.returned.take().map(|b| j.count(b));
-        });
-        if let Err(e) = edited {
-            log!("update.json не записан: {e}");
         }
-        if let Some(b) = j.returned {
-            log!("версия {} не прошла испытание", b.version);
-            self.report("update_failed", b.version);
+        // Итог берётся из прочитанного: на полном диске он в файл не попал.
+        let mut j = j;
+        j.settle();
+        // Прошлое соединение могло оборваться раньше, чем итоги дошли.
+        for (_, is_sent) in self.outbox().iter_mut() {
+            *is_sent = false;
         }
-        if let Some(why) = j.dropped {
-            self.report("update_refused", why);
+        if let Some(r) = j.report {
+            self.post(r);
+        }
+        if !self.outbox().is_empty() {
+            self.transfers.ask(Ask::Reports);
         }
     }
 

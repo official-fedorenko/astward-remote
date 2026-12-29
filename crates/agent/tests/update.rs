@@ -302,6 +302,49 @@ fn program_that_keeps_losing_the_connection_is_returned() {
     assert_eq!(h.journal().returned, Some(build(&bytes)));
 }
 
+/// Итог дошёл, только если сервер ответил на отправленное после него.
+#[test]
+fn failure_is_reported_until_the_server_gets_it() {
+    let failed = ("update_failed".to_owned(), NEW.to_owned());
+    let bytes = new_version(json!({"trial": "crash"}));
+    let mut h = Host::staged(json!({}), &bytes, 0);
+    // Обрыв сразу после welcome.
+    h.welcome(OLD).drop_connection();
+    let mut p = h.welcome(OLD);
+    assert_eq!(error(&mut p), failed);
+    // Ответа на ping не было, а агента перезапустили.
+    let mut old = h.process.take().unwrap();
+    old.kill().unwrap();
+    old.wait().unwrap();
+    h.start();
+    let mut p = h.welcome(OLD);
+    assert_eq!(error(&mut p), failed);
+    h.until_on(&mut p, "подтверждение", || {
+        h.journal().report.is_none()
+    });
+    p.drop_connection();
+    h.welcome(OLD)
+        .assert_silent_but_credit(Duration::from_millis(500));
+    assert_eq!(h.journal().failures[&sha256_hex(&bytes)].count, 1);
+}
+
+#[test]
+fn broken_download_is_reported_after_reconnect() {
+    let mut h = Host::new(json!({}));
+    h.start();
+    let mut p = h.welcome(OLD);
+    let bytes = vec![5; 100_000];
+    p.send(Control::UpdateOffer(offer(NEW, &bytes)));
+    let id = p.update_get().id;
+    p.file(id, &bytes[..30_000]);
+    p.drop_connection();
+    for _ in 0..2 {
+        let mut p = h.welcome(OLD);
+        assert_eq!(error(&mut p), refused("download"));
+        p.drop_connection();
+    }
+}
+
 /// Посторонний вывод не заслоняет сроки.
 #[test]
 fn noisy_program_is_returned_in_time() {
