@@ -530,6 +530,9 @@ pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<End> {
                 // пойдёт: испытание закончено или считает запуски, а команда уже выполнена.
                 Err(e) => {
                     log!("удаление отменено: {e}");
+                    if stopper.is_set() {
+                        return Ok(End::Stopped);
+                    }
                     return Ok(End::Restart);
                 }
             }
