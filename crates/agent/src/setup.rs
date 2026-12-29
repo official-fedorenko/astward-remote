@@ -207,6 +207,27 @@ pub(crate) fn install_machine(
     Ok(())
 }
 
+/// Неизвестно: считается, что работает, и трогать её незачем.
+pub(crate) fn is_working(place: &Place) -> bool {
+    let data = Data::peek(&place.data, &place.program);
+    // Данные службы видит только администратор.
+    data.is_running()
+        .unwrap_or_else(|_| !place.service || service::is_active(place))
+}
+
+/// Запускает стоящую программу. `true`: она уже на связи.
+pub(crate) fn wake(place: &Place) -> io::Result<bool> {
+    refuse_foreign(place)?;
+    let data = Data::peek(&place.data, &place.program);
+    data.forget_status();
+    service::start(place)?;
+    let status = first_contact(&data);
+    if !data.is_running()? {
+        return Err(io::Error::other("программа сразу закрылась"));
+    }
+    Ok(status.is_some_and(|s| s.state == "online"))
+}
+
 /// `ask` запрашивает строку подключения, если без неё не обойтись.
 pub fn install(o: &Options, ask: impl FnOnce() -> io::Result<String>) -> io::Result<()> {
     let (place, old) = prepare(o)?;

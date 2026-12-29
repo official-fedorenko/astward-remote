@@ -447,6 +447,41 @@ fn single_file_installer() {
     server.assert_nobody();
     assert!(fs::read(&config).unwrap() == before);
 
+    // Стоит, но не работает: сначала запускается, удаление предлагают потом.
+    let halt = || {
+        homectl_agent::service::stop(&i.place).unwrap();
+        let data = homectl_agent::state::Data::peek(&i.place.data, &i.place.program);
+        let until = Instant::now() + Duration::from_secs(20);
+        while data.is_running().unwrap() {
+            assert!(Instant::now() < until, "агент не остановился");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    halt();
+    let c = run_installer(&i, &file, &by_invite(&server), "н\n");
+    let (_agent, hello) = server.welcome();
+    assert_eq!((_agent.key, hello.enroll_token), (key, None));
+    let (ok, text) = output(c);
+    assert!(ok && text.contains("снова работает, компьютер на связи"));
+    assert!(text.find("снова работает") < text.find("Удалить программу"));
+    assert!(fs::read(&config).unwrap() == before);
+
+    // Не запускается совсем: об этом сказано, ключ и настройки целы.
+    halt();
+    let retry_write = |bytes: &[u8]| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while fs::write(i.place.exe(), bytes).is_err() {
+            assert!(Instant::now() < until, "программа занята");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    retry_write(b"junk");
+    let (ok, text) = output(run_installer(&i, &file, &by_invite(&server), "н\n"));
+    assert!(ok && text.contains("Запустить не удалось") && text.contains("Ничего не изменено"));
+    assert!(fs::read(&config).unwrap() == before);
+    homectl_agent::service::stop(&i.place).unwrap();
+    retry_write(&original);
+
     // Программу удалил антивирус: прежний ключ, местные запреты целы.
     let mut c: Value = serde_json::from_slice(&before).unwrap();
     c["disabled_modules"] = json!(["exec"]);
@@ -474,6 +509,33 @@ fn single_file_installer() {
     assert_eq!((_agent.key, hello.temporary), (key, false));
     let (ok, text) = output(c);
     assert!(ok && text.contains("Восстанавливаю") && has_ban());
+
+    // Первый запуск службы не удался: вторая попытка доводит установку до конца.
+    #[cfg(unix)]
+    if !privileged() {
+        lose_program();
+        let home = std::env::var("XDG_CONFIG_HOME")
+            .unwrap_or_else(|_| std::env::var("HOME").unwrap() + "/.config");
+        let extra = PathBuf::from(home).join(format!("systemd/user/{}.service.d", i.name));
+        let flag = dir.0.join("tried");
+        fs::create_dir_all(&extra).unwrap();
+        let flag = flag.display();
+        fs::write(
+            extra.join("fail.conf"),
+            format!("[Service]\nRestart=no\nExecStartPre=/bin/sh -c 'test -e {flag} || {{ touch {flag}; exit 1; }}'\n"),
+        )
+        .unwrap();
+        let c = run_installer(&i, &file, &by_invite(&server), "д\nн\n");
+        let (mut p, _) = server.accept();
+        assert_eq!(p.key, key);
+        accepted(&mut p);
+        let r = server.welcome();
+        fs::remove_dir_all(&extra).unwrap();
+        assert_eq!((r.0.key, r.1.temporary), (key, false));
+        let (ok, text) = output(c);
+        assert!(ok && text.contains("Не удалось установить") && has_ban());
+        assert!(text.contains("Готово") && !text.contains("уже стоит"));
+    }
 
     // Машина отозвана. Без согласия ничего не меняется, с согласием новый ключ и те же запреты.
     lose_program();

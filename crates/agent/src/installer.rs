@@ -85,6 +85,9 @@ pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
         return Ok(End::Done);
     }
     if let Some(p) = o.installed()? {
+        if !s.remove && !setup::is_working(&p) && wake(s, &p, ui) {
+            return Ok(End::HandedOver);
+        }
         return offer_removal(s, &p, ui);
     }
     if s.remove {
@@ -133,14 +136,19 @@ pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
             Plan::New(m)
         }
     };
+    let mut tried = false;
     loop {
-        // Пока владелец сверял код, агента могли поставить из другого окна.
+        // Пока владелец сверял код, агента могли поставить из другого окна. Своя неудачная
+        // попытка тоже могла оставить программу: её надо довести до конца.
         if let Some(p) = o.installed()? {
-            describe(&p, ui);
-            return Ok(End::Done);
+            if !(tried && o.has_key(p.service, plan.key())?) {
+                describe(&p, ui);
+                return Ok(End::Done);
+            }
         }
+        tried = true;
         let identity = match &plan {
-            Plan::Keep => Identity::Keep,
+            Plan::Keep(_) => Identity::Keep,
             Plan::New(m) | Plan::Moved(m) => Identity::Accepted(m),
         };
         let Err(e) = setup::install_machine(o, identity, s.own, ui) else {
@@ -148,7 +156,12 @@ pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
         };
         ui.say(&format!("Не удалось установить: {e}"));
         if !ui.confirm("Попробовать ещё раз?") {
+            let left = matches!(o.installed(), Ok(Some(_)));
             return Err(io::Error::other(match plan {
+                _ if left => {
+                    "программа установлена, но не работает; чтобы попробовать позже, \
+                     запустите этот файл ещё раз"
+                }
                 Plan::New(_) => {
                     "программа не установлена; лишнюю запись об этом компьютере удалите в панели"
                 }
@@ -160,6 +173,31 @@ pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
         offer_delete(s.own, ui);
     }
     Ok(End::Done)
+}
+
+/// Программа стоит, но не работает: удаление стёрло бы её ключ и запреты, поэтому сначала запуск.
+/// `true`: этим занялось новое окно с правами администратора.
+fn wake(s: &Start, p: &Place, ui: &mut dyn Ui) -> bool {
+    ui.say("Программа уже стоит, но не работает.");
+    let privileged = sysinfo::privileged();
+    if p.service && !privileged {
+        return ask_rights(s, false, ui);
+    }
+    if !p.service && privileged {
+        // Агент пользователя получил бы права администратора.
+        ui.say("Чтобы запустить её, откройте этот файл без прав администратора.\n");
+        return false;
+    }
+    ui.say("Запускаю её...");
+    match setup::wake(p) {
+        Ok(true) => ui.say("Программа снова работает, компьютер на связи.\n"),
+        Ok(false) => ui
+            .say("Программа снова работает, но связи с сервером пока нет. Она подключится сама.\n"),
+        Err(e) => ui.say(&format!(
+            "Запустить не удалось: {e}\nПри удалении сотрутся и её ключ, и настройки.\n"
+        )),
+    }
+    false
 }
 
 /// Этим файлом вор подключил бы украденный компьютер заново.
@@ -178,10 +216,19 @@ fn offer_delete(own: &Own, ui: &mut dyn Ui) {
 
 enum Plan {
     /// Прежний ключ и прежние адреса.
-    Keep,
+    Keep([u8; 32]),
     /// Прежний ключ, адреса из файла: по прежним сервер не ответил.
     Moved(Machine),
     New(Machine),
+}
+
+impl Plan {
+    fn key(&self) -> &[u8; 32] {
+        match self {
+            Self::Keep(key) => key,
+            Self::Moved(m) | Self::New(m) => &m.key,
+        }
+    }
 }
 
 /// Ключ и настройки целы, а программы нет. `None`: прежний ключ больше не годится.
@@ -224,11 +271,11 @@ fn revive(old: &Known, fresh: &[Endpoint], ui: &mut dyn Ui) -> io::Result<Option
                 endpoints: fresh.into(),
             })),
             // Остальные отказы временные, с ними разберётся сам агент.
-            _ => Some(Plan::Keep),
+            _ => Some(Plan::Keep(old.key)),
         });
     }
     ui.say("Сервер сейчас не отвечает, программа подключится позже сама.");
-    Ok(Some(Plan::Keep))
+    Ok(Some(Plan::Keep(old.key)))
 }
 
 fn check(setup: &Setup) -> io::Result<Vec<Endpoint>> {
@@ -542,13 +589,16 @@ impl Options {
         self.is_under(&dir).then_some(user)
     }
 
-    /// Стоит ли программа в каталоге пользователя.
+    /// Стоит ли программа в каталоге пользователя. Запись без программы это обломки.
     fn is_under(&self, dir: &Path) -> bool {
         let name = self.service_name.as_deref();
-        let file = dir
-            .join(name.unwrap_or(crate::place::DEFAULT_NAME))
-            .join("install.json");
-        file.exists()
+        let dir = dir.join(name.unwrap_or(crate::place::DEFAULT_NAME));
+        crate::place::program_in(&dir).is_some_and(|exe| exe.is_file())
+    }
+
+    /// Ставилась ли эта установка с таким ключом.
+    fn has_key(&self, service: bool, key: &[u8; 32]) -> io::Result<bool> {
+        Ok(self.broken(service)?.is_some_and(|k| k.key == *key))
     }
 
     /// Готовая установка для системы или для этого пользователя.
@@ -589,11 +639,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("homectl-other-{}", std::process::id()));
         let o = Options::default();
         assert!(!o.is_under(&dir));
-        std::fs::create_dir_all(dir.join("homectl")).unwrap();
-        std::fs::write(dir.join("homectl").join("install.json"), "").unwrap();
+        let program = dir.join("homectl");
+        std::fs::create_dir_all(&program).unwrap();
+        let place = Place {
+            service: false,
+            name: "homectl".into(),
+            bin: "node".into(),
+            program: program.clone(),
+            data: program,
+        };
+        place.save().unwrap();
+        // Обломки прежней установки ставить не мешают.
+        let debris = o.is_under(&dir);
+        std::fs::write(place.exe(), "").unwrap();
         let found = o.is_under(&dir);
+        std::fs::write(place.file(), r#"{"service":false,"bin_name":"../x"}"#).unwrap();
+        let planted = o.is_under(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(found);
+        assert!(!debris && found && !planted);
         // Свой SID это не другой пользователь, а подложенный текст никуда не ведёт.
         #[cfg(windows)]
         for sid in [crate::win::my_sid().unwrap().as_str(), r"S-1-5\..\..", ""] {

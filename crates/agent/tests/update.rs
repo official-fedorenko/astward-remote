@@ -358,8 +358,8 @@ fn noisy_program_is_returned_in_time() {
 /// Процесс жив и соединение открыто, но агент уже ничего не делает.
 #[test]
 fn program_that_freezes_after_welcome_is_returned() {
-    let bytes = new_version(json!({"trial": "freeze", "after": 1500}));
-    let tail = json!({"probation": 4000, "silence": 2000});
+    let bytes = new_version(json!({"trial": "freeze", "after": 4000}));
+    let tail = json!({"probation": 8000, "silence": 2000});
     let h = Host::staged(tail, &bytes, 0);
     let p = h.welcome(NEW);
     assert_closed(p);

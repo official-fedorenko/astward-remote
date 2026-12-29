@@ -194,6 +194,17 @@ impl Place {
     }
 }
 
+/// Программа чужой установки. Каталог недоверенный: только узнать, есть ли она.
+pub fn program_in(program: &Path) -> Option<PathBuf> {
+    let file = program.join(FILE);
+    if !file.is_file() {
+        return None;
+    }
+    let s: Saved = serde_json::from_str(&read_small(&file).ok()?).ok()?;
+    check_name(&s.bin_name).ok()?;
+    Some(program.join(format!("{}{}", s.bin_name, env::consts::EXE_SUFFIX)))
+}
+
 pub fn same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }

@@ -160,6 +160,11 @@ pub fn state(place: &Place) -> String {
     get("ActiveState").unwrap_or_else(|e| e.to_string())
 }
 
+/// Не остановлена ли служба. Неизвестно: `true`.
+pub fn is_active(place: &Place) -> bool {
+    !matches!(state(place).as_str(), "inactive" | "failed")
+}
+
 pub fn hint(place: &Place) -> Option<String> {
     let user = env::var("USER").ok()?;
     let lingers = Path::new("/var/lib/systemd/linger").join(&user).exists();

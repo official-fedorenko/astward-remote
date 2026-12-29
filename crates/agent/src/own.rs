@@ -173,10 +173,53 @@ mod imp {
         // Права здесь могут быть администратора, а каталог чужой. Рабочий каталог скрипта не
         // переименовать, а `?` в конце имени не даёт `del` зайти в каталог или ссылку на него,
         // которыми подменили бы файл. Полчаса: окно могут закрыть не сразу.
-        let script = "for /L %i in (1,1,1800) do @(del /F /Q \"%HC_EXE%?\" & \
+        // Переменная цикла `%?`: другую букву нашли бы и в имени файла (`100%installer.exe`).
+        if has_twin(dir, &name.to_string_lossy())? {
+            return Err(io::Error::other("рядом лежит файл с почти таким же именем"));
+        }
+        let script = "for /L %? in (1,1,1800) do @(del /F /Q \"%HC_EXE%?\" & \
                       (if exist \"%HC_EXE%\\\" exit 1) & if not exist \"%HC_EXE%\" exit 0) & \
                       \"%HC_PING%\" -n 2 127.0.0.1";
         crate::service::cmd_later(script, dir, &[("HC_EXE", name.into())])
+    }
+
+    /// `?` захватил бы и имя, которое длиннее ровно на один знак, а `%` перед ним стал бы
+    /// переменной цикла.
+    fn has_twin(dir: &Path, name: &str) -> io::Result<bool> {
+        let name = name.to_lowercase();
+        let mut found = name.ends_with('%');
+        for f in std::fs::read_dir(dir)? {
+            let other = f?.file_name().to_string_lossy().to_lowercase();
+            let rest = other.strip_prefix(&name);
+            found |= rest.is_some_and(|r| r.encode_utf16().count() == 1);
+        }
+        Ok(found)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn neighbours_survive() {
+        use std::{fs, thread, time::Duration};
+        let dir = std::env::temp_dir().join(format!("homectl-twin-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (file, twin) = (dir.join("100%installer.exe"), dir.join("setup.exe"));
+        let others = ["1001nstaller.exe", "100%installer.exe.txt", "setup.exe1"];
+        for f in others {
+            fs::write(dir.join(f), "").unwrap();
+        }
+        fs::write(&file, "").unwrap();
+        fs::write(&twin, "").unwrap();
+        let f = File::open(std::env::current_exe().unwrap()).unwrap();
+        // Соседа `setup.exe1` скрипт не пощадил бы, поэтому не запускается.
+        let refused = delete(&f, &twin).is_err();
+        delete(&f, &file).unwrap();
+        let gone = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(100));
+            !file.exists()
+        });
+        let safe = twin.exists() && others.iter().all(|f| dir.join(f).exists());
+        let _ = crate::setup::retry(|| fs::remove_dir_all(&dir));
+        assert!(refused && gone && safe, "{refused} {gone} {safe}");
     }
 
     #[cfg(test)]

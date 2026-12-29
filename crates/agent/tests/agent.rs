@@ -174,7 +174,8 @@ fn module_that_hears_cancel_stops_at_once() {
 #[test]
 fn timeout_is_enforced_by_agent() {
     let (_s, _d, _a, mut p) = setup();
-    p.task(1, "test", "tree", Value::Null, Some(300));
+    // В срок входит запуск трёх программ, а под нагрузкой Windows делает это секундами.
+    p.task(1, "test", "tree", Value::Null, Some(5000));
     let pids = pids(&mut p);
     assert_eq!(p.finish(1).done().status, Status::Timeout);
     pids.into_iter().for_each(assert_dies);
@@ -591,18 +592,18 @@ fn wol_checks_arguments() {
 fn silent_interactive_task_is_closed() {
     let server = Server::new();
     let dir = dir(&server);
-    let _agent = TestAgent::with(&dir, |a| a.idle_limit = Duration::from_millis(1500));
+    let _agent = TestAgent::with(&dir, |a| a.idle_limit = Duration::from_secs(5));
     let (mut p, _) = server.welcome();
     p.task(1, "test", "echo", Value::Null, None);
     let start = Instant::now();
-    // Ввод отодвигает срок.
+    // Ввод отодвигает срок. В него входит и запуск модуля, поэтому он не короткий.
     for _ in 0..4 {
         p.data(1, b"x");
         assert_eq!(p.recv(), Msg::Data(1, 1, b"x".to_vec()));
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(1500));
     }
     assert_eq!(p.finish(1).done().status, Status::Timeout);
-    assert!(start.elapsed() > Duration::from_secs(3));
+    assert!(start.elapsed() > Duration::from_secs(9));
 }
 
 #[test]

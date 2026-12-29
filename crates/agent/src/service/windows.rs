@@ -365,6 +365,12 @@ pub fn state(place: &Place) -> String {
     }
 }
 
+/// Не остановлена ли служба. Неизвестно: `true`.
+pub fn is_active(place: &Place) -> bool {
+    let state = open(place, SERVICE_QUERY_STATUS).and_then(|s| s.as_ref().map(current).transpose());
+    !matches!(state, Ok(Some(SERVICE_STOPPED)))
+}
+
 static PLACE: OnceLock<Place> = OnceLock::new();
 static STOPPER: OnceLock<Stopper> = OnceLock::new();
 static HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
