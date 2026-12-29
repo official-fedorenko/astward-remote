@@ -168,6 +168,39 @@ def test_screenshot(ids):
     t = wait(create(ids["win"], "screenshot", "capture", {})); assert t["state"] == "ok", t
     code, raw, _ = api.raw("GET", f"/tasks/{t['id']}/artifacts/{urllib.parse.quote(t['artifacts'][0]['name'])}")
     w, h = struct.unpack(">II", raw[16:24]); assert raw[:8] == b"\x89PNG\r\n\x1a\n" and w >= 640 and h >= 480, (code, raw[:24]); print(f"   снимок {w}x{h}, {len(raw)} байт")
+def screen_processes():
+    d = os.path.join(TMP, "win", "data", "modules", "screen")
+    r = subprocess.run(["powershell", "-NoProfile", "-Command", f"Get-CimInstance Win32_Process | ? {{ $_.ExecutablePath -like '{d}\\*' }} | % {{ $_.ProcessId }}"], capture_output=True); assert not r.stderr, r.stderr
+    return r.stdout.split()
+def test_screen(ids):
+    """Экран владельца: картинка проверяется в памяти по заголовку, ввода нет, шаги останавливает `expect`."""
+    win = ids["win"]; do = lambda action, **a: wait(create(win, "screen", action, a), 60)
+    def picture(t): code, raw, _ = api.raw("GET", f"/tasks/{t['id']}/artifacts/{urllib.parse.quote(t['artifacts'][0]['name'])}"); assert raw[:3] == b"\xff\xd8\xff", (code, raw[:9]); return len(raw)
+    t = do("info"); assert t["state"] == "ok" and t["result"]["displays"] and t["result"]["state"] == "normal", t
+    t = do("look"); r = t["result"]; assert t["state"] == "ok" and max(r["width"], r["height"]) <= 1568 and r["view"].startswith("1:"), t; print(f"   снимок {r['width']}x{r['height']}, {picture(t)} байт, мониторов {len(do('info')['result']['displays'])}")
+    mark = "metka" + os.urandom(6).hex(); steps = json.dumps([{"do": "expect", "window": "нет такого окна"}, {"do": "text", "text": mark}])
+    t = do("act", steps=steps, view=r["view"]); assert t["state"] == "ok" and t["result"]["stopped"] == {"step": 1, "code": "wrong_window"} and t["result"]["done"] == 0 and t["secret"], t
+    t = do("act", steps=json.dumps([{"do": "нет", "text": mark}])); assert t["state"] == "error" and t["error"]["code"] == "bad_args", t
+    assert mark not in json.dumps(api("GET", "/tasks?limit=20")[1]) and in_wsl(f"grep -rl {mark} {W}/srv {W}/agent").stdout == b"" and mark.encode() not in open(os.path.join(TMP, "win", "log.txt"), "rb").read(), "введённый текст остался"
+    i = create(win, "screen", "view", {"max_side": 1280, "codecs": "jpeg"}, timeout_ms=None); assert Ws(f"/tasks/{i}/stream", "https://evil.example").status == 403
+    w = Ws(f"/tasks/{i}/stream"); assert w.status == 101, w.status; w.s.settimeout(20); buf = b""; kinds = {}; frames = 0; live = False; end = time.time() + 5; first = 0; begin = time.time()
+    while time.time() < end or not frames:
+        try: op, d = w.recv()
+        except TimeoutError: break
+        assert op != 8, (d, kinds)
+        if op == 9: w.send(10, d); continue
+        if op == 1: live = live or json.loads(d)["t"] == "live"; continue
+        assert live and d[0] == 4, d[:9]; buf += d[1:]
+        while len(buf) >= 4 and len(buf) >= 4 + (n := struct.unpack("<I", buf[:4])[0]):
+            kind, body, buf = buf[4], buf[5:4 + n], buf[4 + n:]; kinds[kind] = kinds.get(kind, 0) + 1; assert 1 <= kind <= 7, kind
+            if kind == 1: h = json.loads(body); assert h["control"] is False and max(h["width"], h["height"]) <= 1280, h
+            if kind == 2: number, _, _, _, _, left = struct.unpack("<IIHHBH", body)
+            if kind == 3: assert body[12:15] == b"\xff\xd8\xff", body[:16]; left -= 1
+            if kind in (2, 3) and not left: frames += 1; first = first or time.time() - begin; w.send(2, b"\0" + struct.pack("<IBI", 5, 1, number))
+    assert kinds.get(1) and frames, kinds; print(f"   поток: кадров {frames} за 5 с, первый через {first * 1000:.0f} мс")
+    assert screen_processes(), "процесс экрана не найден: проверка ниже ничего бы не значила"
+    api("DELETE", f"/tasks/{i}"); assert wait(i)["state"] == "cancelled"
+    until("процессы экрана закрылись", lambda: not screen_processes(), 25)
 def test_terminal(ids):
     for n, m in ids.items():
         i = create(m, "exec", "shell", {"cols": 100, "rows": 30}, timeout_ms=None)
