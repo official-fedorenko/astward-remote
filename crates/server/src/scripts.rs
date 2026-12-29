@@ -5,7 +5,7 @@ use crate::{
     auth::Actor,
     db::{self, Audit},
     llm::{canonical, Request},
-    machines, tasks,
+    machines, modules, secret, tasks,
     util::{now, valid_label},
     Shared,
 };
@@ -119,8 +119,10 @@ async fn save(app: Shared, actor: Actor, id: Option<i64>, s: Script) -> Result<J
     if s.machines.len() > 1000 {
         return Err(ApiError::bad_request("machines: не больше 1000"));
     }
-    if s.module == "exec" && s.action == "shell" {
-        return Err(ApiError::bad_request("терминал не может быть сценарием"));
+    if modules::always_live(&s.module, &s.action).is_some() {
+        return Err(ApiError::bad_request(
+            "терминал и экран не могут быть сценарием",
+        ));
     }
     let args = Value::Object(s.args);
     tasks::check_action(&s.module, &s.action, &args)?;
@@ -131,6 +133,16 @@ async fn save(app: Shared, actor: Actor, id: Option<i64>, s: Script) -> Result<J
             for m in &s.machines {
                 if !machines::active(c, *m)? {
                     return Ok(Err(ApiError::bad_request("machines: такой машины нет")));
+                }
+            }
+            // Без машин правило берётся по любому известному манифесту.
+            let any = s.machines.is_empty().then_some(None);
+            for machine in s.machines.iter().map(|m| Some(*m)).chain(any) {
+                let rule = secret::rule(c, machine, &s.module, &s.action)?;
+                if rule.hide(&args).is_some() {
+                    return Ok(Err(secret::refused(
+                        "такое действие нельзя сохранить сценарием",
+                    )));
                 }
             }
             let (args, machines) = (canonical(&args), json!(s.machines).to_string());

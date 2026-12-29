@@ -22,6 +22,7 @@ mod panel;
 mod provision;
 mod queue;
 mod scripts;
+mod secret;
 mod storage;
 mod tasks;
 mod terminal;
@@ -135,6 +136,7 @@ pub(crate) struct App {
     sign_key: Option<[u8; 32]>,
     unsaved: tasks::Unsaved,
     rates: llm::Rates,
+    secrets: secret::Secrets,
     /// Загрузка бинарника держит на чтение, уборка лишних на запись.
     packages: tokio::sync::RwLock<()>,
 }
@@ -190,6 +192,7 @@ pub async fn start(config: Config) -> Res<Running> {
         sign_key: config.sign_key,
         unsaved: tasks::Unsaved::default(),
         rates: llm::Rates::default(),
+        secrets: secret::Secrets::new()?,
         packages: tokio::sync::RwLock::default(),
         db: db::Db::spawn(conn)?,
     });
@@ -234,6 +237,12 @@ pub async fn start(config: Config) -> Res<Running> {
 }
 
 impl Running {
+    /// Для тестов: у скольких задач настоящие скрытые аргументы ещё в памяти.
+    #[doc(hidden)]
+    pub fn secrets_held(&self) -> usize {
+        self.app.secrets.count()
+    }
+
     /// Закрывает соединения; незавершённые задачи становятся `lost`.
     pub async fn stop(self) {
         let _ = self.stop.send(true);

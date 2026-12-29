@@ -182,6 +182,58 @@ pub fn result(module: &str, action: &str, t: &Value) -> String {
     text
 }
 
+/// Итог `look`, `act` и `wait` без картинки.
+pub fn screen(action: &str, r: &Value) -> String {
+    let mut out = String::new();
+    // Эту строку вставят в следующую команду: ничего, кроме её собственных знаков.
+    if let Some(view) = r["view"].as_str() {
+        let own = |c: char| c.is_ascii_digit() || matches!(c, ':' | ',' | '-');
+        if view.chars().all(own) {
+            out += &format!("view: {view}\n");
+        } else {
+            out += "view: модуль прислал неверную строку\n";
+        }
+    }
+    if !r["width"].is_null() {
+        let (width, height) = (field(r, "width"), field(r, "height"));
+        out += &format!("размер: {width}x{height}\n");
+    }
+    if r["window"].is_object() {
+        out += &format!("окно: «{}»\n", field(&r["window"], "title"));
+        if r["window"]["elevated"] == true {
+            out += "это окно администратора: ввод в него не дойдёт\n";
+        }
+    }
+    if r["cursor"].is_object() {
+        let (x, y) = (field(&r["cursor"], "x"), field(&r["cursor"], "y"));
+        out += &format!("курсор: {x},{y}\n");
+    }
+    match action {
+        "act" => {
+            out += &format!("шагов: {} из {}\n", field(r, "done"), field(r, "total"));
+            let s = &r["stopped"];
+            if !s.is_null() {
+                let code = field(s, "code");
+                let why = match code.as_str() {
+                    "wrong_window" => "активно другое окно",
+                    "not_met" => "ожидаемого не случилось",
+                    "user_active" => "за компьютером хозяин",
+                    "stopped_by_user" => "хозяин нажал «Остановить»",
+                    "elevated_window" => "активно окно администратора",
+                    "screen_locked" => "экран заблокирован",
+                    "secure_desktop" => "Windows просит разрешение (UAC)",
+                    "view_changed" => "монитор изменился, нужен новый снимок",
+                    _ => "незнакомая причина",
+                };
+                out += &format!("остановка на шаге {}: {why} ({code})\n", field(s, "step"));
+            }
+        }
+        "wait" if r["met"] != true => out += "не дождались\n",
+        _ => {}
+    }
+    out
+}
+
 pub fn task(t: &Value) -> String {
     let mut out = format!(
         "задача {}: {}.{} на машине {}, {}\n",

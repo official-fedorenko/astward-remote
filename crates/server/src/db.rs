@@ -228,6 +228,8 @@ ALTER TABLE machines ADD COLUMN invite_id INTEGER;
 UPDATE machines SET invite_id = (SELECT json_extract(detail, '$.invite') FROM audit
   WHERE action = 'machine.enroll' AND machine_id = machines.id LIMIT 1);
 ",
+    // `secret`: в `args` скрытый вид, настоящие аргументы только в памяти.
+    "ALTER TABLE tasks ADD COLUMN secret INTEGER NOT NULL DEFAULT 0",
 ];
 
 #[derive(Debug)]
@@ -473,6 +475,47 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(found, [Some(5), None, None]);
+    }
+
+    #[test]
+    fn schema_8_keeps_tasks() {
+        let old = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..8] {
+            old.execute_batch(sql).unwrap();
+        }
+        old.execute_batch(
+            "INSERT INTO machines (id, name, public_key, created_at, last_seen, last_ip, hello,
+                                   invite_id)
+             VALUES (1, 'pc', x'01', 0, 0, '', '{}', 4);
+             INSERT INTO tasks (id, machine_id, module, action, args, run_as, state, created_by,
+                                created_at, ttl_s)
+             VALUES (3, 1, 'exec', 'run', '{\"cmd\":\"x\"}', 'user', 'ok', 'panel', 0, 0),
+                    (4, 1, 'exec', 'run', '{}', 'user', 'queued', 'panel', 0, 60);
+             INSERT INTO task_output VALUES (3, 1, x'0102', 0);
+             INSERT INTO tokens VALUES (1, 'x', x'01', '[1]', '[]', 0);
+             INSERT INTO requests VALUES (1, 'r', x'0a', '[3]', 0);
+             PRAGMA user_version = 8",
+        )
+        .unwrap();
+        let conn = migrate(old).unwrap();
+        crate::tasks::lose_all_unfinished(&conn, 1).unwrap();
+        let found: String = conn
+            .query_row(
+                "SELECT group_concat(id || state || args || secret) FROM tasks",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, r#"3ok{"cmd":"x"}0,4queued{}0"#);
+        let rest: i64 = conn
+            .query_row(
+                "SELECT invite_id + (SELECT count(*) FROM task_output)
+                      + (SELECT count(*) FROM requests) FROM machines",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rest, 6);
     }
 
     #[test]

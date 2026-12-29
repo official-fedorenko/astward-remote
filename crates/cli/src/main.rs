@@ -10,6 +10,7 @@ mod http;
 // Создавать файл, доступный только владельцу, уже умеет homectl-sign.
 #[path = "../../manifest/src/bin/homectl-sign/private.rs"]
 mod private;
+mod screen;
 mod show;
 mod task;
 
@@ -206,6 +207,7 @@ fn run(args: Args) -> Res<Output> {
             let what = ("screenshot", "capture", a);
             files::fetch(&mut api, &machine, what, &local, overwrite, &options)
         }
+        Command::Screen(what) => screen::run(&mut api, what, &options),
         Command::Put {
             target,
             local,

@@ -1,4 +1,5 @@
-//! Живой терминал: последние 256 КиБ вывода и одна вкладка браузера.
+//! Живой терминал и живой экран: одна вкладка браузера на задачу. У терминала хранятся последние
+//! 256 КиБ вывода, у экрана ничего: старый кадр никому не нужен.
 
 use crate::{
     api::{parse_id, ApiError, IdPath},
@@ -40,13 +41,27 @@ const MAX_CHUNK: usize = 32 * 1024;
 /// Куски из разных потоков не склеиваются, поэтому ограничено и их число.
 const MAX_CHUNKS: usize = 1024;
 const MAX_MESSAGE: usize = 64 * 1024;
+/// Картинка и курсор модуля `screen`.
+const STREAM_SCREEN: u8 = 4;
+/// Сообщение вкладки экрана уходит модулю одним куском: в нём только целые записи.
+const MAX_SCREEN_INPUT: usize = 16 * 1024;
 /// Код закрытия: терминал открыт в другой вкладке. Панель не должна переподключаться сама,
 /// иначе две вкладки отбирали бы его друг у друга.
 const CLOSE_REPLACED: u16 = 4001;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Terminal,
+    Screen,
+}
+
 pub struct Terminal {
+    view: View,
     screen: Mutex<Screen>,
     wake: Notify,
+    /// Порядок того, что уходит модулю экрана: смена вкладки и ввод. Иначе из двух вкладок,
+    /// подключившихся разом, модуль мог бы запомнить не ту.
+    order: tokio::sync::Mutex<()>,
 }
 
 struct Screen {
@@ -68,6 +83,17 @@ struct Viewer {
     at: u64,
     /// Конец повтора, о котором вкладке ещё не сказали.
     replay: Option<u64>,
+    /// Только у экрана.
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Модуль ещё не ответил, что начал для этой вкладки с целой записи.
+    Asked,
+    /// Ответил, вкладка об этом не знает.
+    Answered,
+    Live,
 }
 
 struct Chunk {
@@ -90,13 +116,17 @@ enum Next {
     },
     /// Дальше идёт новый вывод.
     Replayed,
+    /// Дальше идёт поток экрана с целой записи.
+    Live,
     Replaced,
     Ended(String),
 }
 
 impl Terminal {
-    pub fn new(session: Vec<u8>) -> Arc<Self> {
+    pub fn new(view: View, session: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
+            view,
+            order: tokio::sync::Mutex::new(()),
             screen: Mutex::new(Screen {
                 chunks: VecDeque::new(),
                 base: 0,
@@ -115,6 +145,12 @@ impl Terminal {
     pub fn push(&self, stream: u8, bytes: &[u8]) -> Seen {
         let mut s = lock(&self.screen);
         let mut seen = Seen::new();
+        if self.view == View::Screen {
+            let live = s.viewer.is_some_and(|v| v.stage != Stage::Asked);
+            if stream != STREAM_SCREEN || !live {
+                return vec![(stream, bytes.len() as u64)];
+            }
+        }
         let owed = if s.viewer.is_some() {
             bytes.len()
         } else {
@@ -134,7 +170,9 @@ impl Terminal {
                 owed,
             }),
         }
-        while s.bytes > KEEP || s.chunks.len() > MAX_CHUNKS {
+        // У экрана объём ограничен окном: `credit` выдаётся, только когда вкладка забрала.
+        // Выбросить кусок из середины нельзя, записи потеряли бы границы.
+        while self.view == View::Terminal && (s.bytes > KEEP || s.chunks.len() > MAX_CHUNKS) {
             let Some(old) = s.chunks.pop_front() else {
                 break;
             };
@@ -149,19 +187,49 @@ impl Terminal {
         seen
     }
 
-    fn attach(&self, session: Vec<u8>) -> u64 {
+    /// Номер вкладки и то, что не забрала прежняя вкладка экрана.
+    fn attach(&self, session: Vec<u8>) -> (u64, Seen) {
         let mut s = lock(&self.screen);
         s.epoch += 1;
+        let seen = self.leave(&mut s);
         s.viewer = Some(Viewer {
             id: s.epoch,
             at: s.base,
             replay: Some(s.base + s.bytes as u64),
+            stage: Stage::Asked,
         });
         s.session = session;
         let id = s.epoch;
         drop(s);
         self.wake.notify_waiters();
-        id
+        (id, seen)
+    }
+
+    /// Экран без вкладки не хранит ничего.
+    fn leave(&self, s: &mut Screen) -> Seen {
+        if self.view == View::Terminal {
+            return Seen::new();
+        }
+        let seen = s.settle();
+        s.chunks.clear();
+        s.bytes = 0;
+        seen
+    }
+
+    /// Модуль экрана начал с целой записи для вкладки `id`.
+    pub fn answered(&self, id: u64) {
+        let mut s = lock(&self.screen);
+        if let Some(v) = &mut s.viewer {
+            if v.id == id && v.stage == Stage::Asked {
+                v.stage = Stage::Answered;
+                drop(s);
+                self.wake.notify_waiters();
+            }
+        }
+    }
+
+    fn is_current(&self, id: u64) -> bool {
+        lock(&self.screen).viewer.is_some_and(|v| v.id == id)
     }
 
     /// `None`: эту вкладку уже заменили.
@@ -169,7 +237,10 @@ impl Terminal {
         let mut s = lock(&self.screen);
         s.viewer.filter(|v| v.id == id)?;
         s.viewer = None;
-        Some(s.settle())
+        Some(match self.view {
+            View::Terminal => s.settle(),
+            View::Screen => self.leave(&mut s),
+        })
     }
 
     async fn next(&self, id: u64) -> Next {
@@ -190,6 +261,22 @@ impl Terminal {
         let Some(mut viewer) = s.viewer.filter(|v| v.id == id) else {
             return Some(Next::Replaced);
         };
+        if self.view == View::Screen {
+            if viewer.stage == Stage::Answered {
+                viewer.stage = Stage::Live;
+                s.viewer = Some(viewer);
+                return Some(Next::Live);
+            }
+            if let Some(chunk) = s.chunks.pop_front() {
+                s.bytes -= chunk.bytes.len();
+                return Some(Next::Chunk {
+                    stream: chunk.stream,
+                    owed: chunk.owed as u64,
+                    bytes: chunk.bytes,
+                });
+            }
+            return s.ended.clone().map(Next::Ended);
+        }
         viewer.at = viewer.at.max(s.base);
         if viewer.replay.is_some_and(|end| viewer.at >= end) {
             viewer.replay = None;
@@ -289,7 +376,7 @@ pub async fn stream(
             ApiError::new(
                 StatusCode::CONFLICT,
                 "no_terminal",
-                "терминал закрыт или его у задачи нет",
+                "терминал или экран закрыт, или его у задачи нет",
             )
         } else {
             ApiError::not_found()
@@ -306,17 +393,42 @@ async fn run(app: Shared, id: u64, live: Live, session: Vec<u8>, socket: WebSock
     if !session_alive(&app, &session).await {
         return;
     }
-    let viewer = live.terminal.attach(session.clone());
+    let viewer = {
+        let _order = live.terminal.order.lock().await;
+        let (viewer, seen) = live.terminal.attach(session.clone());
+        app.hub.seen(live.conn, id, &seen);
+        tell_viewer(id, &live, viewer).await;
+        viewer
+    };
     let (sink, stream) = socket.split();
     // Два независимых направления: вставка большого текста ждёт окна, пока оболочка
     // не выведет эхо, а его должен забирать `output`.
     tokio::select! {
         _ = output(&app, id, &live, (viewer, &session), sink) => {}
-        _ = input(id, &live, stream) => {}
+        _ = input(id, &live, viewer, stream) => {}
     }
-    if let Some(seen) = live.terminal.detach(viewer) {
+    let order = live.terminal.order.lock().await;
+    let left = live.terminal.detach(viewer);
+    if left.is_some() {
+        tell_viewer(id, &live, 0).await;
+    }
+    drop(order);
+    if let Some(seen) = left {
         app.hub.seen(live.conn, id, &seen);
         close_if_abandoned(app, id, live.terminal);
+    }
+}
+
+/// Модулю экрана: кто теперь смотрит, 0 никто. Вызывать, держа `order`.
+async fn tell_viewer(id: u64, live: &Live, viewer: u64) {
+    if live.terminal.view == View::Screen {
+        let event = Control::Event(Event {
+            id,
+            name: "viewer".into(),
+            data: json!({"id": viewer}),
+        });
+        // Ошибка: машина ушла, конец задачи вкладка узнает обычным путём.
+        let _ = live.down.send(Down::Control(event)).await;
     }
 }
 
@@ -349,6 +461,7 @@ async fn output(
                     (Message::Binary(message.into()), false)
                 }
                 Next::Replayed => (Message::Text(json!({"t": "replayed"}).to_string().into()), false),
+                Next::Live => (Message::Text(json!({"t": "live"}).to_string().into()), false),
                 Next::Ended(text) => (Message::Text(text.into()), true),
                 Next::Replaced => {
                     let close = CloseFrame { code: CLOSE_REPLACED, reason: "replaced".into() };
@@ -374,15 +487,52 @@ enum FromBrowser {
     Eof,
 }
 
-async fn input(id: u64, live: &Live, mut stream: SplitStream<WebSocket>) {
+/// Ввод для экрана. `None`: вкладка прислала недопустимое, иначе жива ли задача.
+async fn screen_input(id: u64, live: &Live, viewer: u64, bytes: &[u8]) -> Option<bool> {
+    if bytes.len() > MAX_SCREEN_INPUT {
+        return None;
+    }
+    if bytes.is_empty() {
+        return Some(true);
+    }
+    // Окна ждём без `order`: иначе занятый модуль не пустил бы новую вкладку.
+    let Some(room) = live.window.room(bytes.len()).await else {
+        return Some(false);
+    };
+    let _order = live.terminal.order.lock().await;
+    // Опоздавшее нажатие прежней вкладки осталось бы зажатым у новой.
+    if !live.terminal.is_current(viewer) {
+        return Some(false);
+    }
+    let Ok(slot) = live.down.reserve().await else {
+        return Some(false);
+    };
+    room.forget();
+    slot.send(Down::Data {
+        id,
+        stream: STREAM_STDIN,
+        bytes: bytes.to_vec(),
+    });
+    Some(true)
+}
+
+async fn input(id: u64, live: &Live, viewer: u64, mut stream: SplitStream<WebSocket>) {
+    let screen = live.terminal.view == View::Screen;
     while let Ok(Some(Ok(message))) = timeout(SILENCE, stream.next()).await {
         let sent = match message {
             Message::Binary(bytes) => match bytes.split_first() {
+                Some((&STREAM_STDIN, bytes)) if screen => {
+                    match screen_input(id, live, viewer, bytes).await {
+                        Some(sent) => sent,
+                        None => return,
+                    }
+                }
                 Some((&STREAM_STDIN, bytes)) => {
                     live.window.send(&live.down, id, STREAM_STDIN, bytes).await
                 }
                 _ => return,
             },
+            Message::Text(_) if screen => return,
             Message::Text(text) => {
                 let control = match serde_json::from_str(&text) {
                     Ok(FromBrowser::Resize { cols, rows })
@@ -426,16 +576,16 @@ mod tests {
 
     #[test]
     fn replay_credit_and_replacement() {
-        let t = Terminal::new(vec![1]);
+        let t = Terminal::new(View::Terminal, vec![1]);
         assert_eq!(t.push(1, b"a"), [(1, 1)], "без вкладки сразу");
-        let first = t.attach(vec![1]);
+        let first = t.attach(vec![1]).0;
         assert_eq!(t.poll(first), chunk(b"a", 0));
         assert_eq!(t.poll(first), Some(Next::Replayed));
         assert!(t.push(1, b"bc").is_empty(), "ждёт вкладку");
         assert_eq!(t.poll(first), chunk(b"bc", 2));
         assert_eq!(t.poll(first), None);
         t.push(1, b"d");
-        let second = t.attach(vec![2]);
+        let second = t.attach(vec![2]).0;
         assert_eq!(t.poll(first), Some(Next::Replaced));
         assert_eq!(t.detach(first), None);
         t.push(1, b"e");
@@ -450,16 +600,16 @@ mod tests {
 
     #[test]
     fn new_terminal_has_nothing_to_replay() {
-        let t = Terminal::new(vec![]);
-        let v = t.attach(vec![]);
+        let t = Terminal::new(View::Terminal, vec![]);
+        let v = t.attach(vec![]).0;
         assert_eq!(t.poll(v), Some(Next::Replayed));
         assert_eq!(t.poll(v), None);
     }
 
     #[test]
     fn keeps_last_part_and_credits_dropped() {
-        let t = Terminal::new(vec![]);
-        let viewer = t.attach(vec![]);
+        let t = Terminal::new(View::Terminal, vec![]);
+        let viewer = t.attach(vec![]).0;
         assert_eq!(t.poll(viewer), Some(Next::Replayed));
         let big = vec![7; 32 * 1024];
         let mut seen = 0;
@@ -478,12 +628,12 @@ mod tests {
 
     #[test]
     fn single_bytes_are_joined() {
-        let t = Terminal::new(vec![]);
+        let t = Terminal::new(View::Terminal, vec![]);
         for i in 0..KEEP {
             t.push(1, &[i as u8]);
         }
         assert_eq!(lock(&t.screen).chunks.len(), KEEP / MAX_CHUNK);
-        let v = t.attach(vec![]);
+        let v = t.attach(vec![]).0;
         let mut got = Vec::new();
         while let Some(Next::Chunk { bytes, .. }) = t.poll(v) {
             got.extend(bytes);
@@ -502,10 +652,60 @@ mod tests {
     }
 
     #[test]
+    fn screen_starts_from_whole_record_and_keeps_nothing() {
+        let t = Terminal::new(View::Screen, vec![1]);
+        assert_eq!(t.push(4, b"old"), [(4, 3)], "вкладки нет");
+        let (first, seen) = t.attach(vec![1]);
+        assert!(seen.is_empty());
+        assert_eq!(t.push(4, b"half"), [(4, 4)], "модуль ещё не ответил");
+        assert_eq!(t.poll(first), None);
+        t.answered(first + 1);
+        assert_eq!(t.push(4, b"half"), [(4, 4)], "ответ не этой вкладке");
+        t.answered(first);
+        assert!(t.push(4, b"ab").is_empty());
+        assert_eq!(t.push(1, b"log"), [(1, 3)], "чужой поток");
+        assert_eq!(t.poll(first), Some(Next::Live));
+        let next = |bytes: &[u8]| {
+            Some(Next::Chunk {
+                stream: 4,
+                bytes: bytes.to_vec(),
+                owed: bytes.len() as u64,
+            })
+        };
+        assert_eq!(t.poll(first), next(b"ab"));
+        assert_eq!((t.poll(first), lock(&t.screen).bytes), (None, 0));
+        t.answered(first);
+        assert_eq!(t.poll(first), None, "второй ответ ничего не меняет");
+        t.push(4, b"cd");
+        let (second, seen) = t.attach(vec![1]);
+        assert_eq!(seen, [(4, 2)], "прежняя не забрала");
+        assert_eq!(t.poll(first), Some(Next::Replaced));
+        assert_eq!(t.poll(second), None, "повтора нет");
+        t.answered(second);
+        // Больше окна агент не пришлёт, а внутри него ничего не теряется.
+        let chunk = vec![7; MAX_CHUNK];
+        for i in 0..8 {
+            assert!(t.push(4, &chunk[i..]).is_empty() && t.push(4, &chunk[..i]).is_empty());
+        }
+        assert_eq!(t.poll(second), Some(Next::Live));
+        let mut got = 0;
+        while let Some(Next::Chunk { owed, .. }) = t.poll(second) {
+            got += owed;
+        }
+        assert_eq!(got, 8 * MAX_CHUNK as u64);
+        t.push(4, b"tail");
+        t.end("конец".into());
+        assert_eq!(t.poll(second), next(b"tail"));
+        assert_eq!(t.poll(second), Some(Next::Ended("конец".into())));
+        assert_eq!(t.detach(second), Some(vec![]));
+        assert!(!t.abandoned(second), "закончена");
+    }
+
+    #[test]
     fn abandoned_only_without_newer_viewer() {
-        let t = Terminal::new(vec![]);
+        let t = Terminal::new(View::Terminal, vec![]);
         assert!(t.abandoned(0));
-        let v = t.attach(vec![]);
+        let v = t.attach(vec![]).0;
         assert!(!t.abandoned(0) && !t.abandoned(v));
         t.detach(v);
         assert!(!t.abandoned(0) && t.abandoned(v));

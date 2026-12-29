@@ -26,6 +26,7 @@ pub const MAX_BINARY: u64 = 64 * 1024 * 1024;
 const MAX_ACTIONS: usize = 64;
 const MAX_ARGS: usize = 32;
 const MAX_TITLE: usize = 200;
+const MAX_SHOW: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -104,6 +105,12 @@ pub struct Arg {
     pub required: bool,
     #[serde(default)]
     pub title: String,
+    /// Значение не хранится и не показывается никому, кроме владельца в запросе подтверждения.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+    /// Поля, которые видны внутри скрытого значения.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub show: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,6 +122,10 @@ pub struct Action {
     pub dangerous: bool,
     #[serde(default)]
     pub interactive: bool,
+    /// Чем открывать интерактивное действие вместо терминала. Строка, а не перечисление:
+    /// незнакомое значение не должно отвергать весь манифест.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<String>,
     #[serde(default)]
     pub input: Option<Input>,
     #[serde(default)]
@@ -246,11 +257,20 @@ impl Manifest {
             ensure(names.insert(&a.name), "действие повторяется")?;
             ensure(valid_title(&a.title), "title действия")?;
             ensure(a.args.len() <= MAX_ARGS, "слишком много args")?;
+            if let Some(live) = &a.live {
+                ensure(a.interactive && valid_ident(live), "live")?;
+            }
             let mut args = HashSet::new();
             for arg in &a.args {
                 ensure(valid_ident(&arg.name), "имя аргумента")?;
                 ensure(args.insert(&arg.name), "аргумент повторяется")?;
                 ensure(valid_title(&arg.title), "title аргумента")?;
+                let shown = arg.show.is_empty()
+                    || (arg.secret
+                        && arg.kind == ArgType::String
+                        && arg.show.len() <= MAX_SHOW
+                        && arg.show.iter().all(|f| valid_ident(f)));
+                ensure(shown, "show")?;
             }
         }
         Ok(())

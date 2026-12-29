@@ -6,6 +6,7 @@ use crate::{
     db::{self, Audit},
     llm, storage,
     tasks::{self, Spec},
+    terminal::View,
     util::{now, random_token},
     App, Shared,
 };
@@ -15,7 +16,8 @@ use axum::{
     Extension,
 };
 use homectl_manifest::{
-    target_matches, verify_signature_with, Component, Input, Manifest, MAX_BINARY, MAX_MANIFEST,
+    target_matches, verify_signature_with, Action, Component, Input, Manifest, MAX_BINARY,
+    MAX_MANIFEST,
 };
 use homectl_proto::{
     msg::{ModuleInfo, ModuleManifest, RunAsWire},
@@ -330,7 +332,17 @@ pub fn platform(c: &Connection, machine: i64) -> rusqlite::Result<(String, Strin
 pub struct Kind {
     pub file_input: bool,
     pub interactive: bool,
+    pub live: Option<String>,
     pub dangerous: bool,
+}
+
+/// Живые действия, известные и без манифеста: иначе они пошли бы обычной задачей.
+pub fn always_live(module: &str, action: &str) -> Option<View> {
+    match (module, action) {
+        ("exec", "shell") => Some(View::Terminal),
+        ("screen", "view" | "control") => Some(View::Screen),
+        _ => None,
+    }
 }
 
 /// Что известно о действии модуля, установленного на машине. `None`: манифеста нет.
@@ -340,6 +352,21 @@ pub fn action(
     module: &str,
     action: &str,
 ) -> rusqlite::Result<Option<Kind>> {
+    Ok(described(c, machine, module, action)?.map(|(a, _)| Kind {
+        file_input: a.input == Some(Input::File),
+        interactive: a.interactive,
+        live: a.live,
+        dangerous: a.dangerous,
+    }))
+}
+
+/// Описание действия из манифеста модуля, который стоит на машине, и подписан ли манифест.
+pub fn described(
+    c: &Connection,
+    machine: i64,
+    module: &str,
+    action: &str,
+) -> rusqlite::Result<Option<(Action, bool)>> {
     let Some(info) = installed(c, machine)?
         .into_iter()
         .find(|m| m.name == module)
@@ -355,13 +382,30 @@ pub fn action(
         )
         .optional()?;
     Ok(row.and_then(|(text, signed)| {
-        let m = parse_stored(&text, signed)?;
-        m.action(action).map(|a| Kind {
-            file_input: a.input == Some(Input::File),
-            interactive: a.interactive,
-            dangerous: a.dangerous,
-        })
+        Some((parse_stored(&text, signed)?.action(action)?.clone(), signed))
     }))
+}
+
+/// Описания действия во всех известных манифестах модуля. Манифест, который видела только одна
+/// машина и без подписи, берётся, лишь когда других нет.
+pub fn described_anywhere(
+    c: &Connection,
+    module: &str,
+    action: &str,
+) -> rusqlite::Result<Vec<Action>> {
+    let rows: Vec<(String, bool, i64)> = c
+        .prepare("SELECT manifest, signed, machine_id FROM modules WHERE name = ?")?
+        .query_map([module], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let (common, own): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .filter_map(|(text, signed, machine)| {
+            let m = parse_stored(&text, signed)?;
+            Some((machine == COMMON, m.action(action)?.clone()))
+        })
+        .partition(|(common, _)| *common);
+    let best = if common.is_empty() { own } else { common };
+    Ok(best.into_iter().map(|(_, a)| a).collect())
 }
 
 /// Модули машины без известного манифеста: о них надо спросить агента.

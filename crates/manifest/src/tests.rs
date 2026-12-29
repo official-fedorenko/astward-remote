@@ -30,6 +30,34 @@ fn defaults_and_unknown_fields() {
 }
 
 #[test]
+fn live_and_secret() {
+    let with = |live: &str, arg: &str| {
+        let t = text()
+            .replacen("\"name\":\"stat\"", &format!("\"name\":\"stat\"{live}"), 1)
+            .replacen("\"required\":true", &format!("\"required\":true{arg}"), 1);
+        parse(&t)
+    };
+    let live = r#","interactive":true,"live":"later""#;
+    let m = with(live, r#","secret":true,"show":["do","to_x"]"#).unwrap();
+    let arg = &m.action("list").unwrap().args[0];
+    assert!(arg.secret && arg.show == ["do", "to_x"]);
+    assert_eq!(m.action("stat").unwrap().live.as_deref(), Some("later"));
+    let plain = serde_json::to_string(&with("", "").unwrap()).unwrap();
+    for new in ["live", "secret", "show"] {
+        assert!(!plain.contains(new), "{new}");
+    }
+    assert!(with(r#","live":"screen""#, "").is_err(), "не интерактивное");
+    assert!(with(r#","interactive":true,"live":"a\nb""#, "").is_err());
+    assert!(with("", r#","show":["do"]"#).is_err(), "show без secret");
+    assert!(with("", r#","secret":true,"show":["a b"]"#).is_err());
+    let many = format!(
+        ",\"secret\":true,\"show\":[{}]",
+        vec!["\"a\""; 65].join(",")
+    );
+    assert!(with("", &many).is_err());
+}
+
+#[test]
 fn rejects_bad_fields() {
     let t = text();
     let hash = sha256_hex(BINARY);

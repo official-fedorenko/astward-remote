@@ -718,6 +718,125 @@ fn screenshot_format_follows_name() {
     );
 }
 
+/// Экран: задача 7 с картинкой `screen.jpg` или без неё.
+fn screen(result: Value, picture: Option<&'static [u8]>) -> Server {
+    Server::start(move |s, n| match s.what.as_str() {
+        "GET /machines" => machines(),
+        "POST /tasks" => created("sent"),
+        "GET /tasks/7" => {
+            let files = picture.map(|p| json!({"name": "screen.jpg", "size": p.len()}));
+            let files: Vec<Value> = files.into_iter().collect();
+            task(&["ok"], n, json!({"result": result, "artifacts": files}))
+        }
+        "GET /tasks/7/artifacts/screen.jpg" => Reply::Bytes(picture.unwrap().to_vec()),
+        _ => panic!("{}", s.what),
+    })
+}
+
+const VIEW: &str = "1:-1920,0,1920,1080:0,0,1920,1080:1568,882";
+
+#[test]
+fn look_saves_picture() {
+    let result = json!({"view": VIEW, "width": 1568, "height": 882, "cursor": {"x": 5, "y": 6},
+                        "window": {"title": "Блок\u{1b}[2Jнот", "elevated": true}});
+    let server = screen(result, Some(b"\xff\xd8\xff"));
+    let home = Home::new(&server.url);
+    let target = home.path("экран.jpg");
+    let look = ["look", "ноут", "-o", &target, "--max-side", "800"];
+    let r = home.run(&look);
+    assert_eq!(r.exit, 0, "{}", r.err);
+    for part in [&target, VIEW, "1568x882", "Блок", "администратора", "5,6"] {
+        assert!(r.out.contains(part), "{part}: {}", r.out);
+    }
+    assert!(!r.out.contains('\u{1b}'));
+    assert_eq!(fs::read(&target).unwrap(), b"\xff\xd8\xff");
+    let args = json!({"format": "jpeg", "max_side": 800});
+    assert_eq!(server.body("POST /tasks")["args"], args);
+
+    // Чужое не затирается, и владельца не беспокоят зря.
+    let before = server.seen().len();
+    assert_eq!(home.run(&look).exit, 255);
+    assert_eq!(server.seen().len(), before);
+    assert_eq!(home.run(&[&look[..], &["--overwrite"]].concat()).exit, 0);
+
+    // Без -o: каждый раз новый файл.
+    let mut made = Vec::new();
+    for _ in 0..2 {
+        let r = home.run(&[
+            "--json", "look", "--view", VIEW, "--area", "1,2,3,4", "ноут",
+        ]);
+        let v: Value = serde_json::from_str(&r.out).unwrap();
+        let path = PathBuf::from(v["path"].as_str().unwrap());
+        assert!(path.starts_with(std::env::temp_dir()), "{path:?}");
+        assert_eq!(v["result"]["view"], VIEW);
+        assert_eq!(fs::read(&path).unwrap(), b"\xff\xd8\xff");
+        made.push(path);
+    }
+    assert_ne!(made[0], made[1]);
+    for path in made {
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn act_keeps_steps_private() {
+    const STEPS: &str = r#"[{"do":"text","text":"секрет-7"},{"do":"key","keys":"enter"}]"#;
+    let result = json!({"view": "1:$(calc)", "window": null, "cursor": null, "done": 1, "total": 2,
+                        "stopped": {"step": 2, "code": "user_active"}});
+    let server = screen(result, None);
+    let home = Home::new(&server.url);
+    let r = home.run_with(&["act", "ноут", "--view", VIEW, "--no-look"], STEPS);
+    assert_eq!(r.exit, 1, "{}", r.err);
+    assert!(
+        r.out.contains("1 из 2") && r.out.contains("user_active"),
+        "{}",
+        r.out
+    );
+    // Строку вставляют в следующую команду.
+    assert!(!r.out.contains("calc"), "{}", r.out);
+    let args = json!({"view": VIEW, "look": false, "steps": STEPS});
+    assert_eq!(server.body("POST /tasks")["args"], args);
+    assert!(!format!("{}{}", r.out, r.err).contains("секрет-7"));
+
+    // Файл из PowerShell начинается с невидимого знака.
+    let file = home.path("шаги.json");
+    fs::write(&file, format!("\u{feff}{STEPS}\r\n")).unwrap();
+    assert_eq!(home.run(&["act", "ноут", "--steps", &file]).exit, 1);
+    let log = server.log.lock().unwrap();
+    let last = log.iter().rfind(|s| s.what == "POST /tasks").unwrap();
+    let body: Value = serde_json::from_slice(&last.body).unwrap();
+    assert_eq!(body["args"], json!({ "steps": STEPS }));
+    let before = log.len();
+    drop(log);
+
+    let long = format!("[\"{}\"]", "секрет-7".repeat(2000));
+    let many = format!("[{}1]", "1,".repeat(50));
+    for bad in ["", "[]", "{\"секрет-7\":1}", "[\"секрет-7\"", &long, &many] {
+        let r = home.run_with(&["act", "ноут"], bad);
+        assert_eq!(r.exit, 255);
+        assert!(!r.err.contains("секрет-7"), "{}", r.err);
+    }
+    let r = home.run(&["act", "ноут", "--steps", STEPS]);
+    assert!(r.exit == 255 && !r.err.contains("секрет-7"), "{}", r.err);
+    assert_eq!(server.log.lock().unwrap().len(), before);
+}
+
+#[test]
+fn wait_tells_if_not_met() {
+    for (met, exit) in [(true, 0), (false, 1)] {
+        let server = screen(json!({"view": VIEW, "met": met}), Some(b"\xff\xd8"));
+        let home = Home::new(&server.url);
+        let target = home.path("a.jpg");
+        let r = home.run(&[
+            "wait", "ноут", "--until", "still", "--limit", "900", "-o", &target,
+        ]);
+        assert_eq!(r.exit, exit, "{}", r.err);
+        assert_eq!(r.out.contains("не дождались"), !met);
+        let args = json!({"until": "still", "limit_ms": 900});
+        assert_eq!(server.body("POST /tasks")["args"], args);
+    }
+}
+
 #[test]
 fn tables_and_call() {
     let result = json!({"count": 1, "truncated": true, "entries": [

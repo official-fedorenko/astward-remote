@@ -33,6 +33,7 @@ macro_rules! files {
 files! {
     "index.html" = "text/html; charset=utf-8",
     "app.js" = "text/javascript; charset=utf-8",
+    "screen.js" = "text/javascript; charset=utf-8",
     "style.css" = "text/css; charset=utf-8",
     "manifest.webmanifest" = "application/manifest+json",
     "icon.svg" = "image/svg+xml",

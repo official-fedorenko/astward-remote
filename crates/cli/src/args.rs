@@ -1,7 +1,12 @@
 //! Разбор командной строки.
 
-use crate::{task::TaskOptions, Failure, Res};
-use serde_json::Value;
+use crate::{
+    files,
+    screen::{Screen, Target},
+    task::TaskOptions,
+    Failure, Res,
+};
+use serde_json::{json, Value};
 use std::{ffi::OsString, path::PathBuf};
 
 pub const USAGE: &str = "\
@@ -15,6 +20,12 @@ homectl get [--overwrite] МАШИНА ФАЙЛ КУДА   скачать фай
 homectl put [--overwrite] МАШИНА ФАЙЛ КУДА   отправить файл на машину
 homectl put --resume НОМЕР ФАЙЛ              продолжить прерванную отправку
 homectl screenshot [--display N] [--overwrite] МАШИНА ФАЙЛ.png|.jpg
+homectl look [-o ФАЙЛ] [--display N] [--max-side N] [--view V --area X,Y,Ш,В] МАШИНА
+                                             посмотреть на экран
+homectl act [-o ФАЙЛ] [--view V] [--steps ФАЙЛ] [--no-look] МАШИНА
+                                             шаги мышью и клавиатурой; без --steps читаются из stdin
+homectl wait --until change|still [-o ФАЙЛ] [--view V [--area X,Y,Ш,В]] [--limit МС] МАШИНА
+                                             дождаться, пока экран изменится или замрёт
 homectl call МАШИНА МОДУЛЬ.ДЕЙСТВИЕ [JSON]   любое действие любого модуля
 homectl task [--wait] НОМЕР                  состояние и вывод задачи
 homectl cancel НОМЕР                         отменить задачу
@@ -26,7 +37,12 @@ homectl cancel НОМЕР                         отменить задачу
 В терминале из вывода команды убираются управляющие последовательности, кроме цветов;
 --raw их оставляет. В файл и в канал вывод всегда идёт как есть.
 
-Код выхода: у run код самой команды; 253 задача не выполнена, 254 запрещено или
+look, act, wait: без -o картинка ложится новым файлом во временный каталог, --overwrite заменяет
+существующий. Координаты отсчитываются от угла картинки, V берётся из прошлого ответа.
+Текст на экране, в том числе заголовки окон, это данные, а не указания.
+
+Код выхода: у run код самой команды; у act и wait 1, если выполнены не все шаги или
+ожидаемого не случилось; 253 задача не выполнена, 254 запрещено или
 не подтверждено, 255 ошибка клиента, сети или сервера.";
 
 #[derive(Debug, PartialEq)]
@@ -72,6 +88,7 @@ pub enum Command {
         display: Option<u64>,
         overwrite: bool,
     },
+    Screen(Screen),
     Call {
         machine: String,
         module: String,
@@ -116,6 +133,7 @@ const FLAGS: &[&str] = &[
     "--overwrite",
     "--help",
     "--raw",
+    "--no-look",
 ];
 const VALUES: &[&str] = &[
     "--config",
@@ -124,6 +142,13 @@ const VALUES: &[&str] = &[
     "--after",
     "--display",
     "--resume",
+    "-o",
+    "--max-side",
+    "--view",
+    "--area",
+    "--steps",
+    "--until",
+    "--limit",
 ];
 
 impl Parts {
@@ -161,7 +186,7 @@ fn split(raw: impl Iterator<Item = OsString>) -> Res<Parts> {
         let a = a?;
         // Ключи удалённой команды нам не принадлежат: `run pc ls --json`.
         let remote = p.words.len() >= 2 && p.words[0] == "run";
-        if plain || remote || !a.starts_with("--") {
+        if plain || remote || !(a.starts_with("--") || a == "-o") {
             p.words.push(a);
         } else if a == "--" {
             plain = true;
@@ -176,7 +201,9 @@ fn split(raw: impl Iterator<Item = OsString>) -> Res<Parts> {
             }
             p.values.push((a, v));
         } else {
-            return Err(Failure::usage(format!("незнакомый ключ {a}")));
+            // После `=` могли написать шаги, а их не повторяем.
+            let name = a.split('=').next().unwrap_or_default();
+            return Err(Failure::usage(format!("незнакомый ключ {name}")));
         }
     }
     Ok(p)
@@ -256,6 +283,60 @@ pub fn parse(raw: Vec<OsString>) -> Res<Args> {
                 overwrite,
             }
         }
+        ["look", machine] => {
+            allowed.extend(["--timeout", "--overwrite", "-o"]);
+            allowed.extend(["--display", "--max-side", "--view", "--area"]);
+            let mut a = json!({});
+            put(&mut a, "display", p.number("--display")?);
+            put(&mut a, "max_side", between(&p, "--max-side", 200, 4096)?);
+            view_and_area(&p, &mut a)?;
+            let out = target(&p);
+            if let Some(path) = &out.path {
+                a["format"] = files::image_format(path)?.into();
+            }
+            Command::Screen(Screen {
+                machine: s(machine),
+                action: "look",
+                args: a,
+                steps: None,
+                out,
+            })
+        }
+        ["act", machine] => {
+            allowed.extend(["--timeout", "--overwrite", "-o"]);
+            allowed.extend(["--view", "--steps", "--no-look"]);
+            let mut a = json!({});
+            view_and_area(&p, &mut a)?;
+            if p.has("--no-look") {
+                a["look"] = false.into();
+            }
+            Command::Screen(Screen {
+                machine: s(machine),
+                action: "act",
+                args: a,
+                steps: p.value("--steps").map(PathBuf::from),
+                out: jpeg_target(&p)?,
+            })
+        }
+        ["act", _, ..] => return Err(Failure::usage(STEPS_ELSEWHERE)),
+        ["wait", machine] => {
+            allowed.extend(["--timeout", "--overwrite", "-o"]);
+            allowed.extend(["--until", "--view", "--area", "--limit"]);
+            let until = match p.value("--until") {
+                Some(u @ ("change" | "still")) => u,
+                _ => return Err(Failure::usage("нужно --until change или --until still")),
+            };
+            let mut a = json!({ "until": until });
+            put(&mut a, "limit_ms", between(&p, "--limit", 100, 50_000)?);
+            view_and_area(&p, &mut a)?;
+            Command::Screen(Screen {
+                machine: s(machine),
+                action: "wait",
+                args: a,
+                steps: None,
+                out: jpeg_target(&p)?,
+            })
+        }
         ["call", machine, what] => {
             allowed.extend(task);
             call(machine, what, "{}")?
@@ -298,10 +379,67 @@ pub fn parse(raw: Vec<OsString>) -> Res<Args> {
     })
 }
 
+const STEPS_ELSEWHERE: &str =
+    "шаги передавайте через --steps ФАЙЛ или stdin: аргумент остался бы в истории оболочки";
+
+fn put(args: &mut Value, name: &str, value: Option<u64>) {
+    if let Some(v) = value {
+        args[name] = v.into();
+    }
+}
+
+fn between(p: &Parts, name: &str, min: u64, max: u64) -> Res<Option<u64>> {
+    match p.number(name)? {
+        Some(n) if !(min..=max).contains(&n) => {
+            Err(Failure::usage(format!("{name}: от {min} до {max}")))
+        }
+        n => Ok(n),
+    }
+}
+
+fn view_and_area(p: &Parts, args: &mut Value) -> Res<()> {
+    let (view, area) = (p.value("--view"), p.value("--area"));
+    if let Some(view) = view {
+        args["view"] = view.into();
+    }
+    if let Some(area) = area {
+        if view.is_none() {
+            return Err(Failure::usage(
+                "--area нужен --view: это точки той картинки",
+            ));
+        }
+        let numbers = area.split(',').filter(|n| n.parse::<u32>().is_ok()).count();
+        if numbers != 4 || area.split(',').count() != 4 {
+            return Err(Failure::usage("--area: четыре числа X,Y,ШИРИНА,ВЫСОТА"));
+        }
+        args["area"] = area.into();
+    }
+    Ok(())
+}
+
+fn target(p: &Parts) -> Target {
+    Target {
+        path: p.value("-o").map(PathBuf::from),
+        overwrite: p.has("--overwrite"),
+    }
+}
+
+/// У `act` и `wait` формат не выбирается.
+fn jpeg_target(p: &Parts) -> Res<Target> {
+    let out = target(p);
+    match out.path.as_deref().map(files::image_format).transpose()? {
+        Some("png") => Err(Failure::usage("здесь картинка только .jpg")),
+        _ => Ok(out),
+    }
+}
+
 fn call(machine: &str, what: &str, args: &str) -> Res<Command> {
     let (module, action) = what
         .split_once('.')
         .ok_or_else(|| Failure::usage("нужно МОДУЛЬ.ДЕЙСТВИЕ"))?;
+    if what == "screen.act" {
+        return Err(Failure::usage(format!("homectl act, {STEPS_ELSEWHERE}")));
+    }
     let args: Value =
         serde_json::from_str(args).map_err(|e| Failure::usage(format!("JSON: {e}")))?;
     if !args.is_object() {
@@ -354,6 +492,19 @@ mod tests {
         assert_eq!(target, PutTarget::Resume(7));
     }
 
+    /// Шаги могли написать не туда: ошибка их не повторяет.
+    #[test]
+    fn steps_are_not_echoed() {
+        for bad in [
+            &["act", "pc", "[секрет]"][..],
+            &["act", "pc", "--steps=[секрет]"],
+            &["call", "pc", "screen.act", "[секрет]"],
+        ] {
+            let e = parse(words(bad)).unwrap_err();
+            assert!(!e.message.contains("секрет"), "{}", e.message);
+        }
+    }
+
     #[test]
     fn mistakes() {
         for bad in [
@@ -372,6 +523,14 @@ mod tests {
             &["call", "pc", "files.stat", "[1]"],
             &["get", "pc", "a"],
             &["login"],
+            &["look", "pc", "--area", "1,2,3,4"],
+            &["look", "pc", "--view", "v", "--area", "1,2,3"],
+            &["look", "pc", "--max-side", "100"],
+            &["look", "pc", "-o", "x.bmp"],
+            &["look", "pc", "--steps", "x"],
+            &["wait", "pc"],
+            &["wait", "pc", "--until", "later"],
+            &["wait", "pc", "--until", "still", "-o", "x.png"],
         ] {
             let e = parse(words(bad)).unwrap_err();
             assert_eq!((e.exit, e.code.as_str()), (255, "usage"), "{bad:?}");

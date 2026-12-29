@@ -70,6 +70,7 @@ fn deliver(app: &App, conn: &mut Connection, ready: Vec<Ready>, at: i64) -> Vec<
         let sent = app
             .hub
             .dispatch(machine, r.message, r.input, r.terminal, r.llm);
+        app.secrets.forget(id);
         let state = match sent {
             Dispatch::Sent => {
                 app.events.task(id, "sent");
@@ -150,13 +151,15 @@ struct Row {
     script: Option<i64>,
     approved: bool,
     input: Option<(i64, String)>,
+    /// В `args` скрытый вид.
+    secret: bool,
 }
 
 fn load(c: &Connection, id: i64) -> rusqlite::Result<Option<Row>> {
     c.query_row(
         "SELECT machine_id, coalesce(wakes, machine_id), module, action, args, run_as, timeout_ms,
                 state, ttl_s, expires_at, token_id, script_id, approved, size,
-                coalesce(sha256, '')
+                coalesce(sha256, ''), secret
          FROM tasks LEFT JOIN inputs ON task_id = id WHERE id = ?",
         [id],
         |r| {
@@ -176,6 +179,7 @@ fn load(c: &Connection, id: i64) -> rusqlite::Result<Option<Row>> {
                 script: r.get(11)?,
                 approved: r.get(12)?,
                 input: size.map(|s| r.get(14).map(|sha| (s, sha))).transpose()?,
+                secret: r.get(15)?,
             })
         },
     )
@@ -196,6 +200,7 @@ impl Row {
             run_as: &self.run_as,
             sha256: self.input.as_ref().map_or("", |(_, sha)| sha),
             script: self.script,
+            secret: self.secret,
         };
         llm::verdict(c, &request, at)
     }
@@ -277,6 +282,15 @@ pub fn send(
     if !machines::active(c, task.machine)? {
         return end(Outcome::state("cancelled"));
     }
+    let args = if task.secret {
+        match app.secrets.get(id) {
+            Some(held) => held.args,
+            // Обычно такие закрывает уже запуск сервера.
+            None => return end(Outcome::state("lost")),
+        }
+    } else {
+        stored_json(&task.args)
+    };
     let waits = task.ttl_s > 0;
     if waits && at >= task.expires_at {
         return end(offline());
@@ -319,7 +333,7 @@ pub fn send(
             return Ok(task.state);
         }
     }
-    let mut args = stored_json(&task.args);
+    let mut args = args;
     let input = task.input.map(|(size, sha256)| Input {
         path: app.storage.input(id),
         size: size as u64,

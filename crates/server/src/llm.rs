@@ -4,7 +4,7 @@ use crate::{
     api::{parse_id, stored_json, ApiError, IdPath, Json, Parsed},
     auth::Actor,
     db::{self, Audit},
-    machines, modules, queue, scripts,
+    machines, modules, queue, scripts, secret,
     tasks::present,
     util::{lock, now, random_token, sha256, valid_label},
     App, Shared,
@@ -130,6 +130,9 @@ pub struct Request<'a> {
     /// Пустая строка: файла нет или он ещё не принят.
     pub sha256: &'a str,
     pub script: Option<i64>,
+    /// В `args` скрытый вид: под него подошёл бы любой другой текст, поэтому «всегда» и
+    /// сценарии не действуют.
+    pub secret: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -244,7 +247,9 @@ pub fn verdict(c: &Connection, q: &Request, at: i64) -> rusqlite::Result<Verdict
         return Ok(Verdict::Deny("действие токену недоступно"));
     }
     let kind = modules::action(c, q.machine, q.module, q.action)?;
-    if name == "exec.shell" || kind.as_ref().is_some_and(|k| k.interactive) {
+    if modules::always_live(q.module, q.action).is_some()
+        || kind.as_ref().is_some_and(|k| k.interactive)
+    {
         return Ok(Verdict::Deny("интерактивные действия только из панели"));
     }
     let mode = mode_of(c, q.token, q.machine, at)?;
@@ -263,13 +268,14 @@ pub fn verdict(c: &Connection, q: &Request, at: i64) -> rusqlite::Result<Verdict
         "SELECT EXISTS (SELECT 1 FROM grants
                         WHERE token_id = ?1 AND machine_id = ?2 AND expires_at > ?3)
              OR EXISTS (SELECT 1 FROM rules
-                        WHERE token_id = ?1 AND machine_id = ?2 AND module = ?4 AND action = ?5
+                        WHERE NOT ?9 AND token_id = ?1 AND machine_id = ?2
+                          AND module = ?4 AND action = ?5
                           AND args = ?6 AND run_as = ?7 AND sha256 = ?8)",
-        params![q.token, q.machine, at, q.module, q.action, q.args, q.run_as, q.sha256],
+        params![q.token, q.machine, at, q.module, q.action, q.args, q.run_as, q.sha256, q.secret],
         |r| r.get(0),
     )?;
     let saved = match q.script {
-        Some(id) if mode == "scripts" => scripts::still_same(c, id, q)?,
+        Some(id) if mode == "scripts" && !q.secret => scripts::still_same(c, id, q)?,
         _ => false,
     };
     Ok(if allowed || saved {
@@ -502,6 +508,7 @@ pub async fn stop(
 
 pub async fn approvals(State(app): State<Shared>) -> Result<Json, ApiError> {
     let online = app.hub.online();
+    let a = app.clone();
     let body = app
         .db
         .call(move |c| {
@@ -509,20 +516,28 @@ pub async fn approvals(State(app): State<Shared>) -> Result<Json, ApiError> {
             let approvals: Vec<Value> = c
                 .prepare(
                     "SELECT id, token_id, coalesce(wakes, machine_id), module, action, args,
-                            run_as, approval_until, size, sha256, machine_id, ttl_s
+                            run_as, approval_until, size, sha256, machine_id, ttl_s, secret
                      FROM tasks LEFT JOIN inputs ON task_id = id
                      WHERE state = 'pending_approval' AND approval_until > ? ORDER BY id",
                 )?
                 .query_map([at], |r| {
                     let size: Option<i64> = r.get(8)?;
                     let sha256: Option<String> = r.get(9)?;
+                    let id: i64 = r.get(0)?;
+                    // Разрешая «•••», владелец разрешил бы что угодно: ему видно настоящее.
+                    let held = if r.get(12)? { a.secrets.get(id) } else { None };
+                    let (args, secret) = match held {
+                        Some(held) => (held.args, held.names),
+                        None => (stored_json(&r.get::<_, String>(5)?), Vec::new()),
+                    };
                     Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
+                        "id": id,
                         "token": r.get::<_, i64>(1)?,
                         "machine": r.get::<_, i64>(2)?,
                         "module": r.get::<_, String>(3)?,
                         "action": r.get::<_, String>(4)?,
-                        "args": stored_json(&r.get::<_, String>(5)?),
+                        "args": args,
+                        "secret": secret,
                         "run_as": r.get::<_, String>(6)?,
                         "expires_at": r.get::<_, i64>(7)?,
                         "input": size.map(|s| json!({"size": s, "sha256": sha256})),
@@ -588,20 +603,27 @@ pub async fn decide(
         ));
     }
     let (found, _) = queue::call(&app, move |app, c, at, out| {
-        let task: Option<(i64, i64)> = c
+        let task: Option<(i64, i64, bool)> = c
             .query_row(
-                "SELECT token_id, coalesce(wakes, machine_id) FROM tasks
+                "SELECT token_id, coalesce(wakes, machine_id), secret FROM tasks
                      WHERE id = ? AND token_id IS NOT NULL",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((token, machine)) = task else {
-            return Ok(None);
+        let Some((token, machine, secret)) = task else {
+            return Ok(Err(ApiError::not_found()));
         };
         // Опоздавшее нажатие не должно оставить после себя «всегда».
         if !queue::pending(c, id, at)? {
-            return Ok(Some(false));
+            return Ok(Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "already_decided",
+                "запрос уже закрыт",
+            )));
+        }
+        if secret && decision == "always" {
+            return Ok(Err(secret::refused("«всегда» для них запрещено")));
         }
         match decision.as_str() {
             "always" => {
@@ -632,18 +654,11 @@ pub async fn decide(
         };
         db::audit(c, at, audit)?;
         queue::review(app, c, token, at, out)?;
-        Ok(Some(true))
+        Ok(Ok(()))
     })
     .await?;
-    match found {
-        Some(true) => Ok(Json(StatusCode::OK, json!({"ok": true}))),
-        Some(false) => Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "already_decided",
-            "запрос уже закрыт",
-        )),
-        None => Err(ApiError::not_found()),
-    }
+    found?;
+    Ok(Json(StatusCode::OK, json!({"ok": true})))
 }
 
 pub async fn delete_rule(
@@ -768,6 +783,7 @@ mod tests {
             run_as: "user",
             sha256: "",
             script: None,
+            secret: false,
         }
     }
 
@@ -805,25 +821,26 @@ mod tests {
             of("other", "list"),
             // Не разрешается ни в каком режиме.
             of("exec", "shell"),
+            of("screen", "control"),
             of("files", "live"),
             of("core", "uninstall"),
             of("core", "module_install"),
         ];
         let line = |at| asked.iter().map(|q| letter(&c, q, at)).collect::<String>();
-        assert_eq!(line(0), "rraaaaadddd", "по умолчанию ask");
+        assert_eq!(line(0), "rraaaaaddddd", "по умолчанию ask");
         for (name, want) in [
-            ("off", "ddddddddddd"),
-            ("readonly", "rrddddddddd"),
-            ("ask", "rraaaaadddd"),
-            ("scripts", "rraaaaadddd"),
-            ("full", "rrrrrrrdddd"),
+            ("off", "dddddddddddd"),
+            ("readonly", "rrdddddddddd"),
+            ("ask", "rraaaaaddddd"),
+            ("scripts", "rraaaaaddddd"),
+            ("full", "rrrrrrrddddd"),
         ] {
             mode(&c, name, None);
             assert_eq!(line(0), want, "{name}");
         }
         mode(&c, "full", Some(100));
-        assert_eq!(line(99), "rrrrrrrdddd");
-        assert_eq!(line(100), "rraaaaadddd");
+        assert_eq!(line(99), "rrrrrrrddddd");
+        assert_eq!(line(100), "rraaaaaddddd");
         // Подпись не подтверждена: пометке «безопасно» верить нельзя.
         c.execute("UPDATE modules SET signed = 0", []).unwrap();
         assert_eq!(letter(&c, &of("files", "list"), 100), 'a');
@@ -889,6 +906,15 @@ mod tests {
         ] {
             assert_eq!(letter(&c, &other, 0), 'a');
         }
+        let hidden = Request {
+            secret: true,
+            ..exact()
+        };
+        assert_eq!(
+            letter(&c, &hidden, 0),
+            'a',
+            "скрытому виду правило не верит"
+        );
         mode(&c, "readonly", None);
         assert_eq!(letter(&c, &exact(), 0), 'd', "readonly сильнее «всегда»");
         mode(&c, "ask", None);
@@ -918,6 +944,11 @@ mod tests {
         mode(&c, "scripts", None);
         assert_eq!(letter(&c, &q(), 0), 'r');
         assert_eq!(letter(&c, &of("exec", "run"), 0), 'a');
+        let hidden = Request {
+            secret: true,
+            ..q()
+        };
+        assert_eq!(letter(&c, &hidden, 0), 'a');
         for change in ["args = '{\"cmd\":1}'", "args = '{}', machines = '[2]'"] {
             c.execute(&format!("UPDATE scripts SET {change}"), [])
                 .unwrap();

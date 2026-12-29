@@ -5,7 +5,7 @@ use std::{io, path::Path, time::Duration};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
-    sync::{mpsc, Semaphore},
+    sync::{mpsc, Semaphore, SemaphorePermit},
     time::timeout,
 };
 
@@ -35,15 +35,10 @@ impl Window {
             .add_permits(usize::try_from(bytes).unwrap_or(room).min(room));
     }
 
-    /// `false`: окно закрыто, получателя больше нет.
-    async fn take(&self, bytes: usize) -> bool {
-        match self.0.acquire_many(bytes as u32).await {
-            Ok(permit) => {
-                permit.forget();
-                true
-            }
-            Err(_) => false,
-        }
+    /// Место для `bytes`. Пока данные не отправлены (`forget`), его можно вернуть, бросив.
+    /// `None`: окно закрыто, получателя больше нет.
+    pub async fn room(&self, bytes: usize) -> Option<SemaphorePermit<'_>> {
+        self.0.acquire_many(bytes as u32).await.ok()
     }
 
     pub fn close(&self) {
@@ -62,9 +57,15 @@ impl Window {
                 stream,
                 bytes: chunk.to_vec(),
             };
-            if !self.take(chunk.len()).await || down.send(msg).await.is_err() {
+            let Some(room) = self.room(chunk.len()).await else {
                 return false;
-            }
+            };
+            // Ушедшая здесь вкладка не должна унести с собой часть окна.
+            let Ok(slot) = down.reserve().await else {
+                return false;
+            };
+            room.forget();
+            slot.send(msg);
         }
         true
     }
@@ -113,7 +114,10 @@ mod tests {
     #[test]
     fn window_blocks_saturates_and_closes() {
         let w = Window::default();
-        let soon = |n| w.take(n).now_or_never();
+        let soon = |n| {
+            let room = w.room(n).now_or_never()?;
+            Some(room.map(SemaphorePermit::forget).is_some())
+        };
         assert_eq!(soon(INITIAL_WINDOW as usize), Some(true));
         assert_eq!(soon(1), None);
         w.grant(10);
@@ -121,6 +125,8 @@ mod tests {
         w.grant(u64::MAX);
         w.grant(u64::MAX);
         assert_eq!(w.0.available_permits(), MAX_WINDOW);
+        assert_eq!(w.room(9).now_or_never().map(|r| r.is_some()), Some(true));
+        assert_eq!(w.0.available_permits(), MAX_WINDOW, "брошенное вернулось");
         w.close();
         assert_eq!(soon(1), Some(false));
     }

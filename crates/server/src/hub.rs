@@ -349,6 +349,15 @@ impl Hub {
         })
     }
 
+    /// Модуль экрана ответил вкладке.
+    pub fn answered(&self, conn: u64, id: u64, viewer: u64) {
+        self.with(conn, id, |t| {
+            if let Some(terminal) = &t.terminal {
+                terminal.answered(viewer);
+            }
+        });
+    }
+
     pub fn data(&self, conn: u64, id: u64, stream: u8, bytes: &[u8]) -> Data {
         let mut h = lock(&self.inner);
         let room = MAX_HELD.saturating_sub(h.held);

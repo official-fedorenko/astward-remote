@@ -10,9 +10,9 @@ use crate::{
     llm::{self, canonical, Verdict},
     machines, modules, provision,
     queue::{self, APPROVAL_S},
-    scripts,
+    scripts, secret,
     storage::{self, quota_left},
-    terminal::{close_if_abandoned, Terminal},
+    terminal::{close_if_abandoned, Terminal, View},
     util::{clip, hex, lock, log, now, sha256, valid_label},
     wol, App, Shared,
 };
@@ -94,6 +94,8 @@ enum What {
 struct Repeat {
     id: String,
     body: Vec<u8>,
+    /// Вместо `body`, если в запросе есть скрытое.
+    marked: Vec<u8>,
 }
 
 struct Order {
@@ -170,14 +172,27 @@ fn check(body: NewTask) -> Result<What, ApiError> {
 }
 
 struct Resolved {
-    interactive: bool,
+    /// Интерактивное действие и чем его открывать.
+    live: Option<View>,
     timeout_ms: Option<u64>,
 }
 
 /// Сверка запроса с манифестом модуля на машине. `None`: манифест неизвестен.
 fn resolve(spec: &Spec, kind: Option<modules::Kind>, group: bool) -> Result<Resolved, ApiError> {
-    let interactive = kind.as_ref().is_some_and(|k| k.interactive)
-        || (spec.module == "exec" && spec.action == "shell");
+    let declared = match kind.as_ref().filter(|k| k.interactive) {
+        None => None,
+        Some(k) => match k.live.as_deref() {
+            None => Some(View::Terminal),
+            Some("screen") => Some(View::Screen),
+            Some(_) => {
+                return Err(ApiError::not_supported(
+                    "такое живое действие: модуль новее сервера",
+                ))
+            }
+        },
+    };
+    let live = modules::always_live(&spec.module, &spec.action).or(declared);
+    let interactive = live.is_some();
     match (&spec.input, &kind) {
         (Some(_), None) => {
             return Err(ApiError::bad_request(
@@ -210,10 +225,7 @@ fn resolve(spec: &Spec, kind: Option<modules::Kind>, group: bool) -> Result<Reso
         None if spec.input.is_some() => Some(INPUT_TIMEOUT_MS),
         None => Some(DEFAULT_TIMEOUT_MS),
     };
-    Ok(Resolved {
-        interactive,
-        timeout_ms,
-    })
+    Ok(Resolved { live, timeout_ms })
 }
 
 pub fn run_as_name(run_as: RunAsWire) -> &'static str {
@@ -228,7 +240,9 @@ pub async fn create(
     Extension(actor): Extension<Actor>,
     Parsed(raw): Parsed<Value>,
 ) -> Result<Json, ApiError> {
-    let hash = sha256(canonical(&raw).as_bytes());
+    let text = canonical(&raw);
+    let (hash, marked) = (sha256(text.as_bytes()), app.secrets.mark(&text));
+    drop(text);
     let mut body: NewTask =
         serde_json::from_value(raw).map_err(|e| ApiError::bad_request(format!("JSON: {e}")))?;
     let (target, group) = match (body.machine.take(), body.group.take()) {
@@ -241,7 +255,11 @@ pub async fn create(
         }
     };
     let repeat = match body.request_id.take() {
-        Some(id) if valid_label(&id) && id.chars().count() <= 64 => Some(Repeat { id, body: hash }),
+        Some(id) if valid_label(&id) && id.chars().count() <= 64 => Some(Repeat {
+            id,
+            body: hash,
+            marked,
+        }),
         Some(_) => return Err(ApiError::bad_request("request_id: 1-64 знака")),
         None => None,
     };
@@ -342,8 +360,10 @@ impl Made {
 
 struct Recorded {
     made: Made,
-    interactive: bool,
+    live: Option<View>,
     empty_input: bool,
+    /// Настоящие аргументы задач, у которых записан скрытый вид.
+    secrets: Vec<(i64, secret::Held)>,
 }
 
 /// Записывает задачи и отправляет их. Вызывать через `detached`: если клиент отключится,
@@ -352,14 +372,23 @@ async fn launch(app: Shared, actor: Actor, order: Order, target: Target) -> Resu
     let online = app.hub.online();
     let (who, limits) = (actor.clone(), app.limits);
     // Запись и отправка в разных транзакциях: у отправленной задачи номер точно сохранён.
+    let a = app.clone();
     let recorded = app
         .db
-        .call(move |c| record(c, &who, order, target, &online, limits))
+        .run(move |conn| {
+            let mut made = db::with_tx(conn, |c| record(c, &who, order, target, &online, limits))?;
+            // Ещё в потоке базы: подтверждение не должно опередить настоящие аргументы.
+            if let Ok(made) = &mut made {
+                a.secrets.put(std::mem::take(&mut made.secrets));
+            }
+            Ok(made)
+        })
         .await??;
     let Recorded {
         mut made,
-        interactive,
+        live,
         empty_input,
+        ..
     } = recorded;
     if !made.new {
         return Ok(made);
@@ -373,7 +402,7 @@ async fn launch(app: Shared, actor: Actor, order: Order, target: Target) -> Resu
             }
             "pending_approval" => app.events.approval(id),
             "queued" => {
-                let terminal = interactive.then(|| Terminal::new(actor.session.clone()));
+                let terminal = live.map(|view| Terminal::new(view, actor.session.clone()));
                 let t = terminal.clone();
                 let sent = queue::call(&app, move |app, c, at, out| {
                     queue::send(app, c, id, t, at, out)
@@ -410,7 +439,7 @@ fn repeated(
     let Some((body, ids)) = found else {
         return Ok(None);
     };
-    if body != repeat.body {
+    if body != repeat.body && body != repeat.marked {
         return Ok(Some(Err(ApiError::new(
             StatusCode::CONFLICT,
             "request_id_reused",
@@ -429,7 +458,9 @@ fn repeated(
 struct Plan {
     /// Кому уйдёт задача.
     machine: i64,
+    /// То, что ляжет в базу: у скрытого скрытый вид.
     args: Value,
+    held: Option<secret::Held>,
     timeout_ms: Option<u64>,
     /// Спящая машина, если будим её через соседа.
     wakes: Option<i64>,
@@ -451,8 +482,9 @@ fn record(
         if let Some(found) = repeated(c, owner, repeat, at)? {
             return Ok(found.map(|made| Recorded {
                 made,
-                interactive: false,
+                live: None,
                 empty_input: false,
+                secrets: Vec::new(),
             }));
         }
     }
@@ -506,21 +538,33 @@ fn record(
     let run_as = run_as_name(spec.run_as);
     let wake = spec.module == "core" && spec.action == "wol";
     let conflict = |code, text| Ok(Err(ApiError::new(StatusCode::CONFLICT, code, text)));
-    let asked = canonical(&spec.args);
     let mut plan = Vec::new();
-    let mut interactive = false;
+    let mut live = None;
     for machine in machines {
         let kind = modules::action(c, machine, &spec.module, &spec.action)?;
         let how = match resolve(&spec, kind, group) {
             Ok(how) => how,
             Err(e) => return Ok(Err(e)),
         };
-        if how.interactive && ttl_s > 0 {
+        if how.live.is_some() && ttl_s > 0 {
             return Ok(Err(ApiError::bad_request(
                 "ttl_s: интерактивное действие в очередь не ставится",
             )));
         }
-        interactive |= how.interactive;
+        live = live.or(how.live);
+        let rule = secret::rule(c, Some(machine), &spec.module, &spec.action)?;
+        let (args, held) = match rule.hide(&spec.args) {
+            None => (spec.args.clone(), None),
+            Some(_) if ttl_s > 0 => {
+                return Ok(Err(ApiError::bad_request(
+                    "ttl_s: задача со скрытыми аргументами в очередь не ставится",
+                )))
+            }
+            Some((view, names)) => {
+                let args = spec.args.clone();
+                (view, Some(secret::Held { args, names }))
+            }
+        };
         let mut state = "queued";
         if let Some(token) = who.token {
             let request = llm::Request {
@@ -528,10 +572,11 @@ fn record(
                 machine,
                 module: &spec.module,
                 action: &spec.action,
-                args: &asked,
+                args: &canonical(&args),
                 run_as,
                 sha256: "",
                 script,
+                secret: held.is_some(),
             };
             match llm::verdict(c, &request, at)? {
                 Verdict::Run => {}
@@ -555,7 +600,8 @@ fn record(
         }
         let mut one = Plan {
             machine,
-            args: spec.args.clone(),
+            args,
+            held,
             timeout_ms: how.timeout_ms,
             wakes: None,
             state,
@@ -611,14 +657,16 @@ fn record(
         }
     }
 
+    let hidden = plan.iter().any(|p| p.held.is_some());
+    let mut secrets = Vec::new();
     let mut tasks = Vec::new();
     for p in plan {
         let text = canonical(&p.args);
         c.execute(
             "INSERT INTO tasks (machine_id, module, action, args, run_as, timeout_ms, state,
                                 created_by, created_at, token_id, script_id, ttl_s, expires_at,
-                                approval_until, wakes, bytes)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                approval_until, wakes, bytes, secret)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 p.machine,
                 spec.module,
@@ -636,6 +684,7 @@ fn record(
                 (p.state == "pending_approval").then_some(at + APPROVAL_S),
                 p.wakes,
                 (ROW_BYTES + text.len()) as i64,
+                p.held.is_some(),
             ],
         )?;
         let id = c.last_insert_rowid();
@@ -659,18 +708,21 @@ fn record(
         };
         db::audit(c, at, audit)?;
         tasks.push((id, p.state.to_owned()));
+        secrets.extend(p.held.map(|held| (id, held)));
     }
     if let Some(repeat) = &order.repeat {
+        let body = if hidden { &repeat.marked } else { &repeat.body };
         let ids: Vec<i64> = tasks.iter().map(|(id, _)| *id).collect();
         c.execute(
             "INSERT OR REPLACE INTO requests (token_id, request_id, body, tasks, created_at)
              VALUES (?, ?, ?, ?, ?)",
-            params![owner, repeat.id, repeat.body, json!(ids).to_string(), at],
+            params![owner, repeat.id, body, json!(ids).to_string(), at],
         )?;
     }
     Ok(Ok(Recorded {
         made: Made { new: true, tasks },
-        interactive,
+        live,
+        secrets,
         empty_input: spec.input.is_some_and(|i| i.size == 0),
     }))
 }
@@ -795,6 +847,7 @@ pub fn close(
     at: i64,
 ) -> rusqlite::Result<()> {
     store(c, id, &outcome, &Output::default(), at)?;
+    app.secrets.forget(id);
     if c.execute("DELETE FROM inputs WHERE task_id = ?", [id])? > 0 {
         storage::remove(&app.storage.input(id));
     }
@@ -951,12 +1004,13 @@ fn store(
 }
 
 /// При запуске: у агентов прежнего процесса итог уже не узнать. Очередь и запросы подтверждения
-/// остаются.
+/// остаются, кроме задач со скрытыми аргументами: настоящих больше нет.
 pub fn lose_all_unfinished(c: &Connection, at: i64) -> rusqlite::Result<()> {
     let ids: Vec<i64> = c
         .prepare(
             "SELECT id FROM tasks WHERE state IN ('sent','running')
              OR (state = 'queued' AND ttl_s = 0)
+             OR (secret AND state IN ('awaiting_input','pending_approval','queued'))
              OR (state = 'awaiting_input' AND id IN
                  (SELECT task_id FROM inputs WHERE received = size))",
         )?
@@ -1022,7 +1076,7 @@ fn load(c: &Connection, id: i64, llm: bool) -> rusqlite::Result<Option<(Value, O
     let task = c
         .query_row(
             "SELECT iif(?2, coalesce(wakes, machine_id), machine_id), module, action, args, run_as,
-                    state, created_at, exit_code, result, error_code, error_message, created_by
+                    state, created_at, exit_code, result, error_code, error_message, created_by, secret
              FROM tasks WHERE id = ?1",
             params![id, llm],
             |r| {
@@ -1036,6 +1090,7 @@ fn load(c: &Connection, id: i64, llm: bool) -> rusqlite::Result<Option<(Value, O
                     "module": r.get::<_, String>(1)?,
                     "action": r.get::<_, String>(2)?,
                     "args": stored_json(&r.get::<_, String>(3)?),
+                    "secret": r.get::<_, bool>(12)?,
                     "run_as": r.get::<_, String>(4)?,
                     "state": r.get::<_, String>(5)?,
                     "created_at": r.get::<_, i64>(6)?,
@@ -1091,7 +1146,8 @@ pub async fn list(
             c.prepare(
                 "SELECT id, iif(?5 IS NULL, machine_id, coalesce(wakes, machine_id)) AS seen,
                         module, action, iif(length(args) <= 4096, args, 'null'),
-                        run_as, state, created_at, exit_code, error_code, error_message, created_by
+                        run_as, state, created_at, exit_code, error_code, error_message, created_by,
+                        secret
                  FROM tasks
                  WHERE id < ?1 AND (?2 IS NULL OR seen = ?2) AND (?3 IS NULL OR state = ?3)
                    AND (?5 IS NULL OR token_id = ?5)
@@ -1115,6 +1171,7 @@ pub async fn list(
                         "module": r.get::<_, String>(2)?,
                         "action": r.get::<_, String>(3)?,
                         "args": stored_json(&r.get::<_, String>(4)?),
+                        "secret": r.get::<_, bool>(12)?,
                         "run_as": r.get::<_, String>(5)?,
                         "state": r.get::<_, String>(6)?,
                         "created_at": r.get::<_, i64>(7)?,
@@ -1208,6 +1265,7 @@ mod tests {
             Some(modules::Kind {
                 file_input,
                 interactive,
+                live: None,
                 dangerous: true,
             })
         };
@@ -1229,6 +1287,21 @@ mod tests {
         assert_eq!(timeout(file.clone(), kind(false, false)), None);
         assert_eq!(timeout(file.clone(), None), None);
         assert_eq!(timeout(shell.clone(), None), Some(None));
+        let screen = json!({"module": "x", "action": "y"});
+        let live = |live: &str| {
+            let mut k = kind(false, true);
+            if let Some(k) = &mut k {
+                k.live = Some(live.into());
+            }
+            resolve(&spec(screen.clone()), k, false)
+                .ok()
+                .map(|r| r.live)
+        };
+        assert_eq!(live("screen"), Some(Some(View::Screen)));
+        assert_eq!(live("later"), None);
+        let known = json!({"module": "screen", "action": "view"});
+        let known = resolve(&spec(known), None, false).ok().map(|r| r.live);
+        assert_eq!(known, Some(Some(View::Screen)));
         assert!(resolve(&spec(file), kind(true, false), true).is_err());
         assert!(resolve(&spec(shell), None, true).is_err());
     }

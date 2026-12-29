@@ -185,7 +185,7 @@ async fn events_and_list() {
     );
     let id = s.run_task(machine).await;
     agent.expect_task(id).await;
-    agent.data(id, 1, b"secret output").await;
+    agent.data(id, 1, b"private output").await;
     agent.done(id, Status::Ok).await;
     loop {
         let e = text(&mut events).await;
@@ -208,7 +208,7 @@ async fn events_and_list() {
     assert_eq!(ids(&r), [last, id]);
     assert_eq!(r.body["tasks"][0]["args"], Value::Null);
     assert_eq!(r.body["tasks"][1]["args"], json!({"cmd": "x"}));
-    assert!(!r.body.to_string().contains("secret"));
+    assert!(!r.body.to_string().contains("private"));
     for (query, want) in [
         (format!("machine={machine}&state=ok"), vec![id]),
         (format!("before={last}"), vec![id]),

@@ -756,6 +756,11 @@ impl Link<'_> {
                     tokio::spawn(inputs::resume(input, m.id, m.data, window, down));
                 }
             }
+            Control::Event(m) if m.name == "viewer" => {
+                if let Some(viewer) = m.data["id"].as_u64() {
+                    app.hub.answered(conn, m.id, viewer);
+                }
+            }
             Control::Credit(m) => self.credit(m),
             Control::UpdateGet(m) => return self.update_get(m).await,
             Control::ModuleManifest(m) => self.manifest(m).await,

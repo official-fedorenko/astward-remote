@@ -202,7 +202,14 @@ const CODES = {
   agent_too_old: 'Программа на сервере слишком старая для установщика. Загрузите новую сборку агента в разделе «Модули».',
   up_to_date: 'На машине уже последняя версия агента.',
   no_display: 'На машине не нашлось монитора.',
-  screen_locked: 'Экран заблокирован: снять его нельзя, пока пользователь не войдёт.',
+  screen_locked: 'Экран заблокирован: пока пользователь не войдёт, он недоступен.',
+  secure_desktop: 'Windows на той машине просит разрешение администратора. Ответить можно только на ней самой.',
+  view_changed: 'Монитор на той машине изменился, нужен новый снимок.',
+  stopped_by_user: 'На той машине нажали «Остановить». Управление экраном закрыто на 10 минут.',
+  replaced: 'Экран открыли в другом месте, здесь показ закончен.',
+  idle: 'Долго не было действий, показ экрана закончен.',
+  unsupported: 'На этой системе управление экраном не работает.',
+  secret_args: 'В этой команде скрытый текст: сохранить её или разрешить навсегда нельзя.',
   black_screen: 'Экран полностью чёрный: он выключен или закрыт от захвата.',
   too_many_attempts: 'Слишком много попыток входа. Подождите 15 минут.',
 };
@@ -341,7 +348,7 @@ function normalModule(row) {
       dangerous: a.dangerous !== false || m.name === 'exec',
       interactive: a.interactive === true, input: a.input === 'file' ? 'file' : null,
       args: arr(a.args).filter((x) => isObj(x) && typeof x.name === 'string').map((x) => ({
-        name: x.name, type: String(x.type ?? 'string'), required: x.required === true,
+        name: x.name, type: String(x.type ?? 'string'), required: x.required === true, secret: x.secret === true,
         title: typeof x.title === 'string' ? x.title : '',
       })),
     })),
@@ -677,7 +684,8 @@ async function wake(id, ms, signal) {
 /** Запросы без ответа: задача могла создаться. Повтор того же действия идёт с прежним номером. */
 const unanswered = new Map();
 /** Их повтор безвреден, а прежняя задача принесла бы устаревший ответ. */
-const HARMLESS = new Set(['files.list', 'files.stat', 'files.read', 'processes.list', 'screenshot.list', 'screenshot.capture', 'exec.shell']);
+const HARMLESS = new Set(['files.list', 'files.stat', 'files.read', 'processes.list', 'screenshot.list', 'screenshot.capture', 'exec.shell',
+  'screen.info', 'screen.look', 'screen.wait', 'screen.view', 'screen.control']);
 
 /** Позже то же действие скорее новое, чем повтор: прежний номер вернул бы старую задачу. */
 const REPEAT_S = 600;
@@ -758,6 +766,46 @@ function argList(args) {
   ]));
 }
 
+const BUTTONS = { left: '', right: 'правой кнопкой ', middle: 'средней кнопкой ' };
+const TIMES = { 2: 'дважды ', 3: 'трижды ' };
+const xy = (x, y) => clean(`${x}, ${y}`);
+
+/** Текст, который введёт ассистент. Enter показан отдельно: в окне команд он запускает набранное. */
+function typing(s) {
+  const text = String(s.text);
+  const show = () => h('code', { class: 'pre' }, text.split(/([\n\t])/).map((p) => (p === '\n' ? h('kbd', null, 'Enter') : p === '\t' ? h('kbd', null, 'Tab') : clean(p))));
+  if (text === '•••') return 'ввести текст (скрыт)';
+  if (s.hide !== true) return ['ввести: ', show()];
+  const box = h('span', null, `ввести скрытый текст, ${count([...text].length, 'знак', 'знака', 'знаков')} `, h('button', { type: 'button', onclick: () => fill(box, 'ввести скрытый текст: ', show()) }, 'Показать'));
+  return box;
+}
+
+/** Шаг `screen.act` словами или null, если он незнаком: тогда его видно как есть. */
+function stepText(s) {
+  if (!isObj(s)) return null;
+  const how = Object.hasOwn(BUTTONS, s.button ?? 'left') ? BUTTONS[s.button ?? 'left'] : `кнопкой «${clean(s.button)}» `;
+  switch (s.do) {
+    case 'move': return ['навести мышь на ', xy(s.x, s.y)];
+    case 'click': return ['щёлкнуть ', TIMES[s.count] ?? '', how, s.hold && ['с зажатой ', h('kbd', null, clean(s.hold)), ' '], xy(s.x, s.y)];
+    case 'drag': return ['перетащить ', how, 'из ', xy(s.x, s.y), ' в ', xy(s.to_x, s.to_y)];
+    case 'scroll': return ['прокрутить', s.dy ? ` ${s.dy > 0 ? 'вниз' : 'вверх'} на ${clean(Math.abs(s.dy))}` : '', s.dx ? ` ${s.dx > 0 ? 'вправо' : 'влево'} на ${clean(Math.abs(s.dx))}` : '', ' в точке ', xy(s.x, s.y)];
+    case 'key': return ['нажать ', h('kbd', null, clean(s.keys)), s.count > 1 && ` ${count(Number(s.count), 'раз', 'раза', 'раз')}`];
+    case 'text': return typing(s);
+    case 'wait': return s.until === undefined ? `подождать ${clean((s.ms ?? 0) / 1000)} с` : [s.until === 'still' ? 'дождаться, пока экран замрёт' : s.until === 'change' ? 'дождаться, пока экран изменится' : `дождаться «${clean(s.until)}»`, s.ms !== undefined && `, не дольше ${clean(s.ms / 1000)} с`];
+    case 'expect': return ['проверить, что открыто окно «', bdi(s.window), '», иначе остановиться'];
+    default: return null;
+  }
+}
+
+/** Параметры задачи; шаги управления экраном словами. */
+function taskArgs({ module, action, args }) {
+  let steps = null;
+  if (module === 'screen' && action === 'act' && typeof args?.steps === 'string') try { steps = JSON.parse(args.steps); } catch { /* покажем как есть */ }
+  if (!Array.isArray(steps)) return argList(args);
+  const { steps: _, ...rest } = args;
+  return [h('ol', { class: 'steps' }, steps.map((s) => h('li', null, stepText(s) ?? h('code', null, clean(JSON.stringify(s)))))), Object.keys(rest).length > 0 && argList(rest)];
+}
+
 /** Живой вид одной задачи. `full` добавляет параметры и повтор: для отдельной страницы. */
 function taskView(id, { signal, full, onend }) {
   const head = h('div', { class: 'row' });
@@ -798,7 +846,7 @@ function taskView(id, { signal, full, onend }) {
     if (full && first) {
       fill(params, h('h2', null, 'Что выполнено'), h('p', null, 'Модуль ', h('code', null, clean(t.module)), ', действие ', h('code', null, clean(t.action)),
         ', машина ', machine(t.machine) ? h('a', { href: `#/m/${t.machine}` }, bdi(machineName(t.machine))) : machineName(t.machine),
-        t.run_as === 'system' ? ', от имени системы' : ''), argList(t.args));
+        t.run_as === 'system' ? ', от имени системы' : ''), taskArgs(t), t.secret && h('p', { class: 'muted' }, 'Введённый текст в журнале не хранится.'));
     }
     first = false;
     output(t);
@@ -1322,8 +1370,8 @@ function groupView({ signal, params: [group] }) {
 
 // ---------- Экран машины ----------
 
-const TABS = [['cmd', 'Команда'], ['term', 'Терминал'], ['files', 'Файлы'], ['ps', 'Процессы'], ['shot', 'Экран'], ['mods', 'Модули'], ['act', 'Действия'], ['info', 'Сведения']];
-const tabViews = { cmd: cmdTab, term: termTab, files: filesTab, ps: psTab, shot: shotTab, mods: modsTab, act: actTab, info: infoTab };
+const TABS = [['cmd', 'Команда'], ['term', 'Терминал'], ['files', 'Файлы'], ['ps', 'Процессы'], ['screen', 'Экран'], ['shot', 'Снимок'], ['mods', 'Модули'], ['act', 'Действия'], ['info', 'Сведения']];
+const tabViews = { cmd: cmdTab, term: termTab, files: filesTab, ps: psTab, screen: screenTab, shot: shotTab, mods: modsTab, act: actTab, info: infoTab };
 
 function machineView(ctx) {
   const id = Number(ctx.params[0]);
@@ -1809,6 +1857,27 @@ function psTab(ctx) {
   });
 }
 
+// ---------- Экран ----------
+
+function screenTab(ctx) {
+  if (!isWin(ctx.m)) return note('Смотреть экран и управлять им можно только у машин с Windows.');
+  return needs(ctx, 'screen', ({ id, signal }) => {
+    const el = h('div', { class: 'stack' }, h('p', { class: 'muted' }, 'Загрузка…'));
+    const load = async () => {
+      let mod;
+      try { mod = await import('/assets/screen.js'); } catch {
+        // Неудачную загрузку модуля браузер запоминает: помогает только новая страница.
+        return void fill(el, note('Не удалось загрузить управление экраном. ', button('Обновить страницу', () => location.reload())));
+      }
+      if (signal.aborted) return;
+      const m = { id, name: machineName(id), online: machine(id)?.online === true };
+      fill(el, mod.screenView({ machine: m, api, create, wsUrl, h, button, toast, explain, reason: (t) => new TaskFailed(t).message, signal }).el);
+    };
+    load();
+    return el;
+  });
+}
+
 function shotTab(ctx) {
   return needs(ctx, 'screenshot', ({ id, m, signal }) => {
     const k = keep(id);
@@ -1999,6 +2068,7 @@ function actionForm(m, mod, a, signal) {
   const head = h('summary', null, title, danger && h('span', { class: 'badge wait' }, 'опасное'));
   if (a.interactive) {
     return h('details', { class: 'action' }, head, h('div', { class: 'stack' }, mod.name === 'exec' && a.name === 'shell' ? h('a', { class: 'btn', href: `#/m/${m.id}/term` }, 'Открыть терминал')
+      : mod.name === 'screen' ? h('a', { class: 'btn', href: `#/m/${m.id}/screen` }, 'Открыть экран')
       : h('p', { class: 'muted' }, 'Интерактивное действие: из этой формы не запускается.')));
   }
   const box = h('details', { class: 'action', ontoggle() { if (box.open && box.children.length === 1) box.append(build()); } }, head);
@@ -2016,7 +2086,7 @@ function actionForm(m, mod, a, signal) {
         if (file && !file.files[0]) throw new Error('Выберите файл.');
       } catch (e) { error.textContent = e.message; return; }
       const system = who.value === 'system';
-      if ((danger || system) && !(await confirmBox('Выполнить действие?', [h('p', null, title, ' на машине ', bdi(m.name), system ? ', от имени системы' : ''), argList(args)], 'Выполнить'))) return;
+      if ((danger || system) && !(await confirmBox('Выполнить действие?', [h('p', null, title, ' на машине ', bdi(m.name), system ? ', от имени системы' : ''), taskArgs({ module: mod.name, action: a.name, args })], 'Выполнить'))) return;
       if (file) {
         upload({ machine: m.id, module: mod.name, action: a.name, args, label: file.files[0].name, file: file.files[0], run_as: who.value });
         toast('Загрузка началась, ход виден внизу страницы.');
@@ -2158,7 +2228,8 @@ function taskPage({ signal, params: [id] }) {
   id = Number(id);
   const again = h('div', { class: 'row' });
   const el = taskView(id, { signal, full: true, async onend(t) {
-    if (t.module === 'core' || t.action === 'shell') return;
+    // Скрытое сервер не хранит: повтор послал бы «•••».
+    if (t.module === 'core' || t.action === 'shell' || t.secret || (t.module === 'screen' && ['view', 'control', 'act'].includes(t.action))) return;
     fill(again, button('Повторить', async () => {
       if (!(await confirmBox('Повторить задачу?', [h('p', null, h('code', null, `${clean(t.module)}.${clean(t.action)}`), ' на машине ', machineName(t.machine), t.run_as === 'system' ? ', от имени системы' : ''), argList(t.args)], 'Повторить'))) return;
       const r = await create({ machine: t.machine, module: t.module, action: t.action, args: t.args, run_as: t.run_as });
@@ -2233,12 +2304,14 @@ function approvalsView({ signal }) {
     };
     const sure = (title, text, ok, decision, done) => async () => { if (await confirmBox(title, h('p', null, text), ok)) await say(decision, done)(); };
     const where = machineName(a.machine);
+    const secret = arr(a.secret).length > 0 || (a.module === 'screen' && a.action === 'act');
     return h('li', { class: 'card' }, h('div', { class: 'row' }, h('strong', { class: 'grow' }, h('span', { class: 'who' }), ' просит на машине ', where), left),
-      h('p', null, h('code', null, `${clean(a.module)}.${clean(a.action)}`), a.run_as === 'system' && h('strong', null, ', от имени системы')), argList(a.args),
+      h('p', null, h('code', null, `${clean(a.module)}.${clean(a.action)}`), a.run_as === 'system' && h('strong', null, ', от имени системы')), taskArgs(a),
+      secret && h('p', { class: 'muted' }, 'Вводимый текст видите только вы: в журнал он не попадёт.'),
       isObj(a.input) && h('p', { class: 'muted wrap' }, `Файл ${bytes(a.input.size)}, SHA-256 ${clean(a.input.sha256)}`),
       h('p', { class: 'wait', hidden: true }),
       h('div', { class: 'row' }, button('Разрешить один раз', say('once', 'Разрешено один раз'), 'primary'), button('Отклонить', say('deny', 'Отклонено')),
-        button('Эту команду всегда', sure('Разрешать всегда?', `Точно такая же команда на машине ${where} больше не будет спрашивать. Отозвать можно на этой странице.`, 'Разрешать всегда', 'always', 'Разрешено всегда')),
+        !secret && button('Эту команду всегда', sure('Разрешать всегда?', `Точно такая же команда на машине ${where} больше не будет спрашивать. Отозвать можно на этой странице.`, 'Разрешать всегда', 'always', 'Разрешено всегда')),
         button('Всё на 15 минут', sure('Разрешить всё на 15 минут?', `Ассистент сможет выполнять на машине ${where} любые команды без вопросов. Прервать можно кнопкой «Стоп».`, 'Разрешить', '15m', 'Разрешено на 15 минут'))));
   };
   on('approvals', draw, signal);
@@ -2375,7 +2448,7 @@ function scriptsView({ signal }) {
   const edit = async (s) => {
     if (!S.modules) await refresh('modules');
     const acts = new Map();
-    for (const m of arr(S.modules)) for (const a of m.actions) if (!a.interactive && !a.input) acts.set(`${m.name}.${a.name}`, [m, a]);
+    for (const m of arr(S.modules)) for (const a of m.actions) if (!a.interactive && !a.input && !a.args.some((x) => x.secret)) acts.set(`${m.name}.${a.name}`, [m, a]);
     if (s && !acts.has(`${s.module}.${s.action}`)) acts.set(`${s.module}.${s.action}`, [{ name: s.module, title: '' }, { name: s.action, title: '', args: Object.keys(s.args ?? {}).map((n) => ({ name: n, title: '', type: 'json', required: false })) }]);
     if (!acts.size) throw new Error('Сервер пока не отдал описания модулей, выбирать не из чего.');
     const name = h('input', { value: s?.name ?? '', maxlength: 128, autocomplete: 'off' });
