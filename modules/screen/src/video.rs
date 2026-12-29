@@ -21,6 +21,10 @@ const LEAST_FPS: f64 = 15.0;
 const LOAD: f64 = 0.5;
 /// Кодер создаётся и проверяется: на холодную драйвер грузится до секунды и дольше.
 const START: Duration = Duration::from_secs(5);
+/// Столько кодеров подряд зависло при создании: дело не в них, а в самой Media Foundation.
+const HANGS: usize = 3;
+/// Столько раз подряд кодер создавали без успеха.
+const TRIES: usize = 10;
 /// Работающий кодер молчит столько: считаем зависшим.
 const SILENT: Duration = Duration::from_secs(1);
 /// Ключевой кадр по просьбе браузера не чаще.
@@ -164,6 +168,9 @@ pub struct Video {
     /// Номер кодера. Назад не возвращается: отказавший откажет снова.
     index: usize,
     state: State,
+    /// Созданий подряд без успеха; из них зависших.
+    tries: usize,
+    hangs: usize,
     setup: Setup,
     pub picture: Nv12,
     pub pace: Pace,
@@ -188,6 +195,8 @@ impl Video {
             open,
             index: 0,
             state: State::Idle,
+            tries: 0,
+            hangs: 0,
             setup: setup(&picture)?,
             picture,
             pace: Pace::new(FPS.into()),
@@ -276,7 +285,9 @@ impl Video {
             match &self.state {
                 State::Over => return Offer::Over,
                 State::Working(_) => return Offer::Ready,
+                State::Idle if self.tries >= TRIES || self.hangs >= HANGS => self.finish(),
                 State::Idle => {
+                    self.tries += 1;
                     self.setup.rate = rate;
                     let worker = Worker::start(self.open, self.index, self.setup);
                     self.state = State::Starting(worker, now + START);
@@ -289,6 +300,7 @@ impl Video {
                             continue;
                         };
                         self.state = State::Working(worker);
+                        (self.tries, self.hangs) = (0, 0);
                         self.hardware = ready.hardware;
                         self.setup.level = self.setup.level.max(ready.level);
                         self.pace = Pace::new(match ready.hardware {
@@ -299,7 +311,11 @@ impl Video {
                     }
                     Ok(None) => self.finish(),
                     Err(TryRecvError::Empty) if now < *until => return Offer::Wait,
-                    Ok(Some(Err(_))) | Err(_) => self.next(),
+                    Err(TryRecvError::Empty) => {
+                        self.hangs += 1;
+                        self.next();
+                    }
+                    Ok(Some(Err(_))) | Err(TryRecvError::Disconnected) => self.next(),
                 },
             }
         }
@@ -600,6 +616,42 @@ pub mod tests {
         assert!(v.over() && !v.wants(Instant::now(), &[whole()]));
         v.close();
         assert!(v.over());
+    }
+
+    /// Зависла сама Media Foundation: каждый следующий кодер повиснет там же.
+    #[test]
+    fn hanging_library_ends_with_jpeg() {
+        let _one = plan(&[Act::Hang; 20]);
+        let mut v = Video::new(open, 63, 40).unwrap();
+        assert_eq!(ready(&mut v), Offer::Over);
+        assert_eq!(OPENED.load(Ordering::SeqCst), HANGS);
+    }
+
+    /// Поток не создаётся или сразу кончается: без ожидания и без конца пробовать нельзя.
+    #[test]
+    fn dead_threads_end_with_jpeg() {
+        static TRIED: AtomicUsize = AtomicUsize::new(0);
+        fn dies(_: usize, _: &Setup) -> Option<Result<Box<dyn Coder>, String>> {
+            match TRIED.fetch_add(1, Ordering::SeqCst) {
+                n if n < 50 => std::panic::resume_unwind(Box::new(())),
+                _ => None,
+            }
+        }
+        let mut v = Video::new(dies, 63, 40).unwrap();
+        assert_eq!(ready(&mut v), Offer::Over);
+        assert_eq!(TRIED.load(Ordering::SeqCst), TRIES);
+    }
+
+    /// Кодер каждый раз отпускают, не дождавшись его.
+    #[test]
+    fn unfinished_starts_are_counted() {
+        let _one = plan(&[Act::Hang]);
+        let mut v = Video::new(open, 63, 40).unwrap();
+        for _ in 0..TRIES {
+            assert_eq!(v.offer(Instant::now(), 1), Offer::Wait);
+            v.close();
+        }
+        assert_eq!(v.offer(Instant::now(), 1), Offer::Over);
     }
 
     #[test]

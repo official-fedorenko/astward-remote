@@ -15,7 +15,7 @@ use crate::{
     video::{self, Offer, Video},
     wire::{self, Parser, Record},
 };
-use homectl_module_sdk::{json, Done, Fail, Input, Inputs, Out, Task, Value};
+use homectl_module_sdk::{json, Done, Fail, Input, Inputs, Out, Task, Value, MAX_DATA};
 use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -474,6 +474,11 @@ impl Picture {
     }
 }
 
+/// Вверх: ноль означал бы не ждать вовсе, и остаток миллисекунды прошёл бы в холостых кругах.
+fn whole_ms(d: Duration) -> u32 {
+    d.as_micros().div_ceil(1000) as u32
+}
+
 /// Процессорное время программы с её начала.
 fn processor() -> Duration {
     let mut t = [FILETIME::default(); 4];
@@ -851,13 +856,20 @@ impl<'a> Writer<'a> {
             return Ok(Some(changed));
         };
         let areas = video::areas(changed);
+        // Общая область шире самих изменений: видео закроет и чёткие места между ними.
+        for r in &areas {
+            p.cells.blur(*r, now);
+        }
         let fps = v.pace.fps;
         self.next_frame = (self.next_frame + v.pace.interval()).max(begin);
         v.pace.frame(now, processor());
         let number = self.shared.lock().flow.begin(begin, Some(fps));
         let ms = begin.duration_since(self.started).as_millis() as u32;
-        self.packet(wire::frame(number, ms, size, wire::VIDEO, 0))?;
-        self.packet(wire::video(number, h264.key, &areas, &h264.bytes))?;
+        // Одной записью: иначе посредник без TCP_NODELAY задержал бы видео до ответа на `frame`,
+        // это 40 мс на каждом кадре.
+        let mut records = wire::frame(number, ms, size, wire::VIDEO, 0);
+        records.extend(wire::video(number, h264.key, &areas, &h264.bytes));
+        self.packet(records)?;
         // Рядом с движением досылается чёткая картинка, отдельным кадром.
         self.without_sharp += 1;
         if self.without_sharp >= SHARP_EVERY && self.shared.lock().flow.open() {
@@ -889,16 +901,22 @@ impl<'a> Writer<'a> {
         let size = (image.width, image.height);
         let number = self.shared.lock().flow.begin(begin, None);
         let ms = begin.duration_since(self.started).as_millis() as u32;
-        self.packet(wire::frame(number, ms, size, flags, tiles.len()))?;
+        // Мелкие плитки вместе с `frame`, причина та же, что у видео.
+        let mut records = wire::frame(number, ms, size, flags, tiles.len());
         for (r, jpeg) in &tiles {
             // Новой вкладке остаток старого кадра не нужен, она начнёт с целого.
             if self.shared.lock().arrivals != self.arrivals {
                 break;
             }
-            let tile = wire::tile(number, *r, jpeg);
-            self.packet(tile)?;
+            records.extend(wire::tile(number, *r, jpeg));
+            if records.len() >= MAX_DATA {
+                self.packet(std::mem::take(&mut records))?;
+            }
         }
-        Ok(())
+        match records.is_empty() {
+            true => Ok(()),
+            false => self.packet(records),
+        }
     }
 
     /// Счёт вперёд записи: она может встать, а байты уже в пути.
@@ -929,7 +947,7 @@ impl<'a> Writer<'a> {
         let areas = match source {
             Source::Dxgi(d) => {
                 let left = (self.cursor_at + CURSOR).saturating_duration_since(now);
-                match d.next(left.as_millis() as u32, &mut p.screen) {
+                match d.next(whole_ms(left), &mut p.screen) {
                     Ok(areas) => {
                         self.refusals = 0;
                         areas
@@ -1276,8 +1294,14 @@ mod tests {
                 let v: Value = serde_json::from_slice(&line).unwrap();
                 if v["t"] == "data" {
                     use base64::{engine::general_purpose::STANDARD, Engine};
-                    self.rest
-                        .extend(STANDARD.decode(v["b64"].as_str().unwrap()).unwrap());
+                    let part = STANDARD.decode(v["b64"].as_str().unwrap()).unwrap();
+                    // Порознь у посредника без TCP_NODELAY они разошлись бы на 40 мс.
+                    let lone = self.rest.is_empty() && part[4] == 2 && {
+                        let len = u32::from_le_bytes(part[..4].try_into().unwrap());
+                        part.len() == 4 + len as usize
+                    };
+                    assert!(!lone, "`frame` ушёл отдельно от содержимого");
+                    self.rest.extend(part);
                 }
             }
             let mut at = 0;
@@ -1467,6 +1491,20 @@ mod tests {
             }
         }
 
+        /// Отличие от экрана в самой плохой клетке.
+        fn worst(&self) -> f64 {
+            let (seen, _) = self.browser.picture.as_ref().unwrap();
+            let screen = &self.writer.picture.as_ref().unwrap().screen;
+            let line = seen.width as usize * 4;
+            let mut sums = vec![[0.0; 2]; line.div_ceil(256) * seen.height.div_ceil(64) as usize];
+            for (i, (a, b)) in seen.bgra.iter().zip(&screen.bgra).enumerate() {
+                let cell = &mut sums[i / line / 64 * line.div_ceil(256) + i % line / 256];
+                cell[0] += f64::from(a.abs_diff(*b));
+                cell[1] += 1.0;
+            }
+            sums.iter().map(|[sum, n]| sum / n).fold(0.0, f64::max)
+        }
+
         /// Среднее отличие показанного браузером от экрана.
         fn difference(&self) -> f64 {
             let (seen, _) = self.browser.picture.as_ref().unwrap();
@@ -1511,13 +1549,14 @@ mod tests {
         s.play(Kind::Still, SECOND * 3);
         assert!(s.difference() < 1.5, "в покое {}", s.difference());
         assert!(s.play(Kind::Still, SECOND).frames.is_empty());
+        let sharp = s.worst();
 
         // Просьба о ключевом на неподвижном экране: картинка целиком, с тем же цветом.
         shared.lock().video = Some(true);
         s.until(|s| !s.browser.seen.videos.is_empty());
         let (key, areas) = &s.browser.seen.videos[0];
         assert!(*key && areas.iter().map(|r| r.width * r.height).sum::<u32>() == width * height);
-        let sharp = s.writer.picture.as_ref().unwrap().screen.bgra.clone();
+        let screen = s.writer.picture.as_ref().unwrap().screen.bgra.clone();
         let (seen, _) = s.browser.picture.as_ref().unwrap();
         for c in 0..3 {
             // Сдвиг цвета был бы виден на стыке видео и плиток.
@@ -1528,7 +1567,7 @@ mod tests {
                     .map(|v| f64::from(*v))
                     .sum::<f64>()
             };
-            let shift = (mean(&seen.bgra) - mean(&sharp)) / f64::from(width * height);
+            let shift = (mean(&seen.bgra) - mean(&screen)) / f64::from(width * height);
             assert!(shift.abs() < 1.0, "цвет {c} сдвинут на {shift}");
         }
         // Сразу вторая: не раньше чем через секунду, но не теряется.
@@ -1540,6 +1579,14 @@ mod tests {
         // Много мест сразу: одна общая область.
         let specks = s.play(Kind::Specks, SECOND);
         assert!(specks.videos.iter().any(|v| v.1.len() == 1));
+        // Она закрыла видео и чёткие места между ними: они снова становятся чёткими.
+        s.play(Kind::Still, SECOND * 3);
+        assert!(s.difference() < 1.5, "после мелочи {}", s.difference());
+        assert!(
+            s.worst() < sharp * 1.3,
+            "клетка {} против {sharp}",
+            s.worst()
+        );
 
         // Вкладка скрыта надолго: кодер отпущен, потом видео начинается с ключевого.
         shared.lock().paused = true;
@@ -1684,6 +1731,12 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wait_is_rounded_up() {
+        let ms = [0, 1, 999, 1000, 1001, 33_000].map(|us| whole_ms(Duration::from_micros(us)));
+        assert_eq!(ms, [0, 1, 1, 1, 2, 33]);
     }
 
     /// Шаги до первого кадра с DXGI; `false`: не дождались.

@@ -12,8 +12,9 @@ const START: [u8; 4] = [0, 0, 0, 1];
 pub struct Tidy {
     width: u32,
     height: u32,
-    /// Последние SPS и PPS: не каждый кодер повторяет их в следующих ключевых кадрах.
-    head: Vec<u8>,
+    /// Последние: не каждый кодер повторяет их в следующих ключевых кадрах.
+    sps: Vec<u8>,
+    pps: Vec<u8>,
     pub level: u8,
 }
 
@@ -27,7 +28,8 @@ impl Tidy {
         Self {
             width,
             height,
-            head: Vec::new(),
+            sps: Vec::new(),
+            pps: Vec::new(),
             level: 0,
         }
     }
@@ -66,16 +68,20 @@ impl Tidy {
                 "кадр пустой"
             });
         }
-        if !sps.is_empty() && !pps.is_empty() {
-            sps.append(&mut pps);
-            self.head = sps;
+        // Новый набор нужен и обычному кадру: с прежним он не раскодируется.
+        let mut head = key;
+        for (old, new) in [(&mut self.sps, sps), (&mut self.pps, pps)] {
+            if !new.is_empty() && *old != new {
+                (*old, head) = (new, true);
+            }
         }
         let mut bytes = Vec::new();
-        if key {
-            if self.head.is_empty() {
-                return Err("ключевой кадр без SPS и PPS");
+        if head {
+            if self.sps.is_empty() || self.pps.is_empty() {
+                return Err("кадр без SPS и PPS");
             }
-            bytes.extend(&self.head);
+            bytes.extend(&self.sps);
+            bytes.extend(&self.pps);
         }
         bytes.append(&mut slices);
         Ok(Frame { key, bytes })
@@ -386,6 +392,18 @@ pub mod tests {
         // Ключевой без своих SPS и PPS получает прежние.
         let f = t.frame(&slice(5)).unwrap();
         assert!(f.key && kinds(&f.bytes) == [7, 8, 5]);
+
+        // Новый PPS в обычном кадре: тот же SPS, но старый набор больше не годится.
+        let pps = [0, 0, 1, 0x68, 0xce, 0x3c, 0xc0];
+        let f = t.frame(&[&pps[..], &slice(1)].concat()).unwrap();
+        assert!(!f.key && kinds(&f.bytes) == [7, 8, 1]);
+        assert!(units(&f.bytes).any(|u| u == &pps[3..]));
+        let f = t.frame(&[&pps[..], &slice(1)].concat()).unwrap();
+        assert_eq!(kinds(&f.bytes), [1], "повтор прежнего не нужен");
+        let f = t.frame(&slice(5)).unwrap();
+        assert!(units(&f.bytes).any(|u| u == &pps[3..]));
+        let f = t.frame(&[head(1920, 1080, 41), slice(1)].concat()).unwrap();
+        assert!(kinds(&f.bytes) == [7, 8, 1] && units(&f.bytes).next().unwrap()[3] == 41);
 
         for bad in [
             vec![],

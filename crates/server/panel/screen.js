@@ -496,7 +496,8 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
     function check() {
       const now = performance.now();
       // После сна компьютера и в фоне часы ушли вперёд, а декодер работать не мог.
-      const slept = document.hidden || now - looked > 1500;
+      // При блокировке и запросе UAC модуль кадров не шлёт.
+      const slept = document.hidden || state === 1 || state === 2 || now - looked > 1500;
       looked = now;
       if (!since) { clearInterval(guard); guard = 0; return; }
       if (slept) since = now;

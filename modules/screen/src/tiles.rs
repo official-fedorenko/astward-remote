@@ -43,6 +43,15 @@ impl Cells {
 
     /// Область картинки, может выходить за края.
     pub fn mark(&mut self, r: Rect) {
+        self.set(r, Cell::Changed);
+    }
+
+    /// Область показана грубо, даже если в ней ничего не менялось.
+    pub fn blur(&mut self, r: Rect, now: Instant) {
+        self.set(r, Cell::Rough(now));
+    }
+
+    fn set(&mut self, r: Rect, new: Cell) {
         let span = |from: i32, len: u32, side: u32| {
             let end = (i64::from(from) + i64::from(len)).clamp(0, side.into()) as u32;
             let from = from.max(0) as u32;
@@ -53,7 +62,7 @@ impl Cells {
         };
         for y in span(r.y, r.height, self.height) {
             for x in span(r.x, r.width, self.width) {
-                self.cells[(y * self.columns + x) as usize] = Cell::Changed;
+                self.cells[(y * self.columns + x) as usize] = new;
             }
         }
     }

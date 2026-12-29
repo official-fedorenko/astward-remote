@@ -53,6 +53,11 @@ fn convert(image: &Image, area: Rect, width: usize, out: &mut [u8]) {
     let line = image.width as usize * 4;
     let (x, y) = (area.x as usize, area.y as usize);
     let (columns, rows) = (area.width as usize, area.height as usize);
+    // Лишняя точка есть только у правого края картинки нечётной ширины.
+    let end = match x + columns == image.width as usize {
+        true => width,
+        false => x + columns,
+    };
     let split = out.len() / 3 * 2;
     let (luma, colour) = out.split_at_mut(split);
     let row = |y: usize| {
@@ -67,7 +72,7 @@ fn convert(image: &Image, area: Rect, width: usize, out: &mut [u8]) {
     for y in (y..y + rows).step_by(2) {
         let (a, b) = (row(y), row((y + 1).min(image.height as usize - 1)));
         for (y, p) in [(y, a), (y + 1, b)] {
-            let to = &mut luma[y * width + x..(y + 1) * width];
+            let to = &mut luma[y * width + x..y * width + end];
             for (to, p) in to.iter_mut().zip(p) {
                 *to = bright(p);
             }
@@ -75,7 +80,7 @@ fn convert(image: &Image, area: Rect, width: usize, out: &mut [u8]) {
                 *to = bright(last);
             }
         }
-        let to = &mut colour[y / 2 * width + x..(y / 2 + 1) * width];
+        let to = &mut colour[y / 2 * width + x..y / 2 * width + end];
         let to = to.as_chunks_mut::<2>().0;
         let ((a, a1), (b, b1)) = (a.as_chunks::<2>(), b.as_chunks::<2>());
         for ((to, a), b) in to.iter_mut().zip(a).zip(b) {
@@ -173,6 +178,26 @@ pub mod tests {
         for (i, y) in n.bytes[..200 * 130].iter().enumerate() {
             let inside = i % 200 >= 192 && i / 200 >= 128;
             assert_eq!(*y, if inside { 235 } else { 16 }, "{i}");
+        }
+        // Клетка посередине: соседи не задеты.
+        let mut n = Nv12::new(200, 130);
+        n.update(&black);
+        n.mark(Rect {
+            x: 70,
+            y: 70,
+            width: 1,
+            height: 1,
+        });
+        n.update(&white);
+        for (i, y) in n.bytes[..200 * 130].iter().enumerate() {
+            let inside = (64..128).contains(&(i % 200)) && (64..128).contains(&(i / 200));
+            assert_eq!(
+                *y,
+                if inside { 235 } else { 16 },
+                "{}, {}",
+                i % 200,
+                i / 200
+            );
         }
         // Пропавшая картинка считается заново целиком.
         n.forget();

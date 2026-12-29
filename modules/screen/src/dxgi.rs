@@ -47,6 +47,8 @@ pub struct Duplicate {
     width: u32,
     height: u32,
     fresh: bool,
+    /// Ошибка прошлого вызова, который изменения всё же отдал.
+    failed: Option<Error>,
 }
 
 impl Duplicate {
@@ -106,12 +108,16 @@ impl Duplicate {
                 width: monitor.width,
                 height: monitor.height,
                 fresh: true,
+                failed: None,
             })
         }
     }
 
     /// Дописывает изменения в `screen` и называет их места. Ошибка: создавать заново.
     pub fn next(&mut self, wait_ms: u32, screen: &mut Image) -> Result<Vec<Rect>, Error> {
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         // SAFETY: указатели на локальные переменные; полученный кадр возвращается ниже.
@@ -129,8 +135,9 @@ impl Duplicate {
                 _ => Ok(Vec::new()),
             };
             let released = self.dup.ReleaseFrame();
-            let changed = changed?;
-            released.map(|()| changed)
+            let (areas, failed) = settle(changed?, released);
+            self.failed = failed;
+            areas
         }
     }
 
@@ -238,6 +245,18 @@ impl Duplicate {
     }
 }
 
+/// Точки уже дописаны в снимок: потеряй их места, и вкладка не узнала бы о них никогда.
+/// Поэтому сперва места, а ошибка следующим вызовом.
+fn settle(
+    areas: Vec<Rect>,
+    released: Result<(), Error>,
+) -> (Result<Vec<Rect>, Error>, Option<Error>) {
+    match released {
+        Err(e) if areas.is_empty() => (Err(e), None),
+        other => (Ok(areas), other.err()),
+    }
+}
+
 fn inside(r: &Rect, whole: Rect) -> Option<Rect> {
     let cut = |from: i32, len: u32, side: u32| {
         let end = (i64::from(from) + i64::from(len)).clamp(0, side.into()) as i32;
@@ -329,6 +348,20 @@ mod tests {
         assert_eq!(inside(&r(-5, 40, 20, 20), whole), Some(r(0, 40, 15, 10)));
         assert_eq!(inside(&r(100, 0, 1, 1), whole), None);
         assert_eq!(inside(&r(0, 0, 0, 9), whole), None);
+    }
+
+    #[test]
+    fn areas_survive_failed_release() {
+        let some = vec![Rect {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        }];
+        let lost = || Error::from(DXGI_ERROR_ACCESS_LOST);
+        assert_eq!(settle(some.clone(), Ok(())), (Ok(some.clone()), None));
+        assert_eq!(settle(some.clone(), Err(lost())), (Ok(some), Some(lost())));
+        assert_eq!(settle(Vec::new(), Err(lost())), (Err(lost()), None));
     }
 
     /// Изменения, собранные по областям, дают то же, что снимок целиком.

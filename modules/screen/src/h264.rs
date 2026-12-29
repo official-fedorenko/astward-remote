@@ -157,7 +157,11 @@ pub fn open(index: usize, setup: &Setup) -> Option<Opened> {
         return None;
     }
     let from = (index < hardware.len()).then(|| hardware.swap_remove(index));
-    let made = Encoder::new(library, from, setup);
+    let made = Encoder::new(library, from.clone(), setup);
+    if let (Err(_), Some(from)) = (&made, &from) {
+        // SAFETY: без указателей. Созданный наполовину кодер занял бы место в видеокарте.
+        let _ = unsafe { from.ShutdownObject() };
+    }
     Some(match made {
         Ok(e) => Ok(Box::new(e)),
         Err(e) => Err(e.to_string()),
