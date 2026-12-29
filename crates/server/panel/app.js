@@ -2202,7 +2202,7 @@ function infoTab({ id, m, signal }) {
   };
   const uninstall = async () => {
     const ok = await confirmBox('Удалить агента с компьютера?', h('p', null, 'Агент на машине ', h('strong', null, bdi(machineName(id))), ' удалит себя, модули и настройки. Управлять этим компьютером через панель будет нельзя, пока вы не поставите агента заново прямо на нём.'), 'Удалить агента', () => run(id, 'core', 'uninstall'));
-    if (ok) toast('Агент удаляется. Теперь можно отозвать доступ машины.');
+    if (ok) toast('Агент удаляется. Если через минуту машина не на связи, отзовите её доступ. Если снова на связи, удалить не вышло: закройте программы, открытые из папки модулей, и повторите.', false, 20000);
   };
   return [h('form', { class: 'stack narrow', onsubmit(e) { e.preventDefault(); e.target.querySelector('button').click(); } }, field('Название', name), field('Группы', groups, 'Через запятую. Группе можно дать одну команду сразу.'), h('div', { class: 'row' }, button('Сохранить', saveInfo, 'primary'))),
     h('h2', null, 'Сведения'), h('p', { class: 'muted' }, 'Их сообщает сама машина, сервер их не проверяет.'), facts, last, agent,
