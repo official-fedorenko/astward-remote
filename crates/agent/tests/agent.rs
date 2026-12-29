@@ -15,7 +15,7 @@ use std::{
 
 const ACTIONS: &[&str] = &[
     "echo", "flood", "tree", "deaf", "crash", "garbage", "stderr", "missing", "orphan", "events",
-    "busy",
+    "busy", "tidy",
 ];
 
 fn testmod() -> PathBuf {
@@ -251,6 +251,85 @@ fn lost_connection_stops_tasks_and_reconnects() {
     let (mut p, _) = s.welcome();
     p.task(2, "test", "flood", json!({"bytes": 5}), Some(60_000));
     assert_eq!(p.finish(2).streams[&1], body(5));
+}
+
+/// Ждёт, пока модуль `tidy` начнёт работу.
+fn start_tidy(p: &mut Peer, file: &std::path::Path, noise: &str) {
+    let args = json!({"path": file, "noise": noise});
+    p.task(1, "test", "tidy", args, Some(60_000));
+    assert_eq!(p.event().0, "ready");
+    if !noise.is_empty() {
+        // Окно кончается, и модуль стоит на записи.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn lost_connection_lets_the_module_tidy_up() {
+    for noise in ["", "x"] {
+        let (s, dir, _a, mut p) = setup();
+        let file = dir.0.join("tidy");
+        start_tidy(&mut p, &file, noise);
+        p.drop_connection();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !file.exists() {
+            assert!(Instant::now() < until, "модуль убит без отмены");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.welcome();
+    }
+}
+
+#[test]
+fn reconnect_does_not_wait_for_the_module() {
+    // Модуль отмену не слышит и живёт весь отпущенный срок. Под нагрузкой сервер может
+    // не успеть его застать, поэтому попыток несколько.
+    let seen = (0..5).any(|_| {
+        let (s, _d, _a, mut p) = setup();
+        p.task(1, "test", "tree", Value::Null, Some(60_000));
+        let pids = pids(&mut p);
+        p.drop_connection();
+        let (_p, _) = s.welcome();
+        let is_alive = alive(pids[0]);
+        pids.into_iter().for_each(assert_dies);
+        is_alive
+    });
+    assert!(seen, "новое соединение ждало старую задачу");
+}
+
+#[test]
+fn stopped_agent_leaves_nothing_behind() {
+    let (_s, dir, agent, mut p) = setup();
+    let file = dir.0.join("tidy");
+    start_tidy(&mut p, &file, "");
+    p.task(2, "test", "tree", Value::Null, Some(60_000));
+    let pids = pids(&mut p);
+    let since = Instant::now();
+    drop(agent);
+    // Агент уже вышел: всё, что будет после, на его совести.
+    assert!(file.exists(), "модулю не дали прибрать");
+    assert!(since.elapsed() < Duration::from_secs(3));
+    pids.into_iter().for_each(assert_dies);
+}
+
+/// Процесс, вышедший из задания, держит файл модуля. Агент его не трогает, но дожидается.
+/// С идущей задачей ответ другой: `busy_module_is_replaced_or_refused`.
+#[cfg(windows)]
+#[test]
+fn module_removal_waits_for_a_leftover_process() {
+    let (_s, dir, _a, mut p) = setup();
+    p.task(1, "test", "orphan", Value::Null, None);
+    let pid = pids(&mut p)[0];
+    p.finish(1);
+    let args = json!({"name": "test"});
+    p.task(2, "core", "module_remove", args, Some(60_000));
+    // Дольше, чем ждут идущую задачу.
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(alive(pid), "агент завершил процесс модуля");
+    kill(pid);
+    assert!(versions(&mut p).is_empty());
+    assert_eq!(p.finish(2).done().status, Status::Ok);
+    assert!(!dir.0.join("modules").join("test").exists());
 }
 
 #[test]
@@ -630,6 +709,8 @@ fn oversized_module_event_is_dropped() {
 fn busy_module_hears_cancel_behind_unread_input() {
     let (_s, _d, _a, mut p) = setup();
     p.task(1, "test", "busy", Value::Null, Some(60_000));
+    // Под нагрузкой запуск длится дольше, чем даётся после отмены.
+    assert_eq!(p.event().0, "ready");
     for i in 0..100 {
         p.data(1, &[i; 100]);
         p.send(Control::Event(homectl_proto::msg::Event {

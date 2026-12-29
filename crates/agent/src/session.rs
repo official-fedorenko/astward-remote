@@ -147,6 +147,8 @@ pub fn run(link: Link, work: Work<'_>, stop: &Stopper) -> io::Result<()> {
         tx,
     };
     let result = run.main_loop(&rx, stop);
+    // Раньше закрытия соединения: модулю пора прибирать за собой.
+    run.tasks.clear();
     run.link.close();
     result
 }

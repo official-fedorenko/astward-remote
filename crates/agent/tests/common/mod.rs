@@ -387,8 +387,13 @@ impl TempDir {
     pub fn new() -> Self {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let name = format!("homectl-test-{}-{n}", std::process::id());
+        // Номер процесса повторяется, а каталоги прерванных прогонов остаются.
+        let mut id = [0; 4];
+        getrandom::fill(&mut id).unwrap();
+        let id = u32::from_le_bytes(id);
+        let name = format!("homectl-test-{}-{n}-{id:08x}", std::process::id());
         let dir = std::env::temp_dir().join(name);
+        assert!(!dir.exists(), "{dir:?} уже есть");
         homectl_agent::access::create_dir(&dir, homectl_agent::access::Access::Private).unwrap();
         Self(dir)
     }
@@ -400,10 +405,17 @@ impl TempDir {
     /// Кладёт бинарник как модуль с манифестом без подписи.
     pub fn install(&self, name: &str, binary: &Path, actions: &[&str]) {
         let dir = self.0.join("modules").join(name);
-        fs::create_dir_all(&dir).unwrap();
         let bytes = fs::read(binary).unwrap();
         let manifest = manifest(name, "0.1.0", &bytes, actions);
-        fs::write(dir.join("manifest.json"), manifest).unwrap();
+        // Уборщики Temp удаляют пустые каталоги, поэтому пустым он не ждёт, а если всё-таки
+        // пропал, создаётся снова.
+        let write = || {
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("manifest.json"), &manifest)
+        };
+        if write().is_err() {
+            write().unwrap();
+        }
         // copy, а не write: на Linux нужен бит запуска.
         let to = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         fs::copy(binary, to).unwrap();

@@ -483,7 +483,23 @@ fn rights_window() {
     put("child", "real");
     let hwnd = second(&app, "Не получилось");
     close(hwnd);
-    assert_eq!(app.code(), 0);
+    assert_eq!(app.code(), 3);
+
+    // То же из скрипта: ввод перенаправлен, окно есть только у второго процесса.
+    for (child, heading, code) in [("real", "Не получилось", 3), ("ok", "Второе окно", 0)]
+    {
+        put("answer", "yes");
+        put("child", child);
+        let mut c = Command::new(&file);
+        c.args(["--service-name", &name]).stdin(Stdio::piped());
+        c.env("HOMECTL_TEST_SETUP", &dir.0).stdout(Stdio::null());
+        let mut script = c.spawn().unwrap();
+        until("окно второго процесса", || {
+            !window_with(heading).is_null()
+        });
+        close(window_with(heading));
+        assert_eq!(script.wait().unwrap().code(), Some(code));
+    }
 
     // Второе упало, не успев открыть окно, и упало посреди работы.
     for child in ["dead", "killed"] {

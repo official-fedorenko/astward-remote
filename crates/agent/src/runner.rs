@@ -144,6 +144,12 @@ impl Agent {
 
     /// Работает, пока не остановят.
     pub fn run(&mut self) -> Exit {
+        let exit = self.work();
+        self.registry.finish();
+        exit
+    }
+
+    fn work(&mut self) -> Exit {
         let mut backoff = self.backoff_min;
         if self.config.previous_endpoints.is_some() {
             self.trial = Some(Instant::now() + self.trial_limit);

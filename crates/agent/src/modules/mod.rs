@@ -101,6 +101,7 @@ struct Shared {
     notifier: Arc<Notifier>,
     transfers: Arc<Transfers>,
     installed: RwLock<BTreeMap<String, Arc<Installed>>>,
+    ending: Arc<external::Ending>,
 }
 
 impl Shared {
@@ -162,6 +163,7 @@ impl Registry {
             notifier: notifier.clone(),
             transfers: transfers.clone(),
             installed: RwLock::default(),
+            ending: Arc::default(),
         });
         store::recover(&shared.dir);
         for name in installed::names(&shared.dir) {
@@ -242,6 +244,12 @@ impl Registry {
             return Err(fail("unknown_module", log::clean(module, 64)));
         };
         s.check_policy(module, m.signed)?;
-        external::External::new(m, s.notifier.clone(), s.run_user.clone()).start(task, out)
+        let (notifier, run_user) = (s.notifier.clone(), s.run_user.clone());
+        external::External::new(m, notifier, run_user, s.ending.clone()).start(task, out)
+    }
+
+    /// Ждёт, пока оборванные задачи приберут за собой.
+    pub fn finish(&self) {
+        self.shared.ending.wait();
     }
 }

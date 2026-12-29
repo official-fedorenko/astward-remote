@@ -31,10 +31,12 @@ use windows_sys::{
                 ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE,
                 STD_OUTPUT_HANDLE,
             },
+            ProcessStatus::K32EnumProcesses,
             Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ},
             Threading::{
-                GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcessToken,
-                WaitForSingleObject, INFINITE,
+                GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcess, OpenProcessToken,
+                QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, INFINITE,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             },
         },
         UI::Shell::{
@@ -205,6 +207,48 @@ pub fn profile_dir(sid: &str) -> Option<PathBuf> {
     };
     let end = buf.iter().position(|&c| c == 0)?;
     (e == 0 && end > 0).then(|| OsString::from_wide(&buf[..end]).into())
+}
+
+/// Завершает программы, запущенные из этого каталога. Чьи они, решает полный путь файла, а не
+/// имя. Описатель один на проверку и завершение, поэтому номер процесса смениться не может.
+pub fn stop_inside(dir: &Path) {
+    let Ok(dir) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    let dir = dir.to_string_lossy().to_lowercase();
+    let dir = dir.strip_prefix(r"\\?\").unwrap_or(&dir).to_owned() + r"\";
+    let mut pids = [0u32; 8192];
+    let mut size = 0;
+    // SAFETY: размер буфера в байтах передан.
+    if unsafe { K32EnumProcesses(pids.as_mut_ptr(), size_of_val(&pids) as u32, &mut size) } == 0 {
+        return;
+    }
+    let me = std::process::id();
+    for &pid in &pids[..size as usize / size_of::<u32>()] {
+        const ACCESS: u32 =
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        if pid == 0 || pid == me {
+            continue;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: описатель наш, длина буфера передана.
+        unsafe {
+            let raw = OpenProcess(ACCESS, 0, pid);
+            if raw.is_null() {
+                continue;
+            }
+            let process = OwnedHandle::from_raw_handle(raw);
+            let raw = process.as_raw_handle();
+            if QueryFullProcessImageNameW(raw, 0, buf.as_mut_ptr(), &mut len) == 0 {
+                continue;
+            }
+            let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+            if path.starts_with(&dir) && TerminateProcess(raw, 1) != 0 {
+                WaitForSingleObject(raw, 1000);
+            }
+        }
+    }
 }
 
 /// Командная строка по правилам `CommandLineToArgvW`.

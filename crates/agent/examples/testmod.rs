@@ -73,10 +73,26 @@ fn main() {
         }
         // Вход не разбирается, проверяется только признак отмены.
         "busy" => {
+            out.event("ready", 1.into())?;
             while !inputs.cancelled() {
                 sleep(Duration::from_millis(5));
             }
             out.event("cleaned", 1.into())?;
+            Ok(Done::code(0))
+        }
+        // После отмены прибирает за собой: пишет файл. До неё может забить вывод.
+        "tidy" => {
+            let text = |name: &str| task.args[name].as_str().unwrap_or_default().to_owned();
+            out.event("ready", 1.into())?;
+            while !inputs.cancelled() {
+                if text("noise").is_empty() {
+                    sleep(Duration::from_millis(5));
+                } else {
+                    out.data(1, &[b'x'; 8192])?;
+                }
+            }
+            sleep(Duration::from_millis(100));
+            std::fs::write(text("path"), "чисто")?;
             Ok(Done::code(0))
         }
         "garbage" => {

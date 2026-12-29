@@ -365,8 +365,12 @@ fn copy_program(place: &Place, own: Option<&Own>) -> io::Result<()> {
     retry(|| fs::rename(&new, &to))
 }
 
-pub(crate) fn retry(mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    let until = Instant::now() + Duration::from_secs(5);
+pub(crate) fn retry(f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    retry_for(Duration::from_secs(5), f)
+}
+
+fn retry_for(limit: Duration, mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let until = Instant::now() + limit;
     loop {
         match f() {
             Err(e) if cfg!(windows) && Instant::now() < until => {
@@ -393,29 +397,70 @@ pub fn uninstall(place: &Place) -> io::Result<()> {
     if place.data.is_dir() {
         drop(wait_lock(&data)?);
     }
+    if let Err(e) = release_modules(place) {
+        // Автозапуск ещё на месте: пусть агент работает, как работал.
+        let _ = service::start(place);
+        return Err(e);
+    }
     remove(place)?;
     say!("{PRODUCT}: удалено ({} {})", place.kind(), place.name);
     Ok(())
 }
 
-/// Агент уже остановлен (или это он сам и есть, в самом конце работы).
-fn remove(place: &Place) -> io::Result<()> {
-    service::disable(place)?;
-    let gone = |r: io::Result<()>| match r {
+fn gone(r: io::Result<()>) -> io::Result<()> {
+    match r {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r,
+    }
+}
+
+/// Каталог модулей на время удаления.
+fn old_modules(place: &Place) -> PathBuf {
+    place.program.join("modules.old")
+}
+
+/// Первый шаг удаления и единственный, которому может помешать чужая программа. Каталог
+/// переименовывается целиком или остаётся нетронутым, поэтому при неудаче агент работает дальше.
+fn release_modules(place: &Place) -> io::Result<()> {
+    let (dir, old) = (place.program.join("modules"), old_modules(place));
+    let r = retry_for(update::rules().release, || {
+        // Полоска на экране переживает свою задачу и держит файл.
+        #[cfg(windows)]
+        crate::win::stop_inside(&dir);
+        gone(fs::remove_dir_all(&old))?;
+        fs::rename(&dir, &old)
+    });
+    gone(r).map_err(|e| {
+        let dir = dir.display();
+        io::Error::new(e.kind(), format!("{dir} занят, ничего не удалено: {e}"))
+    })
+}
+
+/// Агент уже остановлен (или это он сам и есть, в самом конце работы), модули отпущены.
+/// Отсюда назад пути нет: неудача одного шага не отменяет остальных.
+fn remove(place: &Place) -> io::Result<()> {
+    service::disable(place)?;
+    let mut failed = None;
+    let mut step = |path: &Path, r: io::Result<()>| {
+        if let Err(e) = gone(r) {
+            let text = format!("{}: {e}", path.display());
+            failed.get_or_insert(io::Error::new(e.kind(), text));
+        }
     };
     // Только своё: каталог мог выбрать и пользователь.
-    gone(retry(|| fs::remove_dir_all(place.program.join("modules"))))?;
+    let old = old_modules(place);
+    step(&old, retry(|| fs::remove_dir_all(&old)));
     for path in Data::files(&place.data) {
-        gone(retry(|| fs::remove_file(&path)))?;
+        step(&path, retry(|| fs::remove_file(&path)));
     }
     if place.data != place.program {
         let _ = fs::remove_dir(&place.data);
     }
-    gone(retry(|| fs::remove_file(place.new_exe())))?;
-    gone(fs::remove_file(place.file()))?;
-    service::remove_program(place)
+    for path in [place.new_exe(), place.file()] {
+        step(&path, retry(|| fs::remove_file(&path)));
+    }
+    step(&place.program, service::remove_program(place));
+    failed.map_or(Ok(()), Err)
 }
 
 /// Чем закончилась работа установленного агента.
@@ -442,6 +487,7 @@ pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<End> {
     let mut ready = Some(ready);
     let mut trial = update::recover(place, &data);
     loop {
+        let mut uninstall = false;
         if let Some(t) = trial.take() {
             if let Some(f) = ready.take() {
                 f(stopper.clone());
@@ -449,8 +495,14 @@ pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<End> {
             match update::watch(place, &data, t, &stopper) {
                 Outcome::Stopped => return Ok(End::Stopped),
                 Outcome::Replaced => return Ok(End::Restart),
-                Outcome::Uninstall => break,
+                Outcome::Uninstall => uninstall = true,
                 Outcome::Returned => {}
+            }
+        }
+        if uninstall {
+            match release_modules(place) {
+                Ok(()) => break,
+                Err(e) => log!("удаление отменено: {e}"),
             }
         }
         let mut agent = Agent::with_stopper(data.clone(), stopper.clone())?;
@@ -463,7 +515,10 @@ pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<End> {
                 update::stopped_normally(&data);
                 return Ok(End::Stopped);
             }
-            Exit::Uninstall => break,
+            Exit::Uninstall => match release_modules(place) {
+                Ok(()) => break,
+                Err(e) => log!("удаление отменено: {e}"),
+            },
             Exit::Leave => trial = update::recover(place, &data),
         }
     }

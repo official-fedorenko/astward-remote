@@ -7,6 +7,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub struct Installed {
@@ -17,6 +18,8 @@ pub struct Installed {
     pub signature: Option<String>,
     dir: PathBuf,
     binary: PathBuf,
+    /// Копию держит каждая идущая задача.
+    pub busy: Arc<()>,
 }
 
 /// Имена каталогов модулей. Каталоги с точкой не проходят `valid_module_name`.
@@ -80,6 +83,7 @@ impl Installed {
             signature,
             binary: dir.join(binary_name(name)),
             dir: dir.to_owned(),
+            busy: Arc::default(),
         };
         installed.check()?;
         Ok(installed)

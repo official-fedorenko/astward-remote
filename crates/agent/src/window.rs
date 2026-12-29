@@ -5,7 +5,7 @@
 //! и ждёт ответа. Замок держится коротко: почти любой вызов Windows может вернуться в `proc`.
 
 use crate::{
-    installer::Ui,
+    installer::{Ui, TOLD},
     win::{check_bool, wide, Elevated},
     PRODUCT,
 };
@@ -46,8 +46,6 @@ const REFRESH: u32 = WM_APP;
 const FINISH: u32 = WM_APP + 1;
 /// Спрятать окно до следующего сообщения.
 const HIDE: u32 = WM_APP + 2;
-/// Код выхода: не вышло, и человек об этом уже прочёл. Единицу даёт и диспетчер задач.
-pub const TOLD: u8 = 3;
 
 #[derive(Clone, Copy)]
 enum Act {

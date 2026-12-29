@@ -84,7 +84,12 @@ pub enum End {
     Done,
     /// Всё сделало новое окно с правами администратора.
     HandedOver,
+    /// Новое окно не справилось и само об этом сказало.
+    Told,
 }
+
+/// Код выхода: не вышло, и человек об этом уже прочёл. Единицу даёт и диспетчер задач.
+pub const TOLD: u8 = 3;
 
 /// С чем запущен установщик.
 pub struct Start<'a> {
@@ -134,7 +139,7 @@ pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
             format!("{PRODUCT} уже установлен и работает.")
         } else {
             match wake(s, &p, ui)? {
-                Wake::HandedOver => return Ok(End::HandedOver),
+                Wake::HandedOver(end) => return Ok(end),
                 Wake::State(text) => text,
                 Wake::Damaged => String::new(),
             }
@@ -163,8 +168,7 @@ pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
     if !service && !only_user {
         if ui.is_window() {
             if s.may_elevate {
-                ask_rights(s, false, ui)?;
-                return Ok(End::HandedOver);
+                return ask_rights(s, false, ui)?.ok_or_else(|| io::Error::other(NEED_RIGHTS));
             }
             // Окну, которое уже получило права, ставить без них нельзя. Иначе это
             // `--no-elevate` из командной строки: только для пользователя.
@@ -172,8 +176,8 @@ pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
                 return Err(io::Error::other(NEED_RIGHTS));
             }
         } else {
-            if ask_rights(s, false, ui)? {
-                return Ok(End::HandedOver);
+            if let Some(end) = ask_rights(s, false, ui)? {
+                return Ok(end);
             }
             let question = "Установить только для текущего пользователя? \
                             Компьютер будет доступен, лишь пока этот пользователь в системе.";
@@ -263,7 +267,7 @@ pub fn run(s: &Start, ui: &mut dyn Ui) -> io::Result<End> {
 
 enum Wake {
     /// Этим занялось новое окно с правами администратора.
-    HandedOver,
+    HandedOver(End),
     State(String),
     /// Не запускается: ставить заново с прежним ключом.
     Damaged,
@@ -274,8 +278,8 @@ fn wake(s: &Start, p: &Place, ui: &mut dyn Ui) -> io::Result<Wake> {
     ui.say("Программа уже стоит, но не работает. Запускаю её...");
     let privileged = sysinfo::privileged();
     if p.service && !privileged {
-        if ask_rights(s, false, ui)? {
-            return Ok(Wake::HandedOver);
+        if let Some(end) = ask_rights(s, false, ui)? {
+            return Ok(Wake::HandedOver(end));
         }
         return Err(io::Error::other(
             "программа стоит, но не работает; чтобы запустить её, нужны права администратора",
@@ -423,8 +427,8 @@ fn offer_removal(s: &Start, p: &Place, state: &str, ui: &mut dyn Ui) -> io::Resu
         return Ok(End::Done);
     }
     if p.service && !sysinfo::privileged() {
-        if ask_rights(s, true, ui)? {
-            return Ok(End::HandedOver);
+        if let Some(end) = ask_rights(s, true, ui)? {
+            return Ok(end);
         }
         return Err(io::Error::other(NOT_REMOVED));
     }
@@ -438,17 +442,17 @@ fn offer_removal(s: &Start, p: &Place, state: &str, ui: &mut dyn Ui) -> io::Resu
     Ok(End::Done)
 }
 
-/// `true`: права дали, и всё остальное сделало другое окно. В окне отказ можно повторить сразу,
-/// а если человек закрыл его, это ошибка. В текстовом режиме отказ это `false`.
+/// `Some`: права дали, и всё остальное сделало другое окно. В окне отказ можно повторить сразу,
+/// а если человек закрыл его, это ошибка. В текстовом режиме отказ это `None`.
 #[cfg(windows)]
-fn ask_rights(s: &Start, remove: bool, ui: &mut dyn Ui) -> io::Result<bool> {
+fn ask_rights(s: &Start, remove: bool, ui: &mut dyn Ui) -> io::Result<Option<End>> {
     let need = if remove { NOT_REMOVED } else { NEED_RIGHTS };
     if !s.may_elevate {
         if ui.is_window() {
             return Err(io::Error::other(need));
         }
         ui.say("Прав администратора нет, а для службы они нужны.");
-        return Ok(false);
+        return Ok(None);
     }
     let sid = crate::win::my_sid().ok();
     let mut extra = vec![NO_ELEVATE];
@@ -460,8 +464,10 @@ fn ask_rights(s: &Start, remove: bool, ui: &mut dyn Ui) -> io::Result<bool> {
             Ok(Some(child)) => {
                 ui.hand_over(&child);
                 let code = child.finish()?;
-                if code == 0 || code == u32::from(crate::window::TOLD) {
-                    return Ok(true);
+                match code {
+                    0 => return Ok(Some(End::HandedOver)),
+                    c if c == u32::from(TOLD) => return Ok(Some(End::Told)),
+                    _ => {}
                 }
                 // Сказать человеку об этом больше некому.
                 return Err(io::Error::other(format!(
@@ -480,7 +486,7 @@ fn ask_rights(s: &Start, remove: bool, ui: &mut dyn Ui) -> io::Result<bool> {
             ui.say(&format!(
                 "Прав администратора нет, а для службы они нужны.{why}"
             ));
-            return Ok(false);
+            return Ok(None);
         }
         if !ui.again(&crate::cli::sentence(&format!("{need}{why}"))) {
             return Err(io::Error::other(need));
@@ -489,12 +495,12 @@ fn ask_rights(s: &Start, remove: bool, ui: &mut dyn Ui) -> io::Result<bool> {
 }
 
 #[cfg(unix)]
-fn ask_rights(s: &Start, _: bool, ui: &mut dyn Ui) -> io::Result<bool> {
+fn ask_rights(s: &Start, _: bool, ui: &mut dyn Ui) -> io::Result<Option<End>> {
     let exe = s.own.path.to_string_lossy().replace('\'', r"'\''");
     ui.say(&format!(
         "Для службы нужны права root. Запустите так:\n  sudo '{exe}'\n"
     ));
-    Ok(false)
+    Ok(None)
 }
 
 /// Аргументы новому окну. Права уже спрашивали, второй раз не надо.

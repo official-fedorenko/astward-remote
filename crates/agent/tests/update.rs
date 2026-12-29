@@ -618,6 +618,59 @@ fn uninstall_works_before_and_after_acceptance() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn uninstall_stops_what_outlived_its_task() {
+    let mut h = Host::new(json!({}));
+    h.dir
+        .install("test", &built("examples/testmod"), &["orphan"]);
+    // Каталог с похожим именем не наш.
+    let near = h.place.program.join("modules-near");
+    fs::create_dir_all(&near).unwrap();
+    fs::copy(built("examples/testmod"), near.join("test.exe")).unwrap();
+    let mut other = Command::new(near.join("test.exe"))
+        .arg("sleep")
+        .spawn()
+        .unwrap();
+    h.start();
+    let mut p = h.welcome(OLD);
+    p.task(1, "test", "orphan", Value::Null, None);
+    let pid = p.event().1[0].as_u64().unwrap() as u32;
+    p.finish(1);
+    assert!(alive(pid));
+    p.task(9, "core", "uninstall", Value::Null, Some(60_000));
+    while p.try_recv().is_some() {}
+    h.until("удаление", || !h.place.exe().exists());
+    let is_alive = other.try_wait().unwrap().is_none();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(is_alive, "завершён чужой процесс");
+    assert!(!alive(pid) && !h.place.program.join("modules").exists());
+}
+
+/// Каталог держит то, что завершить нельзя: агент остаётся целым и слушает дальше.
+#[cfg(windows)]
+#[test]
+fn uninstall_is_called_off_while_modules_are_held() {
+    let mut h = Host::new(json!({"release": 300}));
+    h.dir.install("test", &built("examples/testmod"), &["echo"]);
+    h.start();
+    let mut p = h.welcome(OLD);
+    let modules = h.place.program.join("modules");
+    let held = std::fs::File::open(modules.join("test").join("manifest.json")).unwrap();
+    p.task(9, "core", "uninstall", Value::Null, Some(60_000));
+    while p.try_recv().is_some() {}
+    let (mut p, hello) = h.server.welcome();
+    assert_eq!(hello.modules.len(), 1);
+    p.task(1, "test", "echo", Value::Null, Some(60_000));
+    p.data(1, b"x");
+    assert_eq!(p.recv(), Msg::Data(1, 1, b"x".to_vec()));
+    drop(held);
+    p.task(9, "core", "uninstall", Value::Null, Some(60_000));
+    while p.try_recv().is_some() {}
+    h.until("удаление", || !h.place.program.exists());
+}
+
 // --- Протокол не подошёл ---
 
 #[test]

@@ -27,7 +27,7 @@ use std::{
         mpsc::{channel, sync_channel, RecvTimeoutError, SyncSender},
         Arc, Condvar, Mutex, MutexGuard,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_WINDOW: u64 = 16 * 1024 * 1024;
@@ -36,11 +36,38 @@ const MAX_STDERR: usize = 64 * 1024;
 const MAX_EVENTS: usize = 256 * 1024;
 /// Модуль вышел, а его вывод держит открытым потомок: сколько ждать остаток.
 const DRAIN: Duration = Duration::from_secs(1);
+/// Связь оборвалась: столько модуль после `cancel` прибирает за собой, например отпускает
+/// зажатые клавиши.
+const GRACE: Duration = Duration::from_millis(500);
+
+/// Задачи прошлых соединений, которые ещё прибирают за собой.
+#[derive(Default)]
+pub struct Ending(Mutex<usize>, Condvar);
+
+impl Ending {
+    fn count(&self) -> MutexGuard<'_, usize> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn end(&self) {
+        *self.count() -= 1;
+        self.1.notify_all();
+    }
+
+    /// Без этого выход агента убил бы их раньше срока, а на Linux оставил бы жить.
+    pub fn wait(&self) {
+        // Запас на перегруженный компьютер: остановка службы зависнуть не должна.
+        let limit = GRACE * 6;
+        let running = self.1.wait_timeout_while(self.count(), limit, |n| *n > 0);
+        drop(running);
+    }
+}
 
 pub struct External {
     installed: Arc<Installed>,
     notifier: Arc<Notifier>,
     run_user: Option<String>,
+    ending: Arc<Ending>,
 }
 
 impl External {
@@ -48,11 +75,13 @@ impl External {
         installed: Arc<Installed>,
         notifier: Arc<Notifier>,
         run_user: Option<String>,
+        ending: Arc<Ending>,
     ) -> Self {
         Self {
             installed,
             notifier,
             run_user,
+            ending,
         }
     }
 }
@@ -76,6 +105,9 @@ struct State {
     input_dead: bool,
     /// Задача закончена: потоки выходят, дерево убито.
     closed: bool,
+    /// Соединения уже нет: вывод модуля выбрасывается, пока он прибирает за собой.
+    abandoned: bool,
+    cancelled: Option<Instant>,
     tree: Option<Arc<Tree>>,
 }
 
@@ -100,7 +132,7 @@ impl Shared {
     fn emit(&self, ev: ModuleEvent) -> bool {
         let ok = self.out.send(ev).is_ok();
         self.notifier.wake();
-        ok
+        ok || self.lock().abandoned
     }
 
     fn close(&self) {
@@ -113,6 +145,21 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    /// Закрывает в срок или раньше, если модуль закончил сам.
+    fn close_at(&self, until: Instant) {
+        let mut s = self.lock();
+        while !s.closed {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let r = self.changed.wait_timeout(s, left);
+            s = r.unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(s);
+        self.close();
+    }
+
     /// Ждёт окно до общей очереди, поэтому чужие задачи не задерживает.
     fn send_data(&self, stream: u8, mut bytes: Vec<u8>) -> bool {
         while !bytes.is_empty() {
@@ -120,6 +167,9 @@ impl Shared {
             let n = loop {
                 if s.closed {
                     return false;
+                }
+                if s.abandoned {
+                    return true;
                 }
                 let window = s.windows.entry(stream).or_insert(INITIAL_WINDOW);
                 if *window > 0 {
@@ -154,7 +204,7 @@ impl Shared {
     }
 }
 
-struct Handle(Arc<Shared>);
+struct Handle(Arc<Shared>, Arc<Ending>);
 
 impl TaskHandle for Handle {
     fn input(&mut self, data: &[u8]) -> io::Result<()> {
@@ -201,13 +251,38 @@ impl TaskHandle for Handle {
 
     /// Вне очереди: перед отменой не должно стоять 256 КиБ ввода.
     fn cancel(&mut self) {
+        self.0.lock().cancelled.get_or_insert_with(Instant::now);
         self.0.push_line(br#"{"t":"cancel"}"#.to_vec(), true);
     }
 }
 
 impl Drop for Handle {
+    /// Соединение не ждёт: оно может сразу открываться заново.
     fn drop(&mut self) {
-        self.0.close();
+        let cancelled = {
+            let mut s = self.0.lock();
+            s.abandoned = true;
+            self.0.changed.notify_all();
+            s.cancelled
+        };
+        if cancelled.is_none() {
+            self.cancel();
+        }
+        let until = cancelled.unwrap_or_else(Instant::now) + GRACE;
+        let is_over = self.0.lock().closed || Instant::now() >= until;
+        if is_over {
+            return self.0.close();
+        }
+        *self.1.count() += 1;
+        let (shared, ending) = (self.0.clone(), self.1.clone());
+        let started = spawn("module-end", move || {
+            shared.close_at(until);
+            ending.end();
+        });
+        if started.is_err() {
+            self.0.close();
+            self.1.end();
+        }
     }
 }
 
@@ -253,7 +328,9 @@ impl Module for External {
         let run_user = self.run_user.clone();
         // Сверка хеша и запуск процесса занимают десятки миллисекунд: не в потоке соединения.
         let (installed, worker) = (self.installed.clone(), shared.clone());
+        let busy = installed.busy.clone();
         spawn("module", move || {
+            let _busy = busy;
             let result = find_user(switch, run_user.as_deref())
                 .and_then(|user| execute(&installed, &worker, start, user));
             worker.close();
@@ -261,7 +338,7 @@ impl Module for External {
             worker.emit(ModuleEvent::Done { id, result });
         })
         .map_err(|e| fail("internal", e.to_string()))?;
-        Ok(Box::new(Handle(shared)))
+        Ok(Box::new(Handle(shared, self.ending.clone())))
     }
 }
 

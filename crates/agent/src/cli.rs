@@ -205,6 +205,7 @@ fn run_installer(own: io::Result<Own>, a: &Args) -> ExitCode {
         // Файл закрывается, когда человек уже дочитал окно.
         match end {
             Ok(installer::End::HandedOver) => ExitCode::SUCCESS,
+            Ok(installer::End::Told) => installer::TOLD.into(),
             r => finish(r.map(drop), false),
         }
     };
@@ -231,7 +232,7 @@ fn run_window(own: io::Result<Own>, a: Args) -> ExitCode {
         };
         loop {
             match installer::run(&start, ui) {
-                Ok(_) => return true,
+                Ok(end) => return end != installer::End::Told,
                 Err(_) if ui.closed => return false,
                 Err(e) if !ui.again(&sentence(&e.to_string())) => return false,
                 Err(_) => {}
@@ -240,12 +241,12 @@ fn run_window(own: io::Result<Own>, a: Args) -> ExitCode {
     });
     match done {
         Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => crate::window::TOLD.into(),
+        Ok(false) => installer::TOLD.into(),
         Err(e) => {
             crate::window::alert(&format!(
                 "Не удалось показать окно установщика: {e}.\nЗапустите этот файл ещё раз."
             ));
-            crate::window::TOLD.into()
+            installer::TOLD.into()
         }
     }
 }

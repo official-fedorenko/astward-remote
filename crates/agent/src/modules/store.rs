@@ -12,7 +12,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -21,6 +21,8 @@ const NEW: &str = ".new-";
 const OLD: &str = ".old-";
 /// Только что убитый модуль Windows отпускает не сразу.
 const BUSY: Duration = Duration::from_secs(3);
+/// Процесс модуля, переживший свою задачу: полоска на экране уходит через 15 секунд.
+const LEFTOVER: Duration = Duration::from_secs(20);
 
 /// Две задачи с одним модулем писали бы в один каталог.
 static WORKING: Mutex<Option<HashSet<std::path::PathBuf>>> = Mutex::new(None);
@@ -122,7 +124,7 @@ pub fn install(s: &Shared, args: &Value, cancelled: &Cancelled) -> Result<Value,
         if cancelled.is_set() {
             return Err(fail("internal", "отменено"));
         }
-        replace(&s.dir, &name, Some(&new))?;
+        replace(&s.dir, &name, Some(&new), present.as_deref())?;
         Ok(checked.moved(s.dir.join(&name)))
     });
     let installed = result.inspect_err(|_| {
@@ -192,11 +194,12 @@ pub fn remove(s: &Shared, args: &Value, _: &Cancelled) -> Result<Value, TaskErro
     if !s.dir.join(name).is_dir() {
         return Err(fail("unknown_module", name));
     }
-    if let Some(m) = s.installed().get(name).cloned() {
+    let present = s.installed().get(name).cloned();
+    if let Some(m) = &present {
         let saved = s.data.raise_version(name, &m.manifest.version);
         saved.map_err(internal("versions.json"))?;
     }
-    replace(&s.dir, name, None)?;
+    replace(&s.dir, name, None, present.as_deref())?;
     s.set(name, None);
     s.transfers.ask(Ask::Modules);
     log!("модуль {name} удалён");
@@ -204,17 +207,22 @@ pub fn remove(s: &Shared, args: &Value, _: &Cancelled) -> Result<Value, TaskErro
 }
 
 /// Ставит `new` на место модуля или, если его нет, просто убирает модуль.
-fn replace(dir: &Path, name: &str, new: Option<&Path>) -> Result<(), TaskError> {
+fn replace(
+    dir: &Path,
+    name: &str,
+    new: Option<&Path>,
+    present: Option<&Installed>,
+) -> Result<(), TaskError> {
     // Удаляемый уходит в `.new-`: такой каталог `recover` не вернёт на место.
     let prefix = if new.is_some() { OLD } else { NEW };
     let (to, old) = (dir.join(name), dir.join(format!("{prefix}{name}")));
     let _ = fs::remove_dir_all(&old);
     let had = to.exists();
     if had {
-        rename(&to, &old)?;
+        rename(&to, &old, present)?;
     }
     if let Some(new) = new {
-        if let Err(e) = rename(new, &to) {
+        if let Err(e) = rename(new, &to, None) {
             if had {
                 let _ = fs::rename(&old, &to);
             }
@@ -232,17 +240,22 @@ fn is_busy(e: &io::Error) -> bool {
     cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))
 }
 
-/// Windows не даёт переименовать каталог, пока из него работает программа.
-fn rename(from: &Path, to: &Path) -> Result<(), TaskError> {
-    let until = Instant::now() + BUSY;
+/// Windows не даёт переименовать каталог, пока из него работает программа. Завершать её нельзя,
+/// даже если её задача кончилась: полоска на экране может держать запрет «Остановить».
+fn rename(from: &Path, to: &Path, module: Option<&Installed>) -> Result<(), TaskError> {
+    let since = Instant::now();
+    let limit = || match module {
+        Some(m) if Arc::strong_count(&m.busy) == 1 => LEFTOVER,
+        _ => BUSY,
+    };
     loop {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if is_busy(&e) && Instant::now() < until => {
+            Err(e) if is_busy(&e) && since.elapsed() < limit() => {
                 thread::sleep(Duration::from_millis(50));
             }
             Err(e) if is_busy(&e) => {
-                let text = "модуль занят задачей: завершите её и повторите";
+                let text = "модуль ещё работает: завершите его задачу или подождите и повторите";
                 return Err(fail("module_busy", text));
             }
             Err(e) => return Err(internal("замена модуля")(e)),

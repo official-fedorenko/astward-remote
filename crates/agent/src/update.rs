@@ -76,6 +76,8 @@ pub struct Rules {
     pub hung: Duration,
     /// Сколько пытаться заменить файл, который держит, например, антивирус.
     pub replace: Duration,
+    /// Сколько при удалении ждать, пока освободится каталог модулей.
+    pub release: Duration,
     /// Сколько ждать конца задач, принимая новые, и сколько всего.
     pub drain: Duration,
     pub force: Duration,
@@ -95,6 +97,7 @@ impl Default for Rules {
             silence: Duration::from_secs(30),
             hung: Duration::from_secs(3 * 60),
             replace: Duration::from_secs(60),
+            release: Duration::from_secs(20),
             drain: Duration::from_secs(3600),
             force: Duration::from_secs(24 * 3600),
             retry_after: Duration::from_secs(10 * 60),

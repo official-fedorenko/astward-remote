@@ -32,6 +32,7 @@ fn main() -> ExitCode {
         silence: ms("silence", 5000),
         hung: ms("hung", 10_000),
         replace: ms("replace", 10_000),
+        release: ms("release", 20_000),
         drain: ms("drain", 3_600_000),
         force: ms("force", 86_400_000),
         retry_after: ms("retry", 0),
