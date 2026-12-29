@@ -1,7 +1,7 @@
 # Astward Remote: установка и обслуживание
 
 Для владельца. Команды с пометкой «ПК» выполняются в PowerShell на основном компьютере, «VPS» после `ssh vps`.
-В примерах домены `panel.fedorenko.tech` и `node.fedorenko.tech`; для другого сервера замените их в обоих файлах из `deploy/`.
+В примерах домены `panel.example.com` и `node.example.com`; замените их своими в обоих файлах из `deploy/`.
 
 Программа называется Astward Remote. В командах, именах файлов, служб и папок стоит её техническое имя `homectl`, менять его не нужно.
 
@@ -102,7 +102,7 @@ systemctl status homectl
 У обоих доменов должна быть запись A на адрес VPS. Настройка из `deploy/` ждёт готовый сертификат, поэтому сначала он:
 
 ```bash
-sudo certbot certonly --nginx -d panel.fedorenko.tech -d node.fedorenko.tech
+sudo certbot certonly --nginx -d panel.example.com -d node.example.com
 sudo cp /tmp/nginx-homectl.conf /etc/nginx/sites-available/homectl
 sudo ln -s /etc/nginx/sites-available/homectl /etc/nginx/sites-enabled/homectl
 sudo nginx -t && sudo systemctl reload nginx
@@ -110,7 +110,7 @@ sudo nginx -t && sudo systemctl reload nginx
 
 Если `nginx -t` ругается, `reload` не выполнится, и остальные сайты пока работают как были. **Сразу отключите новую
 настройку**, иначе после перезагрузки VPS nginx не запустится и упадут все сайты: `sudo rm /etc/nginx/sites-enabled/homectl`.
-Откройте `https://panel.fedorenko.tech` и войдите.
+Откройте `https://panel.example.com` и войдите.
 
 Если пишете настройку прокси сами, в ней нужны:
 
@@ -125,10 +125,10 @@ sudo nginx -t && sudo systemctl reload nginx
 Весь `/etc/caddy/Caddyfile`:
 
 ```
-panel.fedorenko.tech {
+panel.example.com {
 	reverse_proxy 127.0.0.1:7080
 }
-node.fedorenko.tech {
+node.example.com {
 	handle /agent {
 		reverse_proxy 127.0.0.1:7081
 	}
@@ -146,10 +146,10 @@ node.fedorenko.tech {
 Панель можно вообще не открывать в интернет: тогда войти в неё сможет лишь тот, у кого есть ключ SSH. Агентам
 по-прежнему нужен открытый `node.`.
 
-1. В `/etc/systemd/system/homectl.service` замените `--public-panel-url https://panel.fedorenko.tech`
+1. В `/etc/systemd/system/homectl.service` замените `--public-panel-url https://panel.example.com`
    на `--public-panel-url http://127.0.0.1:7080`.
 2. Сделайте копию настройки nginx: `sudo cp /etc/nginx/sites-available/homectl ~/nginx-homectl.old`.
-3. Удалите из `/etc/nginx/sites-available/homectl` блок `server` с портом 443 и `panel.fedorenko.tech`.
+3. Удалите из `/etc/nginx/sites-available/homectl` блок `server` с портом 443 и `panel.example.com`.
    Сертификат не трогайте, им пользуется `node.`.
 4. `sudo nginx -t && sudo systemctl reload nginx`. Если `nginx -t` ругается, сразу верните копию:
    `sudo cp ~/nginx-homectl.old /etc/nginx/sites-available/homectl`.
@@ -466,7 +466,7 @@ Claude управляет машинами программой `homectl` с о�
    ```powershell
    New-Item -ItemType Directory -Force ~\.homectl
    Copy-Item C:\homectl-release\windows\homectl.exe ~\.homectl\
-   ~\.homectl\homectl.exe login https://panel.fedorenko.tech
+   ~\.homectl\homectl.exe login https://panel.example.com
    ```
 
    Вставьте токен, на экране он не появится. Он ляжет в `~\.homectl\client.json`, доступный только вам.
