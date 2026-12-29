@@ -33,7 +33,7 @@
   адреса, ключ сервера и, для вида «без кода», приглашение. Имя: `homectl-setup.exe`, для Linux `homectl-setup`. Нужен агент от 0.2.0.
 - **С кодом**: секрета в файле нет, годится навсегда. Машину подключает владелец, сверив код (protocol.md, 3). Заявки живут в памяти 15 минут,
   не больше 10 сразу и 3 с одного адреса; код из 4 цифр, у ожидающих заявок не повторяется.
-- **Без кода**: приглашение на срок (1, 7, 30 или 90 дней, по умолчанию 30) и число машин (1–50, по умолчанию 10). В базе только хеш.
+- **Без кода**: приглашение без срока и без предела числа машин, так решил владелец 29.12.2026; действует до отзыва. В базе только хеш.
   Файл с ним равносилен ключу от сети: панель об этом предупреждает, приглашения видны списком и отзываются. Отзыв не отключает
   уже подключённые машины.
 - Имя машины: её `hostname`, при повторе с номером; владелец может поправить его при подтверждении.
@@ -50,8 +50,8 @@ API (только cookie, токенам LLM `403` или `404`, как у пр�
 | Запрос | Смысл |
 |---|---|
 | `POST /api/v1/installers/download` `{"target","kind":"code"}` | файл с кодом |
-| `POST /api/v1/installers/download` `{"target","kind":"open","name","days","uses"}` | новое приглашение и сразу файл с ним; второй раз его не получить |
-| `GET /api/v1/installers` | `{"min_agent":"0.2.0","targets":[{"target","version","ready"}],"invites":[{"id","name","target","created_at","expires_at","uses","used","revoked"}]}`; `ready: false`: сборка старше `min_agent` |
+| `POST /api/v1/installers/download` `{"target","kind":"open","name"}` | новое приглашение и сразу файл с ним; второй раз его не получить |
+| `GET /api/v1/installers` | `{"min_agent":"0.2.0","targets":[{"target","version","ready"}],"invites":[{"id","name","target","created_at","used","revoked"}]}`; `ready: false`: сборка старше `min_agent` |
 | `DELETE /api/v1/installers/{id}` | отозвать приглашение |
 | `GET /api/v1/pairings` | `{"pairings":[{"id","code","hostname","os","arch","ip","user","privileged","online","created_at","expires_at"}]}` |
 | `POST /api/v1/pairings/{id}` `{"decision":"accept","name"}` или `{"decision":"deny"}` | ответ владельца; на `accept`: `{"machine":id}` |
