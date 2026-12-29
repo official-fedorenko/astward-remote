@@ -2661,10 +2661,10 @@ function installView({ signal }) {
 // ---------- Каркас и переходы ----------
 
 const NAV = [['machines', 'Машины'], ['approvals', 'Подтверждения'], ['tasks', 'Задачи'], ['install', 'Установщик'], ['llm', 'Ассистент'], ['scripts', 'Сценарии'], ['packages', 'Модули'], ['audit', 'Журнал']];
-const VIEWS = { machines: machinesView, m: machineView, group: groupView, approvals: approvalsView, tasks: (c) => (/^\d+$/.test(c.params[0] ?? '') ? taskPage(c) : tasksView(c)), llm: llmView, scripts: scriptsView, install: installView, packages: packagesView, audit: auditView, more: moreView };
+const VIEWS = { machines: machinesView, m: machineView, group: groupView, approvals: approvalsView, tasks: (c) => (/^\d+$/.test(c.params[0] ?? '') ? taskPage(c) : tasksView(c)), llm: llmView, scripts: scriptsView, install: installView, packages: packagesView, audit: auditView };
 
-/** Число ждущих ответа. На телефоне «Установщик» спрятан в «Ещё», поэтому отметка есть и там. */
-const waiting = (k) => (k === 'approvals' ? arr(S.approvals).length : k === 'install' || k === 'more' ? arr(S.pairings).length : 0);
+/** Число ждущих ответа. */
+const waiting = (k) => (k === 'approvals' ? arr(S.approvals).length : k === 'install' ? arr(S.pairings).length : 0);
 const counter = () => h('span', { class: 'count', hidden: true });
 function drawCount(k, a) {
   const c = a.querySelector('.count');
@@ -2674,12 +2674,100 @@ function drawCount(k, a) {
   c.setAttribute('aria-label', `, ждут: ${n}`);
 }
 
-function moreView({ signal }) {
-  const items = NAV.slice(3).map(([k, t]) => [k, h('a', { class: 'line', href: `#/${k}` }, t, counter())]);
-  const draw = () => { for (const [k, a] of items) drawCount(k, a); };
-  on('pairings', draw, signal);
+/** Компьютеры с отметкой «в сети» для бокового списка и меню. */
+function computers(limit) {
+  const el = h('ul', { class: 'quick' });
+  let mark = '';
+  const draw = () => {
+    const now = current?.name === 'm' ? Number(current.params[0]) : 0;
+    const all = arr(S.machines).slice(0, limit);
+    const next = JSON.stringify([now, all.map((m) => [m.id, m.name, m.online])]);
+    // Без перемен не трогаем: иначе в открытом меню терялся бы фокус.
+    if (next === mark) return;
+    mark = next;
+    const focused = el.contains(document.activeElement) && document.activeElement.getAttribute('href');
+    fill(el, all.map((m) => h('li', null, h('a', { href: `#/m/${m.id}`, 'aria-current': now === m.id ? 'page' : null }, h('span', { class: m.online ? 'dot on' : 'dot', role: 'img', 'aria-label': m.online ? 'в сети' : 'не в сети' }), bdi(m.name)))));
+    if (focused) (el.querySelector(`[href="${focused}"]`) ?? el.closest('dialog')?.querySelector('.fab'))?.focus();
+  };
+  on('machines', draw);
+  on('route', draw);
   draw();
-  return { title: 'Ещё', el: [h('h1', { tabindex: -1 }, 'Ещё'), h('nav', { 'aria-label': 'Другие разделы' }, h('ul', { class: 'list' }, items.map(([, a]) => h('li', null, a)))), h('div', { class: 'row' }, button('Выйти', signOut))] };
+  return el;
+}
+
+const narrow = matchMedia('(max-width: 899.98px)');
+
+/** Меню узкого экрана: круглая кнопка внизу справа и окно, выезжающее от неё. */
+function phoneMenu(item) {
+  // В истории открытому меню отвечает своя запись: «назад» закрывает его, а не уводит со страницы.
+  let entry = false;
+  const list = h('div', { class: 'menu-list' }, h('nav', { 'aria-label': 'Компьютеры' }, computers()),
+    // Снизу вверх: самые нужные разделы у большого пальца.
+    h('nav', { 'aria-label': 'Разделы' }, NAV.map(([k, t]) => item(k, t)).reverse()));
+  const shut = h('button', { type: 'button', class: 'fab shut', 'aria-label': 'Закрыть меню', onclick: () => box.close() });
+  const box = h('dialog', { class: 'menu', id: 'menu', 'aria-label': 'Меню' }, list, h('div', { class: 'menu-end' }, button('Выйти', signOut, 'quiet'), shut));
+  const open = h('button', { type: 'button', class: 'fab', 'aria-haspopup': 'dialog', 'aria-controls': 'menu', 'aria-expanded': 'false', onclick() {
+    if (box.open) return;
+    history.pushState(null, '');
+    entry = true;
+    box.showModal();
+    open.setAttribute('aria-expanded', 'true');
+    list.scrollTop = list.scrollHeight;
+    shut.focus({ preventScroll: true });
+  } }, counter());
+  box.addEventListener('close', () => {
+    open.setAttribute('aria-expanded', 'false');
+    if (box.contains(toasts)) document.body.append(toasts);
+    if (entry) { entry = false; history.back(); }
+  });
+  addEventListener('popstate', () => { entry = false; box.close(); });
+  narrow.addEventListener('change', () => box.close());
+  box.addEventListener('click', (e) => {
+    const a = e.target.closest('a');
+    if (a && !(e.ctrlKey || e.metaKey || e.shiftKey)) {
+      e.preventDefault();
+      // Переход занимает место записи меню, чтобы «назад» вело на прежнюю страницу.
+      if (a.hash !== location.hash) { entry = false; location.replace(a.hash); }
+      box.close();
+    } else if (e.target === box && e.clientX < box.getBoundingClientRect().left) box.close();
+  });
+  let from = null;
+  box.addEventListener('touchstart', (e) => { from = e.touches.length === 1 ? e.touches[0] : null; }, { passive: true });
+  box.addEventListener('touchend', (e) => {
+    const to = e.changedTouches[0];
+    if (from && to.clientX - from.clientX > 60 && to.clientX - from.clientX > 2 * Math.abs(to.clientY - from.clientY)) box.close();
+    from = null;
+  }, { passive: true });
+  const draw = () => {
+    const n = waiting('approvals') + waiting('install');
+    const c = open.querySelector('.count');
+    c.hidden = !n;
+    c.textContent = n > 99 ? '99+' : n;
+    open.setAttribute('aria-label', n ? `Меню, ждут ответа: ${n}` : 'Меню');
+  };
+  on('approvals', draw);
+  on('pairings', draw);
+  draw();
+  return [open, box];
+}
+
+/** Пока на экране клавиатура телефона, кнопка меню закрывала бы поле ввода. */
+function watchKeyboard() {
+  const view = window.visualViewport;
+  if (!view) return;
+  let width = 0;
+  let full = 0;
+  const check = () => {
+    if (width !== innerWidth) { width = innerWidth; full = 0; }
+    const height = view.height * view.scale;
+    full = Math.max(full, height);
+    const typing = document.activeElement?.matches('input, textarea') && height < full * 0.75;
+    document.documentElement.classList.toggle('typing', Boolean(typing));
+  };
+  view.addEventListener('resize', check);
+  addEventListener('focusin', check);
+  addEventListener('focusout', () => setTimeout(check));
+  check();
 }
 
 const main = h('main', { id: 'main' });
@@ -2690,21 +2778,18 @@ let current = null;
 
 function shell() {
   const item = (k, t, cls) => { const a = h('a', { href: `#/${k}`, class: cls }, t, counter()); links.push([k, a]); return a; };
-  const quick = h('ul', { class: 'quick' });
-  const drawQuick = () => fill(quick, arr(S.machines).slice(0, 30).map((m) => h('li', null, h('a', { href: `#/m/${m.id}`, 'aria-current': current?.name === 'm' && Number(current.params[0]) === m.id ? 'page' : null }, h('span', { class: m.online ? 'dot on' : 'dot', role: 'img', 'aria-label': m.online ? 'в сети' : 'не в сети' }), bdi(m.name)))));
-  on('machines', drawQuick);
-  on('route', drawQuick);
   fill(document.getElementById('app'), h('a', { class: 'skip', href: '#main', onclick(e) { e.preventDefault(); main.querySelector('h1')?.focus(); } }, 'К содержимому'),
-    h('aside', null, h('strong', { class: 'brand' }, 'Astward Remote'), h('nav', { 'aria-label': 'Разделы' }, NAV.map(([k, t]) => item(k, t))), quick, h('div', { class: 'row' }, button('Выйти', signOut, 'quiet'))),
+    h('aside', null, h('strong', { class: 'brand' }, 'Astward Remote'), h('nav', { 'aria-label': 'Разделы' }, NAV.map(([k, t]) => item(k, t))), computers(30), h('div', { class: 'row' }, button('Выйти', signOut, 'quiet'))),
     h('div', { class: 'page' }, banner, main, strip),
-    h('nav', { class: 'bottom', 'aria-label': 'Разделы' }, NAV.slice(0, 3).map(([k, t]) => item(k, k === 'approvals' ? 'Запросы' : t)), item('more', 'Ещё')));
+    phoneMenu(item));
+  watchKeyboard();
   document.body.append(toasts);
 }
 
 function drawChrome() {
   const n = waiting('approvals') + waiting('install');
   for (const [k, a] of links) {
-    const here = current && (k === current.name || (k === 'machines' && ['m', 'group'].includes(current.name)) || (k === 'more' && NAV.slice(3).some(([x]) => x === current.name)));
+    const here = current && (k === current.name || (k === 'machines' && ['m', 'group'].includes(current.name)));
     if (here) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     drawCount(k, a);
   }
