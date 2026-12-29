@@ -59,8 +59,10 @@ for os in linux windows; do
   r="$base/$t/$t/release"; d="$new/$os"; mkdir "$d"
   for b in homectl-server homectl-agent homectl; do [ -e "$r/$b$e" ] && cp "$r/$b$e" "$d/"; done
   pack agent agent "$r/homectl-agent$e" "$base/agent.template.json" "$(version crates/agent)" "$d/agent"
-  for m in exec files processes screenshot; do
+  for m in exec files processes screenshot screen; do
     [ -e "modules/$m/manifest.template.json" ] || continue
+    # Экраном управляет только Windows.
+    [ "$m$os" = screenlinux ] && continue
     pack module "$m" "$r/$m$e" "modules/$m/manifest.template.json" "$(version "modules/$m")" "$d/modules/$m"
   done
 done

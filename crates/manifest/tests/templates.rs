@@ -42,4 +42,9 @@ fn templates_are_valid() {
     assert_eq!(write.input, Some(Input::File));
     assert_eq!(safe(&load!("processes")), ["list"]);
     assert_eq!(safe(&load!("screenshot")), ["list"]);
+    let screen = load!("screen");
+    assert_eq!(safe(&screen), ["info"]);
+    let interactive = screen.actions.iter().filter(|a| a.interactive);
+    let interactive: Vec<_> = interactive.map(|a| a.name.as_str()).collect();
+    assert_eq!(interactive, ["view", "control"]);
 }

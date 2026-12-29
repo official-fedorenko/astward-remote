@@ -5,9 +5,11 @@ combase.dll
 crypt32.dll
 cryptbase.dll
 cryptsp.dll
+d3d11.dll
 dhcpcsvc.dll
 dnsapi.dll
 dpapi.dll
+dxgi.dll
 gdi32.dll
 gpapi.dll
 iphlpapi.dll
@@ -21,8 +23,11 @@ netapi32.dll
 nsi.dll
 ntasn1.dll
 ole32.dll
+oleaut32.dll
 powrprof.dll
 profapi.dll
+propsys.dll
+rpcrt4.dll
 rsaenh.dll
 schannel.dll
 secur32.dll
@@ -33,6 +38,7 @@ user32.dll
 userenv.dll
 uxtheme.dll
 version.dll
+win32u.dll
 winhttp.dll
 winsta.dll
 ws2_32.dll
