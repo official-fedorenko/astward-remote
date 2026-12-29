@@ -87,14 +87,7 @@ sudo -u homectl /opt/homectl/homectl-server init --data /var/lib/homectl
 Программа один раз покажет секрет TOTP. Сразу внесите его в приложение с кодами (Google Authenticator, Aegis
 и подобные) и в менеджер паролей, затем очистите экран: `clear`.
 
-**Забыли пароль или потеряли TOTP.** VPS, службу останавливать не нужно:
-
-```bash
-sudo -u homectl /opt/homectl/homectl-server reset-admin --data /var/lib/homectl
-```
-
-Программа спросит новый пароль и один раз покажет новый секрет TOTP; прежние перестанут действовать, а все входы в панель
-закроются. Машины, токены ассистента и ключ сервера останутся. Старую запись в приложении с кодами удалите.
+Запуск службы:
 
 ```bash
 sudo systemctl daemon-reload
@@ -264,7 +257,7 @@ sudo -u homectl /opt/homectl/homectl-server enroll --data /var/lib/homectl --nam
 
 ПК: `scp C:\homectl-release\linux\homectl-server vps:/tmp/`
 
-VPS:
+VPS. Первую строку выполняйте один раз: при повторе она сотрёт прежнюю программу новой.
 
 ```bash
 sudo cp /opt/homectl/homectl-server /opt/homectl/homectl-server.old
@@ -310,14 +303,21 @@ sudo systemctl stop homectl
 sudo systemctl start homectl
 ```
 
-ПК: `scp vps:homectl-backup.tgz .`, затем сотрите файл на сервере: `ssh vps rm homectl-backup.tgz`.
+ПК, каталог вне папок, с которыми работает Claude:
+
+```powershell
+New-Item -ItemType Directory -Force ~\homectl-backup
+scp vps:homectl-backup.tgz "$HOME\homectl-backup\"
+ssh vps rm homectl-backup.tgz
+```
+
 **В копии ключ сервера и секрет TOTP**, храните её как пароль: в зашифрованном архиве или на своей флешке.
 
 Восстановить. ПК, каталог закрыт от других пользователей сервера:
 
 ```powershell
 ssh vps "install -d -m 700 homectl-restore"
-scp homectl-backup.tgz vps:homectl-restore/
+scp "$HOME\homectl-backup\homectl-backup.tgz" vps:homectl-restore/
 ```
 
 VPS:
@@ -335,6 +335,17 @@ sudo systemctl start homectl
 ассистента. Копия о них не знает и снова их пустит. Если в копии старый пароль панели, смените его через `reset-admin`.
 
 Когда всё заработает, удалите на сервере `/var/lib/homectl.bad` и `~/homectl-restore`.
+
+### Забыли пароль или потеряли TOTP
+
+VPS, службу останавливать не нужно:
+
+```bash
+sudo -u homectl /opt/homectl/homectl-server reset-admin --data /var/lib/homectl
+```
+
+Программа спросит новый пароль и один раз покажет новый секрет TOTP; прежние перестанут действовать, а все входы в панель
+закроются. Машины, токены ассистента и ключ сервера останутся. Старую запись в приложении с кодами удалите.
 
 ## 8. Предупреждения Windows
 
@@ -407,9 +418,11 @@ Claude управляет машинами программой `homectl` с о�
 
 1. Модули уже загружены (раздел 4). В панели: «Ассистент» → «Новый токен». Отметьте машины и действия.
    Токен показывается один раз.
-2. На компьютере, где работает Claude, скопируйте программу из выпуска и запишите токен. PowerShell:
+2. На компьютере, где работает Claude, скопируйте программу из выпуска и запишите токен. Если это другой компьютер,
+   сначала перенесите на него `homectl.exe` и укажите свой путь. PowerShell:
 
    ```powershell
+   New-Item -ItemType Directory -Force ~\.homectl
    Copy-Item C:\homectl-release\windows\homectl.exe ~\.homectl\
    ~\.homectl\homectl.exe login https://panel.fedorenko.tech
    ```
