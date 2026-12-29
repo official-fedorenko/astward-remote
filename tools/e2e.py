@@ -245,6 +245,105 @@ def test_tampered_module(ids):
     open(p, "ab").write(b"x")
     try: t = wait(create(ids["win"], "files", "stat", {"path": "C:\\"})); assert t["state"] == "error", t
     finally: open(p, "wb").write(good)
+class Installed:
+    """Установщик, скачанный с сервера, и то, что он поставил: для текущего пользователя, под своим именем службы."""
+    all = []
+    def __init__(self, osname, file):
+        self.win = osname == "windows"; self.osname = osname; self.name = f"homectl-test-{os.path.basename(TMP)[12:]}-{len(self.all)}".lower()
+        self.log = os.path.join(TMP, self.name + ".txt"); self.p = None
+        if self.win: self.dir = os.path.join(os.environ["LOCALAPPDATA"], self.name); self.file = file; self.agent = [os.path.join(DIST, "windows", "homectl-agent.exe")]
+        else:
+            self.dir = in_wsl("echo -n ~").stdout.decode() + "/.local/share/" + self.name; self.file = f"{W}/{self.name}"; self.agent = ["wsl.exe", "-d", "Ubuntu", "--", f"{W}/bin/homectl-agent"]
+            r = in_wsl(f"cp {wsl(file)} {self.file} && chmod +x {self.file}"); assert r.returncode == 0, r.stderr
+        self.all.append(self)
+    def start(self, answers):
+        # Без --no-elevate на экране появился бы запрос Windows.
+        cmd = ([] if self.win else ["wsl.exe", "-d", "Ubuntu", "--"]) + [self.file, "--no-elevate", "--service-name", self.name]
+        with open(self.log, "wb") as log: self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+        procs.append(self.p); self.p.stdin.write(answers.encode()); self.p.stdin.close(); return self
+    def text(self): return open(self.log, encoding="utf-8", errors="replace").read()
+    def ended(self, ok, *words):
+        try: code = self.p.wait(60)
+        except subprocess.TimeoutExpired: code = "не завершился"
+        assert (code == 0) == ok and all(w in self.text() for w in words), (self.osname, code, words, self.text()[-700:])
+    def traces(self):
+        """Всё, что осталось от установки: каталог, автозапуск, процессы."""
+        if self.win:
+            ps = f"(Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run').'{self.name}'; Get-CimInstance Win32_Process | ? {{ $_.ExecutablePath -like '{self.dir}\\*' }} | % {{ $_.ExecutablePath }}"
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True); assert not r.stderr, r.stderr
+            return ([self.dir] if os.path.exists(self.dir) else []) + r.stdout.decode(errors="replace").split("\n")[:-1]
+        r = in_wsl(f"ls -d {self.dir} ~/.config/systemd/user/{self.name}.service ~/.config/systemd/user/*.wants/{self.name}.service 2>/dev/null; pgrep -af '^{self.dir}/'")
+        return r.stdout.decode().split("\n")[:-1]
+    def sha256(self):
+        if self.win: return hashlib.sha256(open(os.path.join(self.dir, "homectl-agent.exe"), "rb").read()).hexdigest()
+        return in_wsl(f"sha256sum {self.dir}/homectl-agent").stdout.decode()[:64]
+    def uninstall(self): return subprocess.run([*self.agent, "-uninstall", "--service-name", self.name], capture_output=True, stdin=subprocess.DEVNULL, timeout=90)
+    def remove(self):
+        """Уборка при любом исходе. Возвращает то, что пришлось убирать силой."""
+        if self.p and self.p.poll() is None: self.p.kill(); self.p.wait()
+        if not self.win: in_wsl(f"pkill -KILL -f '^{self.file}'")
+        if not self.traces(): return []
+        self.uninstall(); left = self.traces()
+        if left and self.win:
+            ps = f"Get-CimInstance Win32_Process | ? {{ $_.ExecutablePath -like '{self.dir}\\*' }} | % {{ Stop-Process -Force -Id $_.ProcessId }}; Remove-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' '{self.name}'"
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True); time.sleep(1); shutil.rmtree(self.dir, ignore_errors=True)
+        elif left: in_wsl(f"systemctl --user disable --now {self.name}; pkill -KILL -f '^{self.dir}/'; rm -rf {self.dir} ~/.config/systemd/user/{self.name}.service; systemctl --user daemon-reload")
+        return left
+
+def not_admin():
+    """Под администратором установщик поставил бы настоящую службу."""
+    import ctypes
+    assert not ctypes.windll.shell32.IsUserAnAdmin() and in_wsl("id -u").stdout.strip() != b"0", "проверка установщика только без прав администратора"
+def download(osname, **order):
+    d = os.path.join(DIST, osname, "agent"); m = json.load(open(os.path.join(d, "manifest.json"), encoding="utf-8")); ext = ".exe" if osname == "windows" else ""
+    if not any(t["target"] == m["target"] for t in api("GET", "/installers")[1]["targets"]): upload("/agent-updates", d, "homectl-agent" + ext)
+    code, raw, h = api.raw("POST", "/installers/download", json.dumps({"target": m["target"], **order}).encode(), {"Content-Type": "application/json"}); assert code == 200, (code, raw[:300])
+    assert h["Content-Disposition"].startswith("attachment") and re.search(r"[='\"]astward-remote-setup" + re.escape(ext) + r'"?$', h["Content-Disposition"]), h["Content-Disposition"]
+    good = open(os.path.join(d, "homectl-agent" + ext), "rb").read(); assert raw.startswith(good) and len(raw) > len(good), osname
+    path = os.path.join(TMP, f"{osname}-{order['kind']}{ext}"); open(path, "wb").write(raw); return path, m["sha256"]
+def connected(osname, before, i, sha):
+    """Новая машина на связи, программа без хвоста, модули приехали сами."""
+    want = set(os.listdir(os.path.join(DIST, osname, "modules")))
+    m = until("новая машина", lambda: next((m for m in machines() if m["id"] not in before and m["online"]), 0), 60)
+    until(f"модули {want}", lambda: {x["name"] for m2 in machines() if m2["id"] == m["id"] for x in m2["modules"]} >= want, 90)
+    assert i.sha256() == sha, "установлена не та программа"
+    t = run(m["id"], "echo привет"); assert t["state"] == "ok" and "привет" in t["stdout"], t; return m["id"]
+def clean(i):
+    r = i.uninstall(); assert r.returncode == 0 and not i.traces(), (i.osname, r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace"), i.traces())
+def requests(): return api("GET", "/pairings")[1]["pairings"]
+def test_installer_code(ids):
+    not_admin()
+    for osname in ("windows", "linux"):
+        before = {m["id"] for m in machines()}; file, sha = download(osname, kind="code"); i = Installed(osname, file)
+        def ask():
+            i.start("д\n"); p = until("заявка", lambda: next(iter(requests()), 0)); until("код на экране", lambda: f"\n  {p['code']}\n" in i.text().replace("\r", ""))
+            assert p["os"] == osname and not p["privileged"] and not i.traces(), (p, i.traces()); return f"/pairings/{p['id']}"
+        try:
+            i.start("н\n"); i.ended(False, "ничего не установлено", *([] if i.win else [f"sudo '{i.file}'"])); assert not requests() and not i.traces(), i.traces()
+            code, r = api("POST", ask(), {"decision": "deny"}); assert code == 200, (code, r)
+            i.ended(False, "отклонил", "ничего не установлено"); assert not i.traces() and {m["id"] for m in machines()} == before, i.traces()
+            code, r = api("POST", ask(), {"decision": "accept", "name": "e2e " + osname}); assert code == 200, (code, r); i.ended(True)
+            new = connected(osname, before, i, sha); assert new == r["machine"] and online("e2e " + osname) and not requests(), (new, r)
+            i.start(""); i.ended(True, "уже стоит"); assert not requests(); clean(i)
+            assert api("DELETE", f"/machines/{new}")[0] < 300
+        finally: i.remove()
+def test_installer_open(ids):
+    not_admin()
+    for osname in ("windows", "linux"):
+        before = {m["id"] for m in machines()}; mine = []; file, sha = download(osname, kind="open", name="e2e " + osname); a, b, c = (Installed(osname, file) for _ in range(3))
+        def invite(): return next(v for v in api("GET", "/installers")[1]["invites"] if v["name"] == "e2e " + osname)
+        try:
+            for i in (a, b): i.start("д\n"); i.ended(True); mine.append(connected(osname, before | set(mine), i, sha)); assert i.traces() and not requests()
+            v = invite(); assert v["used"] == 2 and not v["revoked"], v
+            code, r = api("DELETE", f"/installers/{v['id']}"); assert code < 300, (code, r)
+            c.start("д\n"); c.ended(False, "владелец его отозвал", "ничего не установлено"); assert not c.traces(), c.traces()
+            v = invite(); assert v["used"] == 2 and v["revoked"], v
+            now = {m["id"]: m["online"] for m in machines()}; assert set(now) == before | set(mine), now
+            for m in mine: assert now[m] and run(m, "exit 7")["exit_code"] == 7, m
+            for i in (a, b): clean(i)
+            for m in mine: assert api("DELETE", f"/machines/{m}")[0] < 300
+        finally:
+            for i in (a, b, c): i.remove()
 def test_zz_reconnect(ids):
     i = create(ids["lin"], "exec", "run", {"cmd": "sleep 60"}); until("running", lambda: api("GET", f"/tasks/{i}")[1]["state"] == "running")
     in_wsl(f"pkill -TERM -f '^{W}/bin/homectl-server'"); time.sleep(1); start_server()
@@ -261,6 +360,10 @@ try:
         except Exception as e: bad += 1; print(f"FAILED {name}: {type(e).__name__} {str(e)[:900]}")
 except Exception as e: bad += 1; print(f"FAILED запуск: {type(e).__name__} {str(e)[:900]}")
 finally:
+    for i in Installed.all:
+        try: left = i.remove() and i.traces()
+        except Exception as e: left = e
+        if left: bad += 1; print(f"FAILED уборка {i.name}: {left}")
     in_wsl(f"pkill -KILL -f '^{W}/bin/homectl'")
     for p in procs:
         if p.poll() is None: p.kill(); p.wait()
