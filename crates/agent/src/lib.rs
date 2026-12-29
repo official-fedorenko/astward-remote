@@ -20,6 +20,8 @@ pub mod transfer;
 pub mod update;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+pub mod window;
 
 /// Название для людей. Имена служб, программ и каталогов остаются `homectl`.
 pub const PRODUCT: &str = "Astward Remote";

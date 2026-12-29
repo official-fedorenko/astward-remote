@@ -204,7 +204,15 @@ fn install_live_and_uninstall() {
         RunAsWire::User
     };
     let exe = i.place.exe();
-    let f = run(&mut p, 6, who, &format!("\"{}\" -uninstall", exe.display()));
+    #[cfg(unix)]
+    let cmd = format!("\"{}\" -uninstall", exe.display());
+    // `exec` запускает через cmd, а он программе без консоли вывод не передаёт.
+    #[cfg(windows)]
+    let cmd = format!(
+        "powershell -NoProfile -Command \"& '{}' -uninstall | Out-Host; exit $LASTEXITCODE\"",
+        exe.display()
+    );
+    let f = run(&mut p, 6, who, &cmd);
     assert_eq!(f.done().exit_code, Some(1), "{f:?}");
     assert!(f.text(2).contains("exec.spawn"), "{}", f.text(2));
     #[cfg(unix)]
@@ -282,7 +290,7 @@ fn install_live_and_uninstall() {
     let _first = i.install(&server, &args);
     i.add_exec();
     let (mut p, _) = i.install(&server, &[]);
-    let cmd = format!("\"{}\" -uninstall", i.place.exe().display());
+    let cmd = format!("\"{}\" -uninstall", exe.display());
     let args = json!({"cmd": cmd, "detached": true});
     p.start_as(who, 1, "exec", "spawn", args, Some(60_000));
     while p.try_recv().is_some() {}
@@ -399,6 +407,18 @@ fn single_file_installer() {
         assert!(!text.contains(INVITE));
         (o.status.success(), text)
     };
+    // Со встроенного диска файл удаляется сам, как только программа закроется.
+    let assert_file = |text: &str| {
+        let gone = text.contains("сейчас удалится") || text.contains("установщика удалён");
+        println!("файл удаляется: {gone}");
+        let until = Instant::now() + Duration::from_secs(15);
+        while gone && file.exists() {
+            assert!(Instant::now() < until, "файл остался");
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(file.exists(), !gone);
+        assert!(!text.contains("Удалить файл"));
+    };
     let pair = |p: &mut Peer| {
         p.send(Control::Pair(Pair {
             code: "4821".into(),
@@ -435,15 +455,16 @@ fn single_file_installer() {
     assert!(!hello.temporary && hello.privileged == privileged());
     let (ok, text) = output(c);
     assert!(ok && text.contains("Готово, компьютер подключён"));
-    // Файл «с кодом» секрета не хранит, удалять его не предлагают.
-    assert!(!text.contains("Удалить файл") && file.exists());
+    assert_file(&text);
     assert!(fs::read(i.place.exe()).unwrap() == original);
 
     // Агент стоит, удалять не согласились: ничего не меняется, приглашение не тратится.
     let config = i.place.data.join("config.json");
     let before = fs::read(&config).unwrap();
     let (ok, text) = output(run_installer(&i, &file, &by_invite(&server), "н\n"));
-    assert!(ok && text.contains("уже стоит") && text.contains("Ничего не изменено"));
+    assert!(
+        ok && text.contains("уже установлен и работает") && text.contains("Ничего не изменено")
+    );
     server.assert_nobody();
     assert!(fs::read(&config).unwrap() == before);
 
@@ -466,7 +487,7 @@ fn single_file_installer() {
     assert!(text.find("снова работает") < text.find("Удалить программу"));
     assert!(fs::read(&config).unwrap() == before);
 
-    // Не запускается совсем: об этом сказано, ключ и настройки целы.
+    // Не запускается совсем: ставится заново без вопросов, ключ и настройки целы.
     halt();
     let retry_write = |bytes: &[u8]| {
         let until = Instant::now() + Duration::from_secs(10);
@@ -476,11 +497,19 @@ fn single_file_installer() {
         }
     };
     retry_write(b"junk");
-    let (ok, text) = output(run_installer(&i, &file, &by_invite(&server), "н\n"));
-    assert!(ok && text.contains("Запустить не удалось") && text.contains("Ничего не изменено"));
+    let c = run_installer(&i, &file, &by_invite(&server), "");
+    let (mut p, hello) = server.accept();
+    assert_eq!((p.key, hello.enroll_token), (key, None));
+    assert!(hello.temporary);
+    accepted(&mut p);
+    let (_agent, hello) = server.welcome();
+    assert_eq!((_agent.key, hello.temporary), (key, false));
+    let (ok, text) = output(c);
+    assert!(ok && text.contains("Запустить не удалось") && text.contains("Готово"));
+    // Починка файл не тратит.
+    assert!(!text.contains("(д/н)") && file.exists());
     assert!(fs::read(&config).unwrap() == before);
-    homectl_agent::service::stop(&i.place).unwrap();
-    retry_write(&original);
+    assert!(fs::read(i.place.exe()).unwrap() == original);
 
     // Программу удалил антивирус: прежний ключ, местные запреты целы.
     let mut c: Value = serde_json::from_slice(&before).unwrap();
@@ -534,12 +563,12 @@ fn single_file_installer() {
         assert_eq!((r.0.key, r.1.temporary), (key, false));
         let (ok, text) = output(c);
         assert!(ok && text.contains("Не удалось установить") && has_ban());
-        assert!(text.contains("Готово") && !text.contains("уже стоит"));
+        assert!(text.contains("Готово") && !text.contains("уже установлен"));
     }
 
     // Машина отозвана. Без согласия ничего не меняется, с согласием новый ключ и те же запреты.
     lose_program();
-    for (answers, again) in [("н\n", false), ("д\nд\n", true)] {
+    for (answers, again) in [("н\n", false), ("д\n", true)] {
         let c = run_installer(&i, &file, &by_invite(&server), answers);
         let (mut p, _) = server.accept();
         assert_eq!(p.key, key);
@@ -559,15 +588,7 @@ fn single_file_installer() {
         assert_eq!((agent.key, hello.enroll_token), (new, None));
         let (ok, text) = output(c);
         assert!(ok && has_ban());
-        // Файл с приглашением на встроенном диске удаляется после «да».
-        if text.contains("Удалить файл") {
-            let until = Instant::now() + Duration::from_secs(15);
-            while file.exists() {
-                assert!(Instant::now() < until, "файл остался");
-                thread::sleep(Duration::from_millis(100));
-            }
-            println!("файл с приглашением удалён");
-        }
+        assert_file(&text);
     }
     for root in [&i.place.program, &i.place.data] {
         for f in fs::read_dir(root).unwrap() {
@@ -578,7 +599,7 @@ fn single_file_installer() {
     }
 
     let (ok, text) = output(run_installer(&i, &file, &by_code(&server), "д\n"));
-    assert!(ok && text.contains("удалено"));
+    assert!(ok && text.contains("Программа удалена"));
     i.assert_gone();
 
     // Без кода на чистый компьютер.
@@ -589,9 +610,17 @@ fn single_file_installer() {
     let key = p.key;
     let (p, hello) = server.welcome();
     assert_eq!((p.key, hello.enroll_token), (key, None));
-    assert!(output(c).0 && file.exists());
+    let (ok, text) = output(c);
+    assert!(ok);
+    assert_file(&text);
     drop(p);
-    i.call("-uninstall", &[]);
+    // Установленная программа удаляет и саму себя.
+    self::text(
+        Command::new(i.place.exe())
+            .arg("-uninstall")
+            .output()
+            .unwrap(),
+    );
     i.assert_gone();
 }
 

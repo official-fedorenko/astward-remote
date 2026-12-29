@@ -250,14 +250,14 @@ rm connect.txt
 
 ### Состояние и удаление
 
-Windows, для службы PowerShell от администратора:
+Windows, для службы PowerShell от администратора. `| Out-Host` нужен: без него PowerShell не ждёт программу и не показывает её ответ.
 
 ```powershell
-& "C:\Program Files\homectl\homectl-agent.exe" -status
-& "C:\Program Files\homectl\homectl-agent.exe" -uninstall
+& "C:\Program Files\homectl\homectl-agent.exe" -status | Out-Host
+& "C:\Program Files\homectl\homectl-agent.exe" -uninstall | Out-Host
 ```
 
-Обычная установка: `& "$env:LOCALAPPDATA\homectl\homectl-agent.exe" -status`.
+Обычная установка: `& "$env:LOCALAPPDATA\homectl\homectl-agent.exe" -status | Out-Host`.
 
 Linux:
 

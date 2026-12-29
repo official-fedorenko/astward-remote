@@ -148,13 +148,36 @@ pub fn main() -> ExitCode {
     // args() паникует на аргументе не в Unicode.
     let list = std::env::args_os().skip(1);
     let list: Vec<_> = list.map(|a| a.to_string_lossy().into_owned()).collect();
+    // Правило выбора: установщик открывает окно всегда, кроме перенаправленного ввода
+    // (канал или файл). Тогда это текстовый режим: вопросы в вывод, ответы из ввода.
+    #[cfg(windows)]
+    let is_text = crate::win::is_input_redirected();
     // Настройки ищутся, только если режим не задан: службе свой файл открывать незачем.
     if let Ok(a) = parse(list.iter().cloned(), true) {
         if a.mode == Mode::Installer {
             match Own::open() {
                 Ok(own) if own.setup.is_none() => {}
+                #[cfg(windows)]
+                own if !is_text => return run_window(own, a),
                 own => return run_installer(own, &a),
             }
+        }
+    }
+    #[cfg(windows)]
+    if !is_text {
+        let is_talk = crate::win::has_no_input()
+            && match parse(list.iter().cloned(), false) {
+                Ok(a) => a.mode == Mode::Install && a.options.connect.is_none(),
+                Err(_) => list.is_empty(),
+            };
+        if is_talk {
+            crate::win::open_console();
+        } else if !list.iter().any(|a| a == "-service" || a == "-background") {
+            crate::win::attach_console();
+        }
+        if is_talk && !list.is_empty() {
+            let r = parse(list.into_iter(), false).map_err(io::Error::other);
+            return finish(r.and_then(execute), true);
         }
     }
     if list.is_empty() && io::stdin().is_terminal() {
@@ -182,10 +205,58 @@ fn run_installer(own: io::Result<Own>, a: &Args) -> ExitCode {
         // Файл закрывается, когда человек уже дочитал окно.
         match end {
             Ok(installer::End::HandedOver) => ExitCode::SUCCESS,
-            r => finish(r.map(drop), true),
+            r => finish(r.map(drop), false),
         }
     };
-    own.map_or_else(|e| finish(Err(e), true), run)
+    own.map_or_else(|e| finish(Err(e), false), run)
+}
+
+#[cfg(windows)]
+fn run_window(own: io::Result<Own>, a: Args) -> ExitCode {
+    use installer::Ui;
+    let done = crate::window::run(move |ui| {
+        let own = match own {
+            Ok(own) => own,
+            Err(e) => {
+                ui.tell("Не получилось", &sentence(&e));
+                return false;
+            }
+        };
+        let start = installer::Start {
+            own: &own,
+            options: &a.options,
+            may_elevate: !a.no_elevate,
+            from_user: a.from_user.as_deref(),
+            remove: a.remove,
+        };
+        loop {
+            match installer::run(&start, ui) {
+                Ok(_) => return true,
+                Err(_) if ui.closed => return false,
+                Err(e) if !ui.again(&sentence(&e)) => return false,
+                Err(_) => {}
+            }
+        }
+    });
+    if done.unwrap_or(false) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Текст ошибки, с которого начинается сообщение.
+#[cfg(windows)]
+fn sentence(e: &io::Error) -> String {
+    let text = e.to_string();
+    let mut rest = text.chars();
+    let first = rest.next().into_iter().flat_map(char::to_uppercase);
+    let text: String = first.chain(rest).collect();
+    if text.ends_with('.') {
+        text
+    } else {
+        text + "."
+    }
 }
 
 fn finish(r: io::Result<()>, wait: bool) -> ExitCode {

@@ -34,7 +34,6 @@ use windows_sys::{
         Storage::FileSystem::{CommitTransaction, CreateTransaction, MoveFileTransactedW},
         System::{
             Com::CoTaskMemFree,
-            Console::FreeConsole,
             Registry::{
                 RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW,
                 HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
@@ -42,8 +41,9 @@ use windows_sys::{
             Services::*,
             SystemInformation::GetSystemDirectoryW,
             Threading::{
-                CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, CREATE_NO_WINDOW,
-                DETACHED_PROCESS, EVENT_MODIFY_STATE, INFINITE,
+                CreateEventW, CreateProcessW, OpenEventW, SetEvent, WaitForSingleObject,
+                CREATE_NO_WINDOW, DETACHED_PROCESS, EVENT_MODIFY_STATE, INFINITE,
+                PROCESS_INFORMATION, STARTUPINFOW,
             },
         },
         UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath},
@@ -283,15 +283,7 @@ pub fn enable(place: &Place) -> io::Result<()> {
 
 pub fn start(place: &Place) -> io::Result<()> {
     if !place.service {
-        return Command::new(place.exe())
-            .arg("-background")
-            .current_dir(system32())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(DETACHED_PROCESS)
-            .spawn()
-            .map(drop);
+        return start_background(place);
     }
     let Some(s) = open(place, SERVICE_START | SERVICE_QUERY_STATUS)? else {
         return Err(io::Error::from_raw_os_error(ERROR_SERVICE_DOES_NOT_EXIST));
@@ -301,6 +293,36 @@ pub fn start(place: &Place) -> io::Result<()> {
         Err(e) if e.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING) => Err(e),
         _ => wait_state(&s, SERVICE_RUNNING),
     }
+}
+
+/// Не `Command`: он передаёт все наследуемые описатели, а среди них бывает канал оболочки.
+/// Агент держал бы его открытым, и читающий вывод установки ждал бы вечно.
+fn start_background(place: &Place) -> io::Result<()> {
+    let exe = wide(place.exe());
+    let mut line = wide(command_line(place, "-background"));
+    let dir = wide(system32());
+    // SAFETY: структуры допускают нули, строки живут до конца вызова, описатели наши.
+    unsafe {
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        check_bool(CreateProcessW(
+            exe.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            DETACHED_PROCESS,
+            null(),
+            dir.as_ptr(),
+            &si,
+            &mut pi,
+        ))?;
+        for h in [pi.hThread, pi.hProcess] {
+            drop(OwnedHandle::from_raw_handle(h));
+        }
+    }
+    Ok(())
 }
 
 /// Автозапуск пользователя только получает сигнал; его конец виден по блокировке данных.
@@ -556,8 +578,6 @@ fn event_name(data: &Path) -> String {
 
 /// Агент пользователя без окна.
 pub fn run_background(place: Place) -> io::Result<()> {
-    // SAFETY: без аргументов. Автозапуск из реестра открывает консольной программе окно.
-    unsafe { FreeConsole() };
     log::to_file(Data::log_path(&place.data));
     let name = wide(event_name(&place.data));
     // SAFETY: строка завершена нулём, событие живёт в потоке ожидания.

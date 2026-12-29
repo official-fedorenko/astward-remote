@@ -251,11 +251,15 @@ class Installed:
     def __init__(self, osname, file):
         self.win = osname == "windows"; self.osname = osname; self.name = f"homectl-test-{os.path.basename(TMP)[12:]}-{len(self.all)}".lower()
         self.log = os.path.join(TMP, self.name + ".txt"); self.p = None
-        if self.win: self.dir = os.path.join(os.environ["LOCALAPPDATA"], self.name); self.file = file; self.agent = [os.path.join(DIST, "windows", "homectl-agent.exe")]
+        if self.win: self.dir = os.path.join(os.environ["LOCALAPPDATA"], self.name); self.file = os.path.join(TMP, self.name + ".exe"); self.agent = [os.path.join(DIST, "windows", "homectl-agent.exe")]
         else:
-            self.dir = in_wsl("echo -n ~").stdout.decode() + "/.local/share/" + self.name; self.file = f"{W}/{self.name}"; self.agent = ["wsl.exe", "-d", "Ubuntu", "--", f"{W}/bin/homectl-agent"]
-            r = in_wsl(f"cp {wsl(file)} {self.file} && chmod +x {self.file}"); assert r.returncode == 0, r.stderr
-        self.all.append(self)
+            self.dir = in_wsl("echo -n ~").stdout.decode() + "/.local/share/" + self.name; self.file = f"/var/tmp/{self.name}"; self.agent = ["wsl.exe", "-d", "Ubuntu", "--", f"{W}/bin/homectl-agent"]
+        self.all.append(self); self.put(file)
+    def put(self, file):
+        """Своя копия: после удачной установки файл удаляет себя. В Linux не в /tmp: это память, там он остаётся."""
+        if self.win: shutil.copy(file, self.file); return
+        r = in_wsl(f"cp {wsl(file)} {self.file} && chmod +x {self.file}"); assert r.returncode == 0, r.stderr
+    def there(self): return os.path.exists(self.file) if self.win else in_wsl(f"test -e {self.file}").returncode == 0
     def start(self, answers):
         # Без --no-elevate на экране появился бы запрос Windows.
         cmd = ([] if self.win else ["wsl.exe", "-d", "Ubuntu", "--"]) + [self.file, "--no-elevate", "--service-name", self.name]
@@ -281,7 +285,7 @@ class Installed:
     def remove(self):
         """Уборка при любом исходе. Возвращает то, что пришлось убирать силой."""
         if self.p and self.p.poll() is None: self.p.kill(); self.p.wait()
-        if not self.win: in_wsl(f"pkill -KILL -f '^{self.file}'")
+        if not self.win: in_wsl(f"pkill -KILL -f '^{self.file}'; rm -f {self.file}")
         if not self.traces(): return []
         self.uninstall(); left = self.traces()
         if left and self.win:
@@ -319,16 +323,16 @@ def test_installer_code(ids):
     for osname in ("windows", "linux"):
         before = {m["id"] for m in machines()}; file, sha = download(osname, kind="code"); i = Installed(osname, file)
         def ask():
-            i.start("д\n"); p = until("заявка", lambda: next(iter(requests()), 0)); until("код на экране", lambda: f"\n  {p['code']}\n" in i.text().replace("\r", ""))
+            i.put(file); i.start(""); p = until("заявка", lambda: next(iter(requests()), 0)); until("код на экране", lambda: f"\n  {p['code']}\n" in i.text().replace("\r", ""))
             assert p["os"] == osname and not p["privileged"] and not i.traces(), (p, i.traces()); return f"/pairings/{p['id']}"
         try:
-            i.start("н\n"); i.ended(False, "ничего не установлено", *([] if i.win else [f"sudo '{i.file}'"])); assert not requests() and not i.traces(), i.traces()
             code, r = api("POST", ask(), {"decision": "deny"}); assert code == 200, (code, r)
             i.ended(False, "отклонил", "ничего не установлено"); assert not i.traces() and {m["id"] for m in machines()} == before, i.traces()
             code, r = api("POST", ask(), {"decision": "accept", "name": "e2e " + osname}); assert code == 200, (code, r); i.ended(True)
             new = connected(osname, before, i, sha); assert new == r["machine"] and online("e2e " + osname) and not requests(), (new, r)
-            i.start("н\n"); i.ended(True, "уже стоит", "Ничего не изменено"); assert i.traces() and not requests()
-            i.start("д\n"); i.ended(True, "удалено"); assert not i.traces() and not requests(), i.traces()
+            until("файл с кодом удалён", lambda: not i.there()); i.put(file)
+            i.start("н\n"); i.ended(True, "уже установлен и работает"); assert i.traces() and i.there() and not requests()
+            i.start("д\n"); i.ended(True, "Программа удалена с этого компьютера"); assert not i.traces() and not requests(), i.traces()
             assert api("DELETE", f"/machines/{new}")[0] < 300
         finally: i.remove()
 def pairing(on): code, r = api("PUT", "/installers/pairing", {"enabled": on}); assert code < 300 and api("GET", "/installers")[1]["pairing"] is on, (code, r)
@@ -336,34 +340,30 @@ def test_installer_closed_windows(ids):
     """Три подряд закрытых окна не мешают четвёртому; выключенный приём отказывает сразу."""
     not_admin(); i = Installed("windows", download("windows", kind="code")[0])
     def ask():
-        i.start("д\n"); p = until("заявка на связи", lambda: next((p for p in requests() if p["online"]), 0)); until("код на экране", lambda: f"\n  {p['code']}\n" in i.text().replace("\r", "")); return p
+        i.start(""); p = until("заявка на связи", lambda: next((p for p in requests() if p["online"]), 0)); until("код на экране", lambda: f"\n  {p['code']}\n" in i.text().replace("\r", "")); return p
     try:
         for _ in range(3): ask(); i.p.kill(); i.p.wait(); until("окно закрыто", lambda: not any(p["online"] for p in requests()))
         assert len(requests()) == 3, requests()
         p = ask(); assert len(requests()) == 3, requests(); code, r = api("POST", f"/pairings/{p['id']}", {"decision": "deny"}); assert code == 200, (code, r); i.ended(False, "отклонил")
         for p in requests(): assert api("POST", f"/pairings/{p['id']}", {"decision": "deny"})[0] == 200
-        pairing(False); i.start("д\n"); i.ended(False, "выключено в панели", "ничего не установлено"); assert not requests() and not i.traces(), i.traces()
+        pairing(False); i.start(""); i.ended(False, "выключено в панели", "ничего не установлено"); assert not requests() and not i.traces(), i.traces()
     finally:
         i.remove(); pairing(True)
         for p in requests(): api("POST", f"/pairings/{p['id']}", {"decision": "deny"})
 def test_installer_open(ids):
     not_admin()
     for osname in ("windows", "linux"):
-        before = {m["id"] for m in machines()}; mine = []; file, sha = download(osname, kind="open", name="e2e " + osname); spare = file.replace("-open", "-spare"); shutil.copy(file, spare)
-        a, b, c = (Installed(osname, f) for f in (file, file, spare))
-        def there(i): return os.path.exists(i.file) if i.win else in_wsl(f"test -e {i.file}").returncode == 0
+        before = {m["id"] for m in machines()}; mine = []; file, sha = download(osname, kind="open", name="e2e " + osname)
+        a, b, c = (Installed(osname, file) for _ in range(3))
         def invite(): return next(v for v in api("GET", "/installers")[1]["invites"] if v["name"] == "e2e " + osname)
         try:
             pairing(False)  # файлам без кода выключатель не мешает
             for i in (a, b):
-                i.start("д\nн\n" if i is a else "д\nд\n"); i.ended(True); asked = "можно подключить любой компьютер" in i.text()
-                assert asked == i.win, i.text()  # в WSL файл в /tmp, а это память: не встроенный диск
-                if i is a or not i.win: assert there(i)
-                else: until("файл без кода удалён", lambda: not there(i))
+                i.start(""); i.ended(True); until("файл без кода удалён", lambda: not i.there())
                 mine.append(connected(osname, before | set(mine), i, sha, invite()["id"])); assert i.traces() and not requests()
             v = invite(); assert v["used"] == 2 and not v["revoked"], v
             code, r = api("DELETE", f"/installers/{v['id']}"); assert code < 300, (code, r)
-            c.start("д\n"); c.ended(False, "владелец его отозвал", "ничего не установлено"); assert not c.traces(), c.traces()
+            c.start(""); c.ended(False, "владелец его отозвал", "ничего не установлено"); assert not c.traces(), c.traces()
             v = invite(); assert v["used"] == 2 and v["revoked"], v
             now = {m["id"]: m["online"] for m in machines()}; assert set(now) == before | set(mine), now
             for m in mine: assert now[m] and run(m, "exit 7")["exit_code"] == 7, m

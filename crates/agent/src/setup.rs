@@ -168,13 +168,13 @@ pub(crate) fn check_free(o: &Options) -> io::Result<(Place, Option<Place>)> {
 }
 
 /// Установка принятой машины. Неудача убирает всё, что успело появиться, но ключ и запреты
-/// прежней установки не трогает.
+/// прежней установки не трогает. Возвращает и то, на связи ли машина.
 pub(crate) fn install_machine(
     o: &Options,
     identity: Identity,
     own: &Own,
     ui: &mut dyn Ui,
-) -> io::Result<()> {
+) -> io::Result<(Place, bool)> {
     let (place, old) = check_free(o)?;
     let data = Data::peek(&place.data, &place.program);
     let is_new = data.known().is_none();
@@ -200,11 +200,8 @@ pub(crate) fn install_machine(
     if let Some(hint) = service::hint(&place) {
         ui.say(&format!("  {hint}"));
     }
-    ui.say(match first_contact(&data) {
-        Some(s) if s.state == "online" => "\nГотово, компьютер подключён.",
-        _ => "\nПрограмма установлена, но связи с сервером пока нет. Она подключится сама.",
-    });
-    Ok(())
+    let online = first_contact(&data).is_some_and(|s| s.state == "online");
+    Ok((place, online))
 }
 
 /// Неизвестно: считается, что работает, и трогать её незачем.

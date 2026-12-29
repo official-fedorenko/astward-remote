@@ -19,10 +19,17 @@ use windows_sys::{
             Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, PSID,
             TOKEN_QUERY, TOKEN_USER,
         },
-        Storage::FileSystem::GetFinalPathNameByHandleW,
+        Storage::FileSystem::{
+            GetFileType, GetFinalPathNameByHandleW, FILE_TYPE_DISK, FILE_TYPE_PIPE,
+            FILE_TYPE_UNKNOWN,
+        },
         System::{
             Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE},
-            Console::{FreeConsole, GetConsoleWindow},
+            Console::{
+                AllocConsole, AttachConsole, FreeConsole, GetStdHandle, SetStdHandle,
+                ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE,
+                STD_OUTPUT_HANDLE,
+            },
             Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ},
             Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject, INFINITE},
         },
@@ -32,6 +39,60 @@ use windows_sys::{
         },
     },
 };
+
+/// Ввод идёт из файла или канала, то есть программу запустила другая программа.
+pub fn is_input_redirected() -> bool {
+    // SAFETY: без указателей. Проводник может оставить здесь посторонний описатель, и у него
+    // тип неизвестен.
+    let kind = unsafe { GetFileType(GetStdHandle(STD_INPUT_HANDLE)) };
+    kind == FILE_TYPE_DISK || kind == FILE_TYPE_PIPE
+}
+
+/// Ввода нет совсем: так программу запускают Проводник и оболочки, которые её не ждут.
+pub fn has_no_input() -> bool {
+    // SAFETY: без указателей.
+    unsafe { GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_UNKNOWN }
+}
+
+/// Программа собрана без своей консоли, чтобы она не мелькала при двойном щелчке. Командная
+/// строка печатает в консоль того, кто её запустил. Перенаправленный вывод не трогается.
+pub fn attach_console() {
+    // SAFETY: без указателей; нет консоли у родителя, значит, печатать некуда.
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            use_console(false);
+        }
+    }
+}
+
+/// Отдельная консоль для разговора: ввод из чужой делила бы с нами оболочка.
+pub fn open_console() {
+    // SAFETY: без указателей.
+    unsafe {
+        FreeConsole();
+        if AllocConsole() != 0 {
+            use_console(true);
+        }
+    }
+}
+
+unsafe fn use_console(all: bool) {
+    let std: [(STD_HANDLE, &str); 3] = [
+        (STD_INPUT_HANDLE, "CONIN$"),
+        (STD_OUTPUT_HANDLE, "CONOUT$"),
+        (STD_ERROR_HANDLE, "CONOUT$"),
+    ];
+    for (id, name) in std {
+        let is_given = GetFileType(GetStdHandle(id)) != FILE_TYPE_UNKNOWN;
+        if !all && (is_given || id == STD_INPUT_HANDLE) {
+            continue;
+        }
+        if let Ok(f) = File::options().read(true).write(true).open(name) {
+            // Остаётся открытым до конца работы.
+            SetStdHandle(id, std::os::windows::io::IntoRawHandle::into_raw_handle(f));
+        }
+    }
+}
 
 /// Запускает `exe` с теми же аргументами и `extra`, но от администратора, и ждёт её конца:
 /// пока это окно держит файл открытым, подменить его между запросом прав и запуском нельзя.
@@ -51,7 +112,7 @@ pub fn run_elevated(exe: &Path, extra: &[&str]) -> io::Result<bool> {
         let mut e: SHELLEXECUTEINFOW = std::mem::zeroed();
         e.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
         e.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS;
-        e.hwnd = GetConsoleWindow();
+        e.hwnd = crate::window::owner();
         e.lpVerb = verb.as_ptr();
         e.lpFile = exe.as_ptr();
         e.lpParameters = args.as_ptr();
@@ -60,8 +121,6 @@ pub fn run_elevated(exe: &Path, extra: &[&str]) -> io::Result<bool> {
             Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED) => return Ok(false),
             r => r?,
         }
-        // Это окно больше не нужно.
-        FreeConsole();
         if !e.hProcess.is_null() {
             let child = OwnedHandle::from_raw_handle(e.hProcess);
             WaitForSingleObject(child.as_raw_handle(), INFINITE);

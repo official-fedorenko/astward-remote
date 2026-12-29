@@ -108,8 +108,8 @@ fn dead_invitation_is_not_retried() {
     let server = Server::new();
     let (t, human) = start(&server, Some("invite"), 5);
     server.accept().0.reject("bad_token", 0);
-    assert!(t.join().unwrap().is_err());
-    assert_eq!(human.heard("больше не действует"), 1);
+    let e = t.join().unwrap().err().unwrap().to_string();
+    assert!(e.contains("больше не действует"), "{e}");
     assert_eq!(human.heard("Попробовать ещё раз"), 0);
 }
 

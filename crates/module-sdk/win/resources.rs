@@ -3,8 +3,8 @@
 
 use std::{env, fs, path::Path, process::Command};
 
-/// `utf8`: сделать UTF-8 кодовой страницей процесса, в том числе `CP_OEMCP`.
-pub fn embed(utf8: bool) {
+/// `agent`: UTF-8 как кодовая страница процесса, в том числе `CP_OEMCP`, и всё для окна.
+pub fn embed(agent: bool) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/module-sdk/win");
     let ico = dir.join("homectl.ico");
     println!("cargo:rerun-if-changed=Cargo.toml");
@@ -17,7 +17,7 @@ pub fn embed(utf8: bool) {
     let out = var("OUT_DIR");
     let out = Path::new(&out);
     let manifest = out.join("app.manifest");
-    fs::write(&manifest, app_manifest(utf8)).unwrap();
+    fs::write(&manifest, app_manifest(agent)).unwrap();
 
     let name = var("CARGO_PKG_NAME");
     let about = var("CARGO_PKG_DESCRIPTION");
@@ -93,14 +93,21 @@ END
     println!("cargo:rustc-link-arg-bins={}", object.display());
 }
 
-fn app_manifest(utf8: bool) -> String {
-    let code_page = if utf8 {
+fn app_manifest(agent: bool) -> String {
+    let settings = if agent {
         r#"
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
     </windowsSettings>
-  </application>"#
+  </application>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>"#
     } else {
         ""
     };
@@ -124,7 +131,7 @@ fn app_manifest(utf8: bool) -> String {
     <application>
       <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
     </application>
-  </compatibility>{code_page}{dlls}
+  </compatibility>{settings}{dlls}
 </assembly>
 "#
     )
