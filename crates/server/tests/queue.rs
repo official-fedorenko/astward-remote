@@ -478,6 +478,9 @@ async fn result_of_update_is_shown() {
         machine_event(&mut events).await;
         assert_eq!(last_update(&s).await, state("offered", Value::Null));
         assert!(matches!(agent.recv().await, Some(Control::UpdateOffer(_))));
+        agent.json(error("update_refused", "waiting")).await;
+        agent.assert_alive().await;
+        assert_eq!(last_update(&s).await, state("offered", Value::Null));
         agent.json(error("update_refused", about)).await;
         machine_event(&mut events).await;
         assert_eq!(last_update(&s).await, state("refused", reason.into()));

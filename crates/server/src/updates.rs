@@ -179,7 +179,7 @@ pub fn offer(c: &Connection, key: Option<[u8; 32]>, hello: &Value) -> rusqlite::
 }
 
 /// Причины отказа, которые понимает панель; прочее от машины превращается в `other`.
-const REASONS: [&str; 8] = [
+const REASONS: [&str; 9] = [
     "busy",
     "bad_signature",
     "bad_manifest",
@@ -187,6 +187,7 @@ const REASONS: [&str; 8] = [
     "too_soon",
     "failed_3_times",
     "download",
+    "replace",
     "not_available",
 ];
 /// Итогов одного предложения. Машина могла бы чередовать их без конца, а журнал вечный.
@@ -294,6 +295,8 @@ pub fn reported(
         return Ok(false);
     };
     match code {
+        // Сборка уже загружена и ждёт конца задач: предложение в силе.
+        "update_refused" if about == "waiting" => Ok(false),
         "update_refused" if last.state == "offered" => {
             let known = REASONS.into_iter().find(|r| *r == about);
             finish(c, machine, last, "refused", known.or(Some("other")), at)
