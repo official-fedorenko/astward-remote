@@ -1,4 +1,4 @@
-// Панель homectl. Без сборки и зависимостей; xterm.js подгружается только для терминала.
+// Панель Astward Remote. Без сборки и зависимостей; xterm.js подгружается только для терминала.
 // Всё, что пришло от машин и модулей, попадает на страницу только текстовыми узлами.
 
 const API = '/api/v1';
@@ -588,7 +588,7 @@ function signIn(expired) {
         go.disabled = false;
       },
     },
-    h('h1', { id: 'login-title' }, 'homectl'),
+    h('h1', { id: 'login-title' }, 'Astward Remote'),
     h('p', { class: 'muted' }, again ? 'Сессия закончилась. Войдите снова: открытое и введённое не пропадёт.' : 'Управление своими компьютерами.'),
     // Менеджерам паролей нужно имя, хотя сервер его не спрашивает.
     h('input', { class: 'sr', name: 'username', autocomplete: 'username', value: 'homectl', tabindex: -1, 'aria-hidden': 'true', readonly: true }),
@@ -2525,14 +2525,14 @@ function installView({ signal }) {
   const label = h('input', { maxlength: 64, autocomplete: 'off', value: 'Флешка' });
   const isLinux = () => target.value.includes('-linux');
   const drawHint = () => fill(hint, isLinux()
-    ? [h('p', null, 'На том компьютере откройте терминал в папке с файлом и выполните:'), h('pre', { class: 'out' }, 'chmod +x homectl-setup\nsudo ./homectl-setup')]
+    ? [h('p', null, 'На том компьютере откройте терминал в папке с файлом и выполните:'), h('pre', { class: 'out' }, 'chmod +x astward-remote-setup\nsudo ./astward-remote-setup')]
     : [h('p', null, 'На том компьютере откройте файл двойным щелчком. Windows может спросить дважды:'),
       h('ol', null, h('li', null, 'Синее окно «Windows защитила ваш компьютер»: «Подробнее», затем «Выполнить в любом случае».'), h('li', null, 'Жёлтое окно «Неизвестный издатель»: «Да».'))]);
   target.addEventListener('change', drawHint);
   const get = (spec) => async () => {
     const r = await request('POST', '/installers/download', { target: target.value, ...spec() }, { signal, timeout: 300000 });
     const blob = await r.blob().catch(() => { throw new ApiError(0, 'offline', 'Связь оборвалась, файл не скачан.'); });
-    saveAs(blob, isLinux() ? 'homectl-setup' : 'homectl-setup.exe');
+    saveAs(blob, isLinux() ? 'astward-remote-setup' : 'astward-remote-setup.exe');
     toast('Файл скачан. Его можно перенести на флешке.');
   };
   const open = async () => {
@@ -2631,7 +2631,7 @@ function shell() {
   on('machines', drawQuick);
   on('route', drawQuick);
   fill(document.getElementById('app'), h('a', { class: 'skip', href: '#main', onclick(e) { e.preventDefault(); main.querySelector('h1')?.focus(); } }, 'К содержимому'),
-    h('aside', null, h('strong', { class: 'brand' }, 'homectl'), h('nav', { 'aria-label': 'Разделы' }, NAV.map(([k, t]) => item(k, t))), quick, h('div', { class: 'row' }, button('Выйти', signOut, 'quiet'))),
+    h('aside', null, h('strong', { class: 'brand' }, 'Astward Remote'), h('nav', { 'aria-label': 'Разделы' }, NAV.map(([k, t]) => item(k, t))), quick, h('div', { class: 'row' }, button('Выйти', signOut, 'quiet'))),
     h('div', { class: 'page' }, banner, main, strip),
     h('nav', { class: 'bottom', 'aria-label': 'Разделы' }, NAV.slice(0, 3).map(([k, t]) => item(k, k === 'approvals' ? 'Запросы' : t)), item('more', 'Ещё')));
   document.body.append(toasts);
@@ -2645,7 +2645,7 @@ function drawChrome() {
     drawCount(k, a);
   }
   const t = current?.view.title;
-  document.title = `${n ? `(${n}) ` : ''}${typeof t === 'function' ? t() : t ?? ''} · homectl`;
+  document.title = `${n ? `(${n}) ` : ''}${typeof t === 'function' ? t() : t ?? ''} · Astward Remote`;
 }
 
 let bannerMark = '';

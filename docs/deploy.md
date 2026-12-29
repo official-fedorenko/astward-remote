@@ -1,7 +1,9 @@
-# Установка и обслуживание
+# Astward Remote: установка и обслуживание
 
 Для владельца. Команды с пометкой «ПК» выполняются в PowerShell на основном компьютере, «VPS» после `ssh vps`.
 В примерах домены `panel.fedorenko.tech` и `node.fedorenko.tech`; для другого сервера замените их в обоих файлах из `deploy/`.
+
+Программа называется Astward Remote. В командах, именах файлов, служб и папок стоит её техническое имя `homectl`, менять его не нужно.
 
 **Пароли, коды TOTP, строки подключения и токены вводите только сами.** Claude их не вводит и видеть не должен:
 не вставляйте их в чат. Это относится ко входу в панель, `init`, `reset-admin`, паролю ключа подписи и `homectl login`.
@@ -181,7 +183,7 @@ node.fedorenko.tech {
 | Сколько работает файл | всегда; ответить на заявку надо за 15 минут | пока вы его не отзовёте |
 | Если файл потерян | не страшно | **сразу отзовите его в панели**: кто его нашёл, тот подключит к вам свой компьютер |
 
-1. Скачайте `homectl-setup.exe` и перенесите на компьютер.
+1. Скачайте `astward-remote-setup.exe` и перенесите на компьютер.
 2. Откройте двойным щелчком. Windows может спросить дважды, для домашней программы это ожидаемо:
    - **синее окно** «Windows защитила ваш компьютер»: «Подробнее» → «Выполнить в любом случае»;
    - **жёлтое окно** «Неизвестный издатель» просит права администратора: «Да». Если нажать «Нет», программа предложит поставить
@@ -189,7 +191,7 @@ node.fedorenko.tech {
 3. Файл с кодом: в панели появится заявка. Сверьте код с экраном того компьютера. **Код другой или вы ничего не запускали: «Отклонить».**
    Имя, систему и пользователя компьютер сообщает сам, верить можно только коду.
 
-Linux: `chmod +x homectl-setup && sudo ./homectl-setup`.
+Linux: `chmod +x astward-remote-setup && sudo ./astward-remote-setup`.
 
 Модули после подключения ставятся сами. Отзыв файла не отключает уже подключённые компьютеры.
 Файл из старого выпуска тоже годится, но поставит старого агента: обновите его кнопкой или скачайте установщик заново.
@@ -398,14 +400,14 @@ sudo -u homectl /opt/homectl/homectl-server reset-admin --data /var/lib/homectl
 ПК, один раз:
 
 ```powershell
-$c = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=homectl" -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddYears(10)
+$c = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Astward Remote" -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddYears(10)
 Export-Certificate -Cert $c -FilePath C:\homectl-release\homectl.cer
 ```
 
 После каждого выпуска:
 
 ```powershell
-$c = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object Subject -eq "CN=homectl"
+$c = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object Subject -eq "CN=Astward Remote"
 Set-AuthenticodeSignature C:\homectl-release\windows\homectl-agent.exe -Certificate $c
 ```
 
