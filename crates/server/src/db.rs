@@ -202,6 +202,26 @@ CREATE TABLE usage (
 DROP INDEX tasks_history;
 CREATE INDEX tasks_history ON tasks(token_id, finished_at, id, bytes);
 ",
+    // `setup`: модули, которые сервер ещё не поставил машине, подключённой установщиком.
+    "
+CREATE TABLE invites (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  hash BLOB NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  target TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  revoked_at INTEGER
+);
+CREATE TABLE setup (
+  machine_id INTEGER NOT NULL,
+  module TEXT NOT NULL,
+  task_id INTEGER,
+  tries INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (machine_id, module)
+) WITHOUT ROWID;
+CREATE INDEX setup_task ON setup(task_id);
+",
 ];
 
 #[derive(Debug)]
@@ -385,6 +405,39 @@ mod tests {
             })
             .unwrap();
         assert_eq!(found, (512 + 2 + 4 + 3, "ask".into()));
+    }
+
+    #[test]
+    fn schema_6_gets_installer_tables() {
+        let old = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..6] {
+            old.execute_batch(sql).unwrap();
+        }
+        old.execute_batch(
+            "INSERT INTO machines (id, name, public_key, created_at, last_seen, last_ip, hello)
+             VALUES (1, 'pc', x'01', 5, 6, '::1', '{}'), (2, 'ноут', x'02', 7, 8, '::1', '{}');
+             INSERT INTO enroll_tokens VALUES (x'03', 'x', 9, NULL);
+             PRAGMA user_version = 6",
+        )
+        .unwrap();
+        let conn = migrate(old).unwrap();
+        let names: String = conn
+            .query_row(
+                "SELECT group_concat(name || created_at) FROM machines",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(names, "pc5,ноут7");
+        // Прежним машинам сервер сам ничего не ставит.
+        let left: i64 = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM setup) + (SELECT count(*) FROM invites)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::{
     hub::Dispatch,
     inputs::Input,
     llm::{self, Verdict},
-    machines,
+    machines, provision,
     tasks::{self, Outcome},
     terminal::Terminal,
     util::{lock, log, now},
@@ -380,7 +380,8 @@ pub fn pump(
     Ok(())
 }
 
-/// Сроки очереди и подтверждений. Заодно уходят задачи, которым не хватило места у машины.
+/// Сроки очереди и подтверждений. Заодно уходят задачи, которым не хватило места у машины,
+/// и модули для новых машин.
 pub fn tick(app: &App, c: &Connection, at: i64, out: &mut Vec<Ready>) -> rusqlite::Result<()> {
     let silent = "state = 'pending_approval' AND approval_until <= ?";
     for (id, _) in ids(c, silent, [at])? {
@@ -398,7 +399,7 @@ pub fn tick(app: &App, c: &Connection, at: i64, out: &mut Vec<Ready>) -> rusqlit
             tasks::close(app, c, id, end, at)?;
         }
     }
-    Ok(())
+    provision::pump(app, c, at, out)
 }
 
 /// Запрос ещё ждёт решения.

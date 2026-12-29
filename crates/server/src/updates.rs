@@ -116,14 +116,14 @@ pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
     Ok(Json(StatusCode::OK, json!({"updates": rows})))
 }
 
-/// Самая новая сборка для платформы. Подпись проверяется каждый раз: ключ вшит в программу
-/// и мог смениться вместе с ней.
-fn latest(
-    c: &Connection,
-    key: Option<[u8; 32]>,
-    host: &str,
-) -> rusqlite::Result<Option<(Manifest, SignedManifest)>> {
-    let Some(key) = key else { return Ok(None) };
+type Build = (Manifest, SignedManifest);
+
+/// Подписанные сборки. Подпись проверяется каждый раз: ключ вшит в программу и мог смениться
+/// вместе с ней.
+fn signed(c: &Connection, key: Option<[u8; 32]>) -> rusqlite::Result<Vec<Build>> {
+    let Some(key) = key else {
+        return Ok(Vec::new());
+    };
     let rows: Vec<(String, String)> = c
         .prepare("SELECT manifest, signature FROM agent_updates")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -137,9 +137,38 @@ fn latest(
                 manifest,
                 signature: Some(signature),
             };
-            target_matches(&m.target, host).then_some((m, signed))
+            Some((m, signed))
         })
-        .max_by(|(a, _), (b, _)| a.version.cmp(&b.version)))
+        .collect())
+}
+
+/// Самая новая сборка для платформы.
+pub fn latest(
+    c: &Connection,
+    key: Option<[u8; 32]>,
+    host: &str,
+) -> rusqlite::Result<Option<Build>> {
+    let ours = signed(c, key)?
+        .into_iter()
+        .filter(|(m, _)| target_matches(&m.target, host));
+    Ok(ours.max_by(|(a, _), (b, _)| a.version.cmp(&b.version)))
+}
+
+/// Самые новые сборки, по одной на платформу.
+pub fn newest(c: &Connection, key: Option<[u8; 32]>) -> rusqlite::Result<Vec<Manifest>> {
+    let mut out: Vec<Manifest> = Vec::new();
+    for (m, _) in signed(c, key)? {
+        match out
+            .iter_mut()
+            .find(|o| target_matches(&o.target, &m.target))
+        {
+            Some(o) if o.version >= m.version => {}
+            Some(o) => *o = m,
+            None => out.push(m),
+        }
+    }
+    out.sort_by(|a, b| a.target.cmp(&b.target));
+    Ok(out)
 }
 
 pub async fn download(

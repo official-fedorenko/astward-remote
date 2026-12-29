@@ -12,11 +12,14 @@ mod http;
 mod hub;
 mod init;
 mod inputs;
+mod installer;
 mod llm;
 mod machines;
 mod modules;
 mod net;
+mod pair;
 mod panel;
+mod provision;
 mod queue;
 mod scripts;
 mod storage;
@@ -66,6 +69,8 @@ pub struct Timing {
     pub terminal_grace: Duration,
     /// Ping панели; вместе с ним проверяется срок её сессии.
     pub ping_every: Duration,
+    /// Сколько заявка на подключение ждёт владельца.
+    pub pair: Duration,
 }
 
 impl Default for Timing {
@@ -78,6 +83,7 @@ impl Default for Timing {
             task_grace: Duration::from_secs(60),
             terminal_grace: Duration::from_secs(60),
             ping_every: Duration::from_secs(25),
+            pair: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -118,6 +124,7 @@ pub(crate) struct App {
     hub: hub::Hub,
     logins: auth::Logins,
     pending: net::PendingLimit,
+    pairings: pair::Pairings,
     timing: Timing,
     node_url: Option<String>,
     origin: net::Origin,
@@ -172,6 +179,7 @@ pub async fn start(config: Config) -> Res<Running> {
         hub: hub::Hub::new(config.timing.task_grace),
         logins: auth::Logins::new(auth::known_addresses(&conn, now())?),
         pending: net::PendingLimit::default(),
+        pairings: pair::Pairings::new(tokio::runtime::Handle::current()),
         timing: config.timing,
         node_url: node_url.clone(),
         origin,
@@ -230,6 +238,7 @@ impl Running {
     pub async fn stop(self) {
         let _ = self.stop.send(true);
         self.app.hub.close();
+        self.app.pairings.close();
         self.app.events.stop();
         let work = async {
             for handle in self.serving {
@@ -299,6 +308,9 @@ async fn watchdog(app: Shared, stopped: watch::Receiver<bool>) {
         }
         tasks::lose(&app, app.hub.overdue(Instant::now())).await;
         tasks::save_again(&app).await;
+        if app.pairings.purge() {
+            app.events.pairing();
+        }
         let _ = queue::call(&app, queue::tick).await;
     }
 }

@@ -492,8 +492,21 @@ pub struct Agent {
 
 impl Agent {
     pub async fn connect(addr: SocketAddr, server_key: &str, key: &Keypair) -> Self {
+        Self::over(raw_ws(addr).await, server_key, key).await
+    }
+
+    /// Как будто через прокси с другого адреса.
+    pub async fn connect_from(s: &Server, ip: &str, key: &Keypair) -> Self {
+        let url = format!("ws://{}/agent", s.run.agents_addr);
+        let mut request = url.into_client_request().unwrap();
+        let ip = ip.parse().unwrap();
+        request.headers_mut().insert("X-Forwarded-For", ip);
+        let ws = connect_async(request).await.unwrap().0;
+        Self::over(ws, &s.run.server_key, key).await
+    }
+
+    async fn over(mut ws: Ws, server_key: &str, key: &Keypair) -> Self {
         let server: [u8; 32] = STANDARD.decode(server_key).unwrap().try_into().unwrap();
-        let mut ws = raw_ws(addr).await;
         let (noise, first) = Initiator::start(&key.private, &server).unwrap();
         ws.send(Message::Binary(first.into())).await.unwrap();
         let reply = next_wire(&mut ws).await.unwrap();

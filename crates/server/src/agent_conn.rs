@@ -8,11 +8,12 @@ use crate::{
     machines::{self, Admission},
     modules,
     net::client_ip,
-    queue,
+    pair::{self, Verdict, Waiter},
+    provision, queue,
     storage::valid_sha256,
     tasks, updates,
     util::{clip, log, now},
-    App, Shared,
+    Shared,
 };
 use axum::{
     extract::{
@@ -32,14 +33,14 @@ use homectl_noise::{accept, Session, MAX_MESSAGE};
 use homectl_proto::{
     frame::{AGENT_ID_BASE, ID_LIMIT, STREAM_RESULT, STREAM_STDIN},
     msg::{
-        Credit, ErrorMsg, Event, Id, ModuleManifest, ModuleName, Reject, SignedManifest, UpdateGet,
-        Welcome,
+        Credit, ErrorMsg, Event, Hello, Id, ModuleManifest, ModuleName, Pair, Reject,
+        SignedManifest, UpdateGet, Welcome,
     },
     Control, Frame, ParseError, PROTO_MAX, PROTO_MIN,
 };
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -49,6 +50,8 @@ use tokio::{
 };
 
 const RETRY_AFTER_S: u64 = 3600;
+/// Заявку отклонили или ей не хватило места: повторяет человек, а не служба.
+const PAIR_RETRY_S: u64 = 60;
 const MAX_REF: usize = 64;
 const MAX_TRANSFERS: usize = 4;
 /// Простой передачи бинарника, после которого она прекращается.
@@ -75,13 +78,17 @@ async fn upgrade(
     ws.max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
-            let ip = ip.to_string();
-            let hello = tokio::select! {
-                r = timeout(app.timing.handshake, handshake(&app, socket, &ip)) => r.unwrap_or(None),
+            let stage = tokio::select! {
+                r = timeout(app.timing.handshake, handshake(&app, socket, ip)) => r.unwrap_or(None),
                 _ = pending.evicted() => None,
             };
             drop(pending);
-            if let Some(ready) = hello {
+            let ready = match stage {
+                Some(Stage::Ready(ready)) => Some(*ready),
+                Some(Stage::Waiting(waiting)) => wait_owner(&app, *waiting).await,
+                None => None,
+            };
+            if let Some(ready) = ready {
                 serve(&app, ready).await;
             }
         })
@@ -95,9 +102,24 @@ struct Ready {
     update: Option<SignedManifest>,
 }
 
+enum Stage {
+    Ready(Box<Ready>),
+    Waiting(Box<Waiting>),
+}
+
+/// Соединение машины, которую владелец ещё не подключил.
+struct Waiting {
+    socket: WebSocket,
+    session: Session,
+    peer: [u8; 32],
+    hello: Hello,
+    ip: IpAddr,
+    waiter: Waiter,
+}
+
 /// До принятого `hello` чужие соединения и задачи не затрагиваются: первое сообщение
 /// Noise IK можно повторить, оно личность не доказывает.
-async fn handshake(app: &App, mut socket: WebSocket, ip: &str) -> Option<Ready> {
+async fn handshake(app: &Shared, mut socket: WebSocket, ip: IpAddr) -> Option<Stage> {
     let first = next_binary(&mut socket).await?;
     let noise = accept(&app.key.private, &first).ok()?;
     let (peer, mut session) = (noise.peer, noise.session);
@@ -113,24 +135,75 @@ async fn handshake(app: &App, mut socket: WebSocket, ip: &str) -> Option<Ready> 
     let Ok(Control::Hello(hello)) = Control::parse(json) else {
         return None;
     };
-    let key = app.sign_key;
-    let (admission, update) = app
+    let entry = admit(app, peer, hello.clone(), ip).await?;
+    let waiter = match entry {
+        Entry::Wait(waiter) => waiter,
+        Entry::Known(admission, update) => {
+            let ready = enter(socket, session, ip, admission, update).await?;
+            return Some(Stage::Ready(Box::new(ready)));
+        }
+    };
+    Some(Stage::Waiting(Box::new(Waiting {
+        socket,
+        session,
+        peer,
+        hello,
+        ip,
+        waiter,
+    })))
+}
+
+enum Entry {
+    Known(Admission, Option<SignedManifest>),
+    Wait(Waiter),
+}
+
+async fn admit(app: &Shared, peer: [u8; 32], hello: Hello, ip: IpAddr) -> Option<Entry> {
+    let a = app.clone();
+    let entry = app
         .db
-        .call({
-            let ip = ip.to_owned();
-            move |c| {
-                let admission = machines::admit(c, &peer, hello, &ip, now())?;
-                let update = match admission {
-                    Admission::Outdated { machine } => {
-                        updates::for_machine(c, key, machine, now())?
-                    }
-                    _ => None,
-                };
-                Ok((admission, update))
-            }
+        .call(move |c| {
+            let at = now();
+            Ok(
+                match machines::admit(c, &peer, hello, &ip.to_string(), at)? {
+                    Admission::Pair(who) => match pair::ask(&a, c, who, ip, at)? {
+                        Ok(waiter) => Entry::Wait(waiter),
+                        Err(code) => Entry::Known(Admission::Rejected(code), None),
+                    },
+                    Admission::Outdated { machine, invited } => Entry::Known(
+                        Admission::Outdated { machine, invited },
+                        updates::for_machine(c, a.sign_key, machine, at)?,
+                    ),
+                    known => Entry::Known(known, None),
+                },
+            )
         })
         .await
         .ok()?;
+    if let Entry::Known(
+        Admission::Accepted { invited, .. } | Admission::Outdated { invited, .. },
+        _,
+    ) = entry
+    {
+        // Заявка этого же ключа, если она была, больше не нужна.
+        if app.pairings.forget(&peer) {
+            app.events.pairing();
+        }
+        if invited {
+            app.events.installer();
+        }
+    }
+    Some(entry)
+}
+
+/// Отвечает на `hello`. `None`: соединение дальше не нужно.
+async fn enter(
+    mut socket: WebSocket,
+    mut session: Session,
+    ip: IpAddr,
+    admission: Admission,
+    update: Option<SignedManifest>,
+) -> Option<Ready> {
     let reject = |code: &str, update| {
         log!("агент с {ip} отклонён: {code}");
         Control::Reject(Reject {
@@ -138,22 +211,27 @@ async fn handshake(app: &App, mut socket: WebSocket, ip: &str) -> Option<Ready> 
             server_min: PROTO_MIN,
             server_max: PROTO_MAX,
             update,
-            retry_after_s: RETRY_AFTER_S,
+            retry_after_s: if code.starts_with("pair_") {
+                PAIR_RETRY_S
+            } else {
+                RETRY_AFTER_S
+            },
         })
     };
     let (reply, machine) = match admission {
-        Admission::Accepted { machine, proto } => (
+        Admission::Accepted { machine, proto, .. } => (
             Control::Welcome(Welcome {
                 proto,
                 server_time: now() as u64,
             }),
             Some(machine),
         ),
-        Admission::Outdated { machine } => (
+        Admission::Outdated { machine, .. } => (
             reject("proto_unsupported", update.is_some()),
             update.is_some().then_some(machine),
         ),
         Admission::Rejected(code) => (reject(code, false), None),
+        Admission::Pair(_) => return None,
     };
     let wire = seal(&mut session, &reply)?;
     socket.send(Message::Binary(wire.into())).await.ok()?;
@@ -166,6 +244,89 @@ async fn handshake(app: &App, mut socket: WebSocket, ip: &str) -> Option<Ready> 
         session,
         machine,
         update,
+    })
+}
+
+/// Машина ждёт владельца. Кроме `ping`, от неё ничего не принимается.
+async fn wait_owner(app: &Shared, w: Waiting) -> Option<Ready> {
+    let Waiting {
+        mut socket,
+        mut session,
+        peer,
+        hello,
+        ip,
+        mut waiter,
+    } = w;
+    let limit = app.timing.handshake;
+    let pair = Control::Pair(Pair {
+        code: waiter.code.clone(),
+        expires_in_s: waiter.left.as_secs_f64().ceil() as u64,
+    });
+    say(&mut socket, &mut session, &pair, limit).await?;
+    let mut check = Instant::now() + waiter.left;
+    let mut deadline = Instant::now() + app.timing.dead_after;
+    let verdict = loop {
+        tokio::select! {
+            verdict = &mut waiter.verdict => break verdict.ok()?,
+            // Истечь может и заявка, которую сейчас решают: последнее слово за списком заявок.
+            _ = sleep_until(check) => {
+                if app.pairings.purge() {
+                    app.events.pairing();
+                }
+                check = Instant::now() + Duration::from_secs(1);
+            }
+            _ = sleep_until(deadline) => return None,
+            message = socket.recv() => match message?.ok()? {
+                Message::Binary(wire) => {
+                    let plain = session.decrypt(&wire).ok()?;
+                    let Ok(Frame::Control(json)) = Frame::decode(&plain) else {
+                        return None;
+                    };
+                    let reply = match Control::parse(json) {
+                        Ok(Control::Ping(seq)) => Control::Pong(seq),
+                        Err(ParseError::UnknownType(reference)) => unknown(reference),
+                        _ => return None,
+                    };
+                    say(&mut socket, &mut session, &reply, limit).await?;
+                    deadline = Instant::now() + app.timing.dead_after;
+                }
+                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Text(_) | Message::Close(_) => return None,
+            },
+        }
+    };
+    let (admission, update) = match verdict {
+        Verdict::Denied => (Admission::Rejected("pair_denied"), None),
+        Verdict::Expired => (Admission::Rejected("pair_expired"), None),
+        // Ключ уже в базе, а после решения его могли и отозвать: обычная проверка.
+        Verdict::Accepted => match admit(app, peer, hello, ip).await? {
+            Entry::Known(admission, update) => (admission, update),
+            Entry::Wait(_) => return None,
+        },
+    };
+    timeout(limit, enter(socket, session, ip, admission, update))
+        .await
+        .ok()?
+}
+
+async fn say(
+    socket: &mut WebSocket,
+    session: &mut Session,
+    msg: &Control,
+    limit: Duration,
+) -> Option<()> {
+    let wire = seal(session, msg)?;
+    timeout(limit, socket.send(Message::Binary(wire.into())))
+        .await
+        .ok()?
+        .ok()
+}
+
+fn unknown(mut reference: String) -> Control {
+    clip(&mut reference, MAX_REF);
+    Control::Error(ErrorMsg {
+        code: "unknown_type".into(),
+        reference,
     })
 }
 
@@ -211,7 +372,8 @@ async fn serve(app: &Shared, ready: Ready) {
         let mut writer = tokio::spawn(write_all(sink, wires, app.timing.dead_after));
         if full {
             let _ = queue::call(app, move |app, c, at, out| {
-                queue::pump(app, c, machine, at, out)
+                queue::pump(app, c, machine, at, out)?;
+                provision::pump(app, c, at, out)
             })
             .await;
         }
@@ -524,13 +686,7 @@ impl Link<'_> {
     async fn control(&mut self, json: &[u8]) -> Step {
         let msg = match Control::parse(json) {
             Ok(msg) => msg,
-            Err(ParseError::UnknownType(mut reference)) => {
-                clip(&mut reference, MAX_REF);
-                return self.send(&Control::Error(ErrorMsg {
-                    code: "unknown_type".into(),
-                    reference,
-                }));
-            }
+            Err(ParseError::UnknownType(reference)) => return self.send(&unknown(reference)),
             Err(ParseError::Invalid(_)) => return Err("неверное сообщение"),
         };
         let (app, conn) = (self.app, self.conn);

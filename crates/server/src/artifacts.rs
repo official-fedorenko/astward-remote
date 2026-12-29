@@ -5,7 +5,7 @@ use crate::{
     auth::Actor,
     storage::{self, quota_left},
     tasks,
-    util::now,
+    util::{log, now},
     App, Shared,
 };
 use axum::{
@@ -186,11 +186,32 @@ pub async fn download(
 
 pub async fn file_response(path: &FilePath, size: u64, name: &str) -> Result<Response, ApiError> {
     let file = File::open(path).await.map_err(|_| ApiError::not_found())?;
-    let chunks = futures_util::stream::try_unfold(file, |mut file| async move {
+    attachment(file, Vec::new(), size, name)
+}
+
+/// Файл именно этого размера: к концу другого дописывать нельзя.
+pub async fn open_exact(path: &FilePath, size: u64) -> Result<File, ApiError> {
+    let file = File::open(path).await.map_err(|_| ApiError::internal())?;
+    let found = file.metadata().await.map_err(|_| ApiError::internal())?;
+    if found.len() != size {
+        log!("{}: размер не тот, что в манифесте", path.display());
+        return Err(ApiError::internal());
+    }
+    Ok(file)
+}
+
+/// Ответ вложением: `size` байт файла и за ними `tail`.
+pub fn attachment(file: File, tail: Vec<u8>, size: u64, name: &str) -> Result<Response, ApiError> {
+    let size = size + tail.len() as u64;
+    let chunks = futures_util::stream::try_unfold((file, tail), |(mut file, tail)| async move {
         let mut buf = vec![0; 64 * 1024];
         let n = file.read(&mut buf).await?;
+        if n == 0 {
+            let end = (!tail.is_empty()).then(|| (Bytes::from(tail), (file, Vec::new())));
+            return Ok::<_, std::io::Error>(end);
+        }
         buf.truncate(n);
-        Ok::<_, std::io::Error>((n > 0).then(|| (Bytes::from(buf), file)))
+        Ok(Some((Bytes::from(buf), (file, tail))))
     });
     let mut response = Response::new(Body::from_stream(chunks));
     // nosniff и CSP добавляет общий слой API.

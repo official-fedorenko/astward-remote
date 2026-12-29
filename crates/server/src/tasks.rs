@@ -8,7 +8,7 @@ use crate::{
     hub::{Buf, Output, Unfinished},
     inputs::{self, Declared},
     llm::{self, canonical, Verdict},
-    machines, modules,
+    machines, modules, provision,
     queue::{self, APPROVAL_S},
     scripts,
     storage::{self, quota_left},
@@ -281,6 +281,32 @@ pub async fn launch_one(
     detached(launch(app, actor, order, Target::Machine(machine)))
         .await?
         .one()
+}
+
+/// Задача сервера внутри его транзакции. Отправляет её вызывающий. `None`: ставить некому.
+pub fn own_task(
+    app: &App,
+    c: &Connection,
+    spec: Spec,
+    machine: i64,
+    ttl_s: i64,
+) -> rusqlite::Result<Option<i64>> {
+    let server = Actor {
+        name: "server".into(),
+        ip: String::new(),
+        session: Vec::new(),
+        token: None,
+    };
+    let order = Order {
+        what: What::Action(spec),
+        ttl_s,
+        repeat: None,
+    };
+    let target = Target::Machine(machine);
+    let made = record(c, &server, order, target, &app.hub.online(), app.limits)?;
+    Ok(made
+        .ok()
+        .and_then(|r| r.made.tasks.first().map(|(id, _)| *id)))
 }
 
 enum Target {
@@ -897,6 +923,7 @@ fn store(
     let Some((machine, token)) = found else {
         return Ok(());
     };
+    provision::done(c, id, outcome.state)?;
     for (stream, buf) in [(1, &output.stdout), (2, &output.stderr)] {
         if !buf.data.is_empty() {
             c.execute(

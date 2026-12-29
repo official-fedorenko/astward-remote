@@ -65,6 +65,14 @@ impl Events {
         self.changed("script", id);
     }
 
+    pub fn pairing(&self) {
+        self.send(Event::Text(json!({"t": "pairing"}).to_string()));
+    }
+
+    pub fn installer(&self) {
+        self.send(Event::Text(json!({"t": "installer"}).to_string()));
+    }
+
     pub fn module(&self, name: &str) {
         self.send(Event::Text(json!({"t": "module", "id": name}).to_string()));
     }

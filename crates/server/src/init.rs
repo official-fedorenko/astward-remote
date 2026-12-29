@@ -36,7 +36,7 @@ impl Admin {
 
     pub fn otpauth(&self) -> String {
         format!(
-            "otpauth://totp/homectl:admin?secret={}&issuer=homectl&algorithm=SHA1&digits=6&period=30",
+            "otpauth://totp/Astward%20Remote:admin?secret={}&issuer=Astward%20Remote&algorithm=SHA1&digits=6&period=30",
             self.secret_base32()
         )
     }
@@ -184,4 +184,19 @@ fn private_file(path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_in_authenticator() {
+        let uri = Admin {
+            totp_secret: vec![0; 20],
+        }
+        .otpauth();
+        assert!(uri.starts_with("otpauth://totp/Astward%20Remote:admin?secret=AAAA"));
+        assert!(uri.contains("&issuer=Astward%20Remote&"));
+    }
 }

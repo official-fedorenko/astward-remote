@@ -4,7 +4,8 @@ use crate::{
     artifacts,
     auth::{self, Actor},
     db::DbError,
-    enroll, events, inputs, llm, machines, modules, net, panel, scripts, tasks, terminal, updates,
+    enroll, events, inputs, installer, llm, machines, modules, net, pair, panel, scripts, tasks,
+    terminal, updates,
     util::{now, random_token, valid_label},
     Shared,
 };
@@ -124,6 +125,11 @@ fn routes() -> Routes {
         .panel(GET, "/agent-updates", updates::list)
         .panel_large(POST, "/agent-updates", updates::upload, UPLOAD)
         .panel(GET, "/agent-updates/{target}/download", updates::download)
+        .panel(GET, "/installers", installer::list)
+        .panel(POST, "/installers/download", installer::download)
+        .panel(DELETE, "/installers/{id}", installer::revoke)
+        .panel(GET, "/pairings", pair::list)
+        .panel(POST, "/pairings/{id}", pair::decide)
         .panel(GET, "/tasks/{id}/stream", terminal::stream)
         .panel(GET, "/tokens", llm::tokens)
         .panel(POST, "/tokens", llm::create_token)

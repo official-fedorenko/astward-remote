@@ -56,6 +56,19 @@ pub fn clip(s: &mut String, max: usize) {
     }
 }
 
+/// Текст, который машина прислала о себе, для показа владельцу: без управляющих и невидимых
+/// знаков и без смены направления письма, которой можно подделать вид имени.
+pub fn clean(s: &str, max: usize) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    let mut out: String = s.chars().filter(|c| !hidden(*c)).collect();
+    clip(&mut out, max);
+    out.trim().to_owned()
+}
+
 /// Имя машины или группы, которое вводит владелец.
 pub fn valid_label(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
@@ -70,6 +83,12 @@ mod tests {
         let mut s = "яя".to_owned();
         clip(&mut s, 3);
         assert_eq!(s, "я");
+    }
+
+    #[test]
+    fn clean_removes_hidden() {
+        assert_eq!(clean(" a\u{202e}b\n\u{200b}я ", 100), "abя");
+        assert_eq!(clean("яя", 3), "я");
     }
 
     #[test]

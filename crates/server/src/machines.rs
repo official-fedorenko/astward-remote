@@ -4,8 +4,8 @@ use crate::{
     api::{detached, parse_id, stored_json, ApiError, IdPath, Json, Parsed},
     auth::Actor,
     db::{self, Audit},
-    enroll, llm, queue, updates,
-    util::{clip, now, valid_label},
+    enroll, installer, llm, provision, queue, updates,
+    util::{clean, clip, now, valid_label},
     Shared,
 };
 use axum::{
@@ -25,18 +25,75 @@ pub enum Admission {
     Accepted {
         machine: i64,
         proto: u32,
+        /// Подключилась сейчас по приглашению.
+        invited: bool,
     },
     Rejected(&'static str),
+    /// Ключ незнаком, машина просит подключить её кнопкой.
+    Pair(Newcomer),
     /// Машина своя, но протокол не подходит.
     Outdated {
         machine: i64,
+        invited: bool,
     },
+}
+
+/// Машина с незнакомым ключом, как она себя описала. Размеры уже ограничены.
+#[derive(Clone)]
+pub struct Newcomer {
+    pub key: [u8; 32],
+    pub ip: String,
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    pub user: String,
+    pub privileged: bool,
+    needs_update: bool,
+    /// `hello` для базы.
+    pub hello: String,
+}
+
+/// Имя для показа владельцу: свободное, при повторе с номером.
+fn free_name(c: &Connection, wanted: &str) -> rusqlite::Result<String> {
+    let mut wanted = clean(wanted, 128);
+    if wanted.is_empty() {
+        wanted = "Без имени".into();
+    }
+    let mut name = wanted.clone();
+    let mut n = 1;
+    while c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM machines WHERE name = ? AND revoked_at IS NULL)",
+        [&name],
+        |r| r.get(0),
+    )? {
+        n += 1;
+        clip(&mut wanted, 110);
+        name = format!("{wanted} {n}");
+    }
+    Ok(name)
+}
+
+fn insert(c: &Connection, who: &Newcomer, name: &str, at: i64) -> rusqlite::Result<i64> {
+    c.execute(
+        "INSERT INTO machines (name, public_key, created_at, last_seen, last_ip, needs_update, hello)
+         VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6)",
+        params![name, who.key, at, who.ip, who.needs_update, who.hello],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+/// Машина подключена установщиком: свободное имя и план модулей. Возвращает её номер и имя.
+pub fn add(c: &Connection, who: &Newcomer, name: &str, at: i64) -> rusqlite::Result<(i64, String)> {
+    let name = free_name(c, name)?;
+    let id = insert(c, who, &name, at)?;
+    provision::plan(c, id, &who.os, &who.arch)?;
+    Ok((id, name))
 }
 
 /// Решает судьбу соединения с уже доказанным ключом `peer`. Вызывать внутри транзакции.
 pub fn admit(
     c: &Connection,
-    peer: &[u8],
+    peer: &[u8; 32],
     mut hello: Hello,
     ip: &str,
     at: i64,
@@ -51,7 +108,9 @@ pub fn admit(
         .optional()?;
     let proto = negotiate((hello.proto_min, hello.proto_max), (PROTO_MIN, PROTO_MAX));
     sanitize(&mut hello);
+    let pair = std::mem::take(&mut hello.pair);
     let text = json!(hello).to_string();
+    let mut invited = false;
     let machine = match (known, token) {
         (Some((_, true)), _) => return Ok(Admission::Rejected("revoked")),
         // Токен известного ключа не трогаем: он мог остаться после потерянного `welcome`.
@@ -63,17 +122,34 @@ pub fn admit(
             updates::connected(c, id, &hello.agent_version, at)?;
             id
         }
-        (None, None) => return Ok(Admission::Rejected("unknown_device")),
-        (None, Some(token)) => {
-            let Some(name) = enroll::burn(c, &token, at)? else {
+        (None, token) => {
+            let who = Newcomer {
+                key: *peer,
+                ip: ip.into(),
+                user: clean(hello.meta.get("user").map_or("", String::as_str), 128),
+                hostname: hello.hostname,
+                os: hello.os,
+                arch: hello.arch,
+                privileged: hello.privileged,
+                needs_update: proto.is_none(),
+                hello: text,
+            };
+            let Some(token) = token else {
+                return Ok(if pair {
+                    Admission::Pair(who)
+                } else {
+                    Admission::Rejected("unknown_device")
+                });
+            };
+            let (id, name, invite) = if let Some(name) = enroll::burn(c, &token, at)? {
+                (insert(c, &who, &name, at)?, name, None)
+            } else if let Some(invite) = installer::accept(c, &token)? {
+                let (id, name) = add(c, &who, &who.hostname, at)?;
+                invited = true;
+                (id, name, Some(invite))
+            } else {
                 return Ok(Admission::Rejected("bad_token"));
             };
-            c.execute(
-                "INSERT INTO machines (name, public_key, created_at, last_seen, last_ip, needs_update, hello)
-                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6)",
-                params![name, peer, at, ip, proto.is_none(), text],
-            )?;
-            let id = c.last_insert_rowid();
             db::audit(
                 c,
                 at,
@@ -82,7 +158,7 @@ pub fn admit(
                     ip: Some(ip),
                     action: "machine.enroll",
                     machine: Some(id),
-                    detail: json!({"name": name, "hostname": hello.hostname}),
+                    detail: json!({"name": name, "hostname": who.hostname, "invite": invite}),
                     ..Default::default()
                 },
             )?;
@@ -90,16 +166,20 @@ pub fn admit(
         }
     };
     Ok(match proto {
-        Some(proto) => Admission::Accepted { machine, proto },
-        None => Admission::Outdated { machine },
+        Some(proto) => Admission::Accepted {
+            machine,
+            proto,
+            invited,
+        },
+        None => Admission::Outdated { machine, invited },
     })
 }
 
 /// `hello` хранится и показывается, поэтому размеры ограничены, а чужие имена модулей отброшены.
 fn sanitize(hello: &mut Hello) {
-    clip(&mut hello.hostname, 255);
+    hello.hostname = clean(&hello.hostname, 255);
     for s in [&mut hello.agent_version, &mut hello.os, &mut hello.arch] {
-        clip(s, 64);
+        *s = clean(s, 64);
     }
     hello.net.truncate(64);
     for net in &mut hello.net {
@@ -294,7 +374,7 @@ pub async fn revoke(
                     [now(), id],
                 )?;
                 if changed == 1 {
-                    for table in ["modes", "grants", "rules"] {
+                    for table in ["modes", "grants", "rules", "setup"] {
                         c.execute(&format!("DELETE FROM {table} WHERE machine_id = ?"), [id])?;
                     }
                     queue::machine_gone(&a, c, id, now())?;
@@ -340,12 +420,14 @@ mod tests {
         for t in ["t1", "t2"] {
             enroll::add_token(&c, t, "pc", 0, Duration::from_secs(100), Audit::default()).unwrap();
         }
-        let run = |key: u8, token, proto| match admit(&c, &[key], hello(token, proto), "::1", 50) {
-            Ok(Admission::Accepted { .. }) => "ok",
-            Ok(Admission::Rejected(code)) => code,
-            Ok(Admission::Outdated { .. }) => "outdated",
-            Err(e) => panic!("{e}"),
-        };
+        let run =
+            |key: u8, token, proto| match admit(&c, &[key; 32], hello(token, proto), "::1", 50) {
+                Ok(Admission::Accepted { .. }) => "ok",
+                Ok(Admission::Rejected(code)) => code,
+                Ok(Admission::Outdated { .. }) => "outdated",
+                Ok(Admission::Pair(_)) => "pair",
+                Err(e) => panic!("{e}"),
+            };
         assert_eq!(run(1, None, 1), "unknown_device");
         assert_eq!(run(1, Some("нет"), 1), "bad_token");
         assert_eq!(run(1, Some("t1"), 1), "ok");
@@ -360,6 +442,28 @@ mod tests {
             .query_row("SELECT group_concat(hello) FROM machines", [], |r| r.get(0))
             .unwrap();
         assert!(!stored.contains("t2") && !stored.contains("мусор"));
+    }
+
+    #[test]
+    fn free_names() {
+        let c = db::memory();
+        let long = "я".repeat(64);
+        let mut key = 0;
+        let mut add = |name: &str| {
+            key += 1;
+            let mut h = hello(None, 1);
+            h.pair = true;
+            let Ok(Admission::Pair(who)) = admit(&c, &[key; 32], h, "::1", 0) else {
+                panic!("не заявка");
+            };
+            super::add(&c, &who, name, 0).unwrap().1
+        };
+        assert_eq!([add("pc"), add("pc"), add("pc")], ["pc", "pc 2", "pc 3"]);
+        assert_eq!([add("\u{202e}"), add("  ")], ["Без имени", "Без имени 2"]);
+        assert_eq!(add(&long), long);
+        assert!(valid_label(&add(&long)));
+        c.execute("UPDATE machines SET revoked_at = 1", []).unwrap();
+        assert_eq!(add("pc"), "pc", "имя отозванной свободно");
     }
 
     #[test]

@@ -307,7 +307,7 @@ pub async fn list(
     Ok(Json(StatusCode::OK, json!({"modules": rows})))
 }
 
-fn installed(c: &Connection, machine: i64) -> rusqlite::Result<Vec<ModuleInfo>> {
+pub fn installed(c: &Connection, machine: i64) -> rusqlite::Result<Vec<ModuleInfo>> {
     let hello: Option<String> = c
         .query_row("SELECT hello FROM machines WHERE id = ?", [machine], |r| {
             r.get(0)
@@ -315,6 +315,16 @@ fn installed(c: &Connection, machine: i64) -> rusqlite::Result<Vec<ModuleInfo>> 
         .optional()?;
     let hello = stored_json(&hello.unwrap_or_default());
     Ok(serde_json::from_value(hello["modules"].clone()).unwrap_or_default())
+}
+
+/// ОС и архитектура машины по её словам.
+pub fn platform(c: &Connection, machine: i64) -> rusqlite::Result<(String, String)> {
+    let hello: String = c.query_row("SELECT hello FROM machines WHERE id = ?", [machine], |r| {
+        r.get(0)
+    })?;
+    let hello = stored_json(&hello);
+    let text = |name: &str| hello[name].as_str().unwrap_or("").to_owned();
+    Ok((text("os"), text("arch")))
 }
 
 pub struct Kind {
@@ -485,8 +495,8 @@ pub async fn install(
             "такой версии для этой платформы на сервере нет",
         ));
     };
-    let args = json!({"manifest": manifest, "signature": signature});
-    core_task(app, actor, id, "module_install", args).await
+    let spec = install_spec(&manifest, signature.as_deref());
+    tasks::launch_one(app, actor, spec, id).await
 }
 
 pub async fn uninstall(
@@ -498,25 +508,24 @@ pub async fn uninstall(
     if !valid_module_name(&name) {
         return Err(ApiError::not_found());
     }
-    core_task(app, actor, id, "module_remove", json!({"name": name})).await
+    let spec = core_spec("module_remove", json!({"name": name}));
+    tasks::launch_one(app, actor, spec, id).await
 }
 
-async fn core_task(
-    app: Shared,
-    actor: Actor,
-    machine: i64,
-    action: &str,
-    args: Value,
-) -> Result<Json, ApiError> {
-    let spec = Spec {
+pub fn install_spec(manifest: &str, signature: Option<&str>) -> Spec {
+    let args = json!({"manifest": manifest, "signature": signature});
+    core_spec("module_install", args)
+}
+
+fn core_spec(action: &str, args: Value) -> Spec {
+    Spec {
         module: "core".into(),
         action: action.into(),
         args,
         run_as: RunAsWire::User,
         timeout_ms: Some(Some(INSTALL_TIMEOUT_MS)),
         input: None,
-    };
-    tasks::launch_one(app, actor, spec, machine).await
+    }
 }
 
 /// Объявленное агентом изменилось: что ещё спросить у него о модулях.
