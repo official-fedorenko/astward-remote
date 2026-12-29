@@ -17,7 +17,10 @@ use std::{
 use windows_sys::Win32::{
     Foundation::HANDLE,
     System::{
-        Console::{ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON},
+        Console::{
+            ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, SetConsoleCtrlHandler,
+            COORD, HPCON,
+        },
         Pipes::CreatePipe,
         Threading::{
             CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
@@ -28,6 +31,11 @@ use windows_sys::Win32::{
         },
     },
 };
+
+/// PSReadLine 2.0.0 через ConPTY иногда теряет заглавные русские буквы, пока им явно не назначен
+/// обычный ввод. Выполняется после профиля пользователя, до первого приглашения.
+const PREPARE: &str = "if(Get-Module PSReadLine){@(0x401)+(0x410..0x42F)|\
+    %{Set-PSReadLineKeyHandler -Chord ([string][char]$_) -Function SelfInsert}}";
 
 pub struct Pty(Mutex<Option<HPCON>>);
 
@@ -188,12 +196,15 @@ fn start(console: HPCON, place: &Place) -> io::Result<OwnedHandle> {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let exe = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let app = wide(exe.as_os_str());
-    let mut line = wide(OsStr::new("powershell.exe -NoLogo"));
+    let line = format!("powershell.exe -NoLogo -NoExit -Command \"{PREPARE}\"");
+    let mut line = wide(line.as_ref());
     let env = environment(&place.env);
     let cwd = place.cwd.as_ref().map(|d| wide(d.as_os_str()));
     let mut attributes = Attributes::new(console)?;
     // SAFETY: все строки и список атрибутов живут до конца вызова, структуры допускают нули.
     unsafe {
+        // Запрет Ctrl+C наследуется от того, кто запустил агента: снять до запуска оболочки.
+        SetConsoleCtrlHandler(None, 0);
         let mut si: STARTUPINFOEXW = std::mem::zeroed();
         si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         // Пустые дескрипторы: иначе оболочка возьмёт каналы модуля вместо консоли.

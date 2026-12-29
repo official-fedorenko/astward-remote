@@ -277,6 +277,40 @@ fn shell_is_interactive() {
     assert_eq!(f.eofs, [1]);
 }
 
+/// Запрет Ctrl+C оболочка унаследовала бы от агента. Пропажа букв здесь не повторяется, проверяется обход.
+#[cfg(windows)]
+#[test]
+fn capital_letters_and_ctrl_c_reach_the_shell() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: *const core::ffi::c_void, add: i32) -> i32;
+    }
+    let (_s, dir, _a, mut p) = {
+        // SAFETY: без указателя вызов только меняет признак процесса, агент его унаследует.
+        unsafe { SetConsoleCtrlHandler(std::ptr::null(), 1) };
+        setup()
+    };
+    let mut t = Screen::open(&mut p, &dir);
+    let all = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ";
+    // По одной, как печатает человек.
+    for c in joined(all, "ąČęЇґ!").chars() {
+        t.p.data(1, c.to_string().as_bytes());
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    t.enter("");
+    t.wait(&format!("{all}ąČęЇґ!"));
+    t.enter("('на' + 'чали'); ping -n 40 127.0.0.1");
+    t.wait("начали");
+    std::thread::sleep(Duration::from_millis(1500));
+    let began = Instant::now();
+    t.p.data(1, b"\x03");
+    // Набранное вместе с Ctrl+C Windows выбрасывает.
+    t.wait("PS ");
+    t.enter(&joined("пре", "рвано"));
+    t.wait("прервано");
+    assert!(began.elapsed() < Duration::from_secs(10));
+}
+
 /// Запускает в терминале долгую фоновую программу и узнаёт её pid.
 fn background(t: &mut Screen) -> u32 {
     let cmd = if cfg!(windows) {
