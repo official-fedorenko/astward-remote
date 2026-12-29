@@ -8,6 +8,7 @@ use crate::{
     api::{detached, parse_id, ApiError, IdPath, Json, Parsed},
     auth::Actor,
     db::{self, Audit},
+    installer,
     machines::{self, Newcomer},
     net::rate_key,
     util::{lock, now, random, valid_label},
@@ -33,6 +34,9 @@ use tokio::{runtime::Handle, sync::oneshot, time::Instant};
 
 const MAX_OPEN: usize = 10;
 const MAX_OPEN_PER_ADDR: usize = 3;
+/// Записей `pair.request` в час. Вытеснение позволяет заводить заявки без конца, а журнал вечный.
+const MAX_NOTED: u32 = 60;
+const NOTED_FOR: Duration = Duration::from_secs(3600);
 /// Обрывы и возвраты машин без ключа: событий о них не больше одного за это время.
 const FLICKER: Duration = Duration::from_secs(1);
 
@@ -41,6 +45,8 @@ pub enum Verdict {
     Accepted,
     Denied,
     Expired,
+    /// Владелец выключил приём заявок.
+    Off,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -70,7 +76,10 @@ struct Request {
 struct Inner {
     closed: bool,
     next_conn: u64,
+    /// По порядку создания: первая самая старая.
     list: Vec<Request>,
+    /// Начало часа и записей в журнале за него.
+    noted: Option<(Instant, u32)>,
 }
 
 pub struct Pairings {
@@ -153,6 +162,22 @@ impl Pairings {
         inner.list.len() < before
     }
 
+    /// Закрывает все ждущие заявки. Вызывать в потоке базы.
+    pub fn turn_off(&self) -> bool {
+        let mut inner = lock(&self.inner);
+        let before = inner.list.len();
+        inner.list.retain_mut(|r| {
+            if r.state != Phase::Open {
+                return true;
+            }
+            if let Some((_, link)) = r.link.take() {
+                let _ = link.send(Verdict::Off);
+            }
+            false
+        });
+        inner.list.len() < before
+    }
+
     pub fn close(&self) {
         let mut inner = lock(&self.inner);
         inner.closed = true;
@@ -226,6 +251,39 @@ impl Inner {
         });
         seen
     }
+
+    /// Освобождает место самой старой заявки не на связи.
+    fn evict(&mut self, fits: impl Fn(&Request) -> bool) -> bool {
+        let oldest = self
+            .list
+            .iter()
+            .position(|r| r.state == Phase::Open && r.link.is_none() && fits(r));
+        oldest.map(|i| self.list.remove(i)).is_some()
+    }
+
+    /// Место для новой заявки. `None`: все заняты машинами на связи.
+    /// Иначе пришлось ли кого-то вытеснить.
+    fn room(&mut self, addr: IpAddr) -> Option<bool> {
+        let open = || self.list.iter().filter(|r| r.state == Phase::Open);
+        let (all, near) = (open().count(), open().filter(|r| r.addr == addr).count());
+        if near >= MAX_OPEN_PER_ADDR {
+            return self.evict(|r| r.addr == addr).then_some(true);
+        }
+        if all >= MAX_OPEN {
+            return (self.evict(|r| r.addr == addr) || self.evict(|_| true)).then_some(true);
+        }
+        Some(false)
+    }
+
+    /// Можно ли ещё писать в журнал.
+    fn note(&mut self, now: Instant) -> bool {
+        let noted = self
+            .noted
+            .filter(|(from, _)| now.duration_since(*from) < NOTED_FOR);
+        let (from, n) = noted.unwrap_or((now, 0));
+        self.noted = Some((from, n.saturating_add(1)));
+        n < MAX_NOTED
+    }
 }
 
 /// Новая заявка или возврат к прежней: ключ тот же, код и срок тоже. Описание остаётся первым:
@@ -238,9 +296,12 @@ pub fn ask(
     at: i64,
 ) -> rusqlite::Result<Result<Waiter, &'static str>> {
     const BUSY: &str = "pair_busy";
+    if !installer::pairing(c)? {
+        return Ok(Err("pair_off"));
+    }
     let addr = rate_key(addr);
     let now = Instant::now();
-    let waiter = {
+    let (waiter, evicted, noted) = {
         let mut inner = lock(&app.pairings.inner);
         if inner.closed {
             return Ok(Err(BUSY));
@@ -278,13 +339,10 @@ pub fn ask(
             r.told = true;
             return Ok(Err("pair_denied"));
         }
-        let open = || list.iter().filter(|r| r.state == Phase::Open);
-        if open().count() >= MAX_OPEN
-            || open().filter(|r| r.addr == addr).count() >= MAX_OPEN_PER_ADDR
-        {
+        let Some(evicted) = inner.room(addr) else {
             return Ok(Err(BUSY));
-        }
-        let Some((id, code)) = fresh(list) else {
+        };
+        let Some((id, code)) = fresh(&inner.list) else {
             return Ok(Err(BUSY));
         };
         let r = Request {
@@ -299,8 +357,8 @@ pub fn ask(
             told: false,
         };
         let waiter = waiter(&r);
-        list.push(r);
-        waiter
+        inner.list.push(r);
+        (waiter, evicted, inner.note(now))
     };
     let entry = Audit {
         actor: "agent",
@@ -309,11 +367,17 @@ pub fn ask(
         detail: json!({"hostname": who.hostname, "user": who.user, "os": who.os}),
         ..Default::default()
     };
-    if let Err(e) = db::audit(c, at, entry) {
-        app.pairings.forget(&who.key);
-        return Err(e);
+    if noted {
+        if let Err(e) = db::audit(c, at, entry) {
+            app.pairings.forget(&who.key);
+            return Err(e);
+        }
     }
-    app.events.pairing();
+    if evicted {
+        flicker(app);
+    } else {
+        app.events.pairing();
+    }
     Ok(Ok(waiter))
 }
 

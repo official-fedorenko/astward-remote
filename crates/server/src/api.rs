@@ -127,6 +127,7 @@ fn routes() -> Routes {
         .panel(GET, "/agent-updates/{target}/download", updates::download)
         .panel(GET, "/installers", installer::list)
         .panel(POST, "/installers/download", installer::download)
+        .panel(PUT, "/installers/pairing", installer::set_pairing)
         .panel(DELETE, "/installers/{id}", installer::revoke)
         .panel(GET, "/pairings", pair::list)
         .panel(POST, "/pairings/{id}", pair::decide)

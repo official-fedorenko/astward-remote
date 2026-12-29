@@ -128,7 +128,10 @@ async fn files_of_both_kinds() {
     add_agent(&s, "0.3.0", LINUX, &big).await;
     add_agent(&s, "0.2.0", LINUX, b"middle").await;
     let list = installers(&s).await;
-    assert_eq!(list["min_agent"], "0.2.0");
+    assert_eq!(
+        (&list["min_agent"], &list["pairing"]),
+        (&json!("0.2.0"), &json!(true))
+    );
     assert_eq!(
         list["targets"],
         json!([{"target": WINDOWS, "version": "0.2.0-rc.1", "ready": false},
@@ -271,6 +274,8 @@ async fn invite_connects_many_until_revoked() {
         .collect();
     assert_eq!(names, BTreeSet::from(["PC".to_owned(), "PC 2".to_owned()]));
 
+    assert!(s.machines().await.iter().all(|m| m["invite"] == id));
+
     // `welcome` потерялся: та же машина приходит с тем же токеном и вторая не появляется.
     let (mut c, mut d) = (s.connect(&keys[0]).await, s.connect(&keys[0]).await);
     let again = tokio::join!(
@@ -313,6 +318,14 @@ async fn invite_connects_many_until_revoked() {
     let msg = hello(&mut agent, "PC", Some(&token)).await;
     assert!(matches!(msg, Control::Welcome(_)));
     s.machine("строкой").await;
+    // Номер отозванного приглашения у машин остаётся.
+    let invites: Vec<_> = s
+        .machines()
+        .await
+        .iter()
+        .map(|m| m["invite"].clone())
+        .collect();
+    assert_eq!(invites, [json!(id), json!(id), json!(id + 1), Value::Null]);
 }
 
 #[tokio::test]
@@ -557,6 +570,246 @@ async fn requests_are_limited() {
     let mut extra = Agent::connect_from(&s, "10.0.9.9", &keys[10]).await;
     pair(ask(&mut extra, "pc").await);
     assert_eq!(pairings(&s).await.len(), 10);
+}
+
+async fn all_online(s: &Server, want: usize) {
+    for _ in 0..500 {
+        let list = pairings(s).await;
+        if list.iter().filter(|p| p["online"] == true).count() == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("на связи не {want}");
+}
+
+async fn hosts(s: &Server) -> Vec<String> {
+    let list = pairings(s).await;
+    list.iter()
+        .map(|p| p["hostname"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn closed_windows_give_way() {
+    let s = Server::new().await;
+    let ask_from = |ip: &'static str, host: &'static str| {
+        let s = &s;
+        async move {
+            let mut a = Agent::connect_from(s, ip, &generate_keypair().unwrap()).await;
+            let reply = ask(&mut a, host).await;
+            (a, reply)
+        }
+    };
+    // Три закрытых окна не мешают четвёртому, уходит самое старое.
+    for host in ["a1", "a2", "a3"] {
+        pair(ask_from("10.0.0.1", host).await.1);
+    }
+    all_online(&s, 0).await;
+    let (_a4, reply) = ask_from("10.0.0.1", "a4").await;
+    pair(reply);
+    assert_eq!(hosts(&s).await, ["a2", "a3", "a4"]);
+
+    // Мест нет вообще: сначала уступает заявка с того же адреса, хотя есть и старее.
+    let mut live = Vec::new();
+    for (ip, hosts) in [
+        ("10.0.0.2", ["b1", "b2", "b3"]),
+        ("10.0.0.3", ["c1", "c2", "c3"]),
+    ] {
+        for host in hosts {
+            live.push(ask_from(ip, host).await.0);
+        }
+    }
+    // Предел адреса чужими ушедшими заявками не обходится.
+    let (_, reply) = ask_from("10.0.0.2", "b4").await;
+    assert_eq!(reject_code(reply), "pair_busy");
+    pair(ask_from("10.0.0.4", "d1").await.1);
+    all_online(&s, 7).await;
+    let (_d2, reply) = ask_from("10.0.0.4", "d2").await;
+    pair(reply);
+    let now = hosts(&s).await;
+    assert!(now.len() == 10 && now[0] == "a2" && !now.contains(&"d1".into()));
+    // Своих ушедших нет: уступает самая старая из общих.
+    for (host, gone) in [("e1", "a2"), ("e2", "a3")] {
+        let (agent, reply) = ask_from("10.0.0.5", host).await;
+        pair(reply);
+        live.push(agent);
+        let now = hosts(&s).await;
+        assert!(now.len() == 10 && !now.contains(&gone.into()), "{now:?}");
+    }
+    // Живые не уступают никому.
+    let (_, reply) = ask_from("10.0.0.6", "f1").await;
+    assert_eq!(reject_code(reply), "pair_busy");
+    for agent in &mut live {
+        agent.assert_alive().await;
+    }
+}
+
+#[tokio::test]
+async fn journal_of_requests_is_bounded() {
+    let s = Server::new().await;
+    for _ in 0..70 {
+        let before = pairings(&s).await;
+        let (agent, _) = waiting(&s, &generate_keypair().unwrap(), "pc").await;
+        drop(agent);
+        all_online(&s, 0).await;
+        assert!(before.len() <= 3);
+    }
+    let log = audit(&s).await;
+    assert_eq!(log.iter().filter(|(a, _)| a == "pair.request").count(), 60);
+}
+
+#[tokio::test]
+async fn owner_turns_requests_off() {
+    let s = with_agent().await;
+    let mut events = s.ws("/events").await.unwrap();
+    let switch = |s: &Server, on: bool| {
+        let body = json!({"enabled": on});
+        let (origin, cookie) = (s.origin(), format!("hc_session={}", s.cookie));
+        let addr = s.run.panel_addr;
+        async move {
+            let headers = [("Origin", origin.as_str()), ("Cookie", cookie.as_str())];
+            let path = "/api/v1/installers/pairing";
+            let r = http(addr, "PUT", path, &headers, &body.to_string()).await;
+            assert_eq!(r.status, 200);
+        }
+    };
+    let (gone, key) = (generate_keypair().unwrap(), generate_keypair().unwrap());
+    drop(waiting(&s, &gone, "ушла").await);
+    let (mut agent, _) = waiting(&s, &key, "pc").await;
+    let id = pairings(&s).await[1]["id"].clone();
+    switch(&s, false).await;
+    switch(&s, false).await;
+    event(&mut events, "installer").await;
+    assert_eq!(reject_code(agent.recv().await.unwrap()), "pair_off");
+    agent.assert_closed().await;
+    assert!(pairings(&s).await.is_empty());
+    let r = answer(&s, &id, json!({"decision": "accept"})).await;
+    assert_eq!(r.status, 404);
+    // Запоминается, а файлы «без кода» и строка подключения работают.
+    let s = s.restart(Limits::default()).await;
+    assert_eq!(installers(&s).await["pairing"], false);
+    for key in [&key, &gone] {
+        let mut agent = s.connect(key).await;
+        assert_eq!(reject_code(ask(&mut agent, "pc").await), "pair_off");
+    }
+    let (_, token) = invite(&s, "x").await;
+    let mut agent = s.connect(&key).await;
+    let msg = hello(&mut agent, "pc", Some(&token)).await;
+    assert!(matches!(msg, Control::Welcome(_)));
+    s.machine("строкой").await;
+    // Своя машина с `pair` входит и при выключенном приёме.
+    let mut agent = s.connect(&key).await;
+    assert!(matches!(ask(&mut agent, "pc").await, Control::Welcome(_)));
+
+    switch(&s, true).await;
+    assert_eq!(installers(&s).await["pairing"], true);
+    waiting(&s, &gone, "vm").await;
+    let log = audit(&s).await;
+    let set: Vec<_> = log
+        .iter()
+        .filter(|(a, _)| a == "installer.pairing")
+        .map(|(_, e)| e["detail"]["enabled"].clone())
+        .collect();
+    assert_eq!(set, [json!(true), json!(false)]);
+    let r = s.api("PUT", "/installers/pairing", json!({})).await;
+    assert_eq!(r.status, 400);
+}
+
+#[tokio::test]
+async fn installer_connection_gets_no_tasks() {
+    let s = Server::with(Timing {
+        handshake: Duration::from_millis(1500),
+        ..fast()
+    })
+    .await;
+    add_agent(&s, "0.2.0", LINUX, b"agent").await;
+    add_module(&s, "exec", "1.0.0", true).await;
+    let (_, token) = invite(&s, "x").await;
+    let by_token = json!({"hostname": "pc", "enroll_token": token, "temporary": true});
+    let by_code = json!({"hostname": "vm", "pair": true, "temporary": true});
+    for (i, extra) in [by_token, by_code].into_iter().enumerate() {
+        let key = generate_keypair().unwrap();
+        let mut setup = s.connect(&key).await;
+        let mut msg = setup.hello_with(extra.clone()).await;
+        if let Control::Pair(_) = msg {
+            let id = pairings(&s).await[0]["id"].clone();
+            answer(&s, &id, json!({"decision": "accept"})).await;
+            msg = setup.recv().await.unwrap();
+        }
+        assert!(matches!(msg, Control::Welcome(_)));
+        let m = s.machines().await[i].clone();
+        assert_eq!(
+            (&m["online"], &m["hostname"]),
+            (&json!(false), &extra["hostname"])
+        );
+        assert!(m["last_seen"].as_i64().unwrap() > 1_700_000_000);
+        let id = m["id"].as_i64().unwrap();
+        let queued = json!({"machine": id, "module": "exec", "action": "run", "ttl_s": 600});
+        let queued = s.api("POST", "/tasks", queued).await.body["id"].as_i64();
+        // Общий обход очереди и модулей за это время прошёл несколько раз.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let (tries, count): (i64, i64) = s
+            .db()
+            .query_row("SELECT sum(tries), count(*) FROM setup", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((tries, count), (0, 1));
+        // Настоящий агент входит, пока установщик ещё не ушёл, и получает всё с первой попытки.
+        let mut agent = s.connect(&key).await;
+        agent.hello(None).await;
+        agent.expect_task(queued.unwrap()).await;
+        let (task, ..) = install_task(&mut agent).await;
+        // Установщик поверх работающего агента его не отключает.
+        let mut again = s.connect(&key).await;
+        assert!(matches!(
+            again.hello_with(json!({"temporary": true})).await,
+            Control::Welcome(_)
+        ));
+        agent.assert_alive().await;
+        assert_eq!(s.machines().await[i]["online"], true);
+        agent.done(task, Status::Ok).await;
+        s.wait_state(task, "ok").await;
+        assert_eq!(setup.recv().await, None);
+    }
+    let stored: String = s
+        .db()
+        .query_row("SELECT group_concat(hello) FROM machines", [], |r| r.get(0))
+        .unwrap();
+    assert!(!stored.contains("temporary"));
+
+    // С чужим протоколом обновление установщику не предлагают.
+    add_agent(&s, "0.9.0", LINUX, b"newer").await;
+    let mut old = s.connect(&generate_keypair().unwrap()).await;
+    let extra = json!({"proto_min": 9, "proto_max": 9, "enroll_token": token, "temporary": true});
+    assert!(matches!(old.hello_with(extra).await, Control::Reject(r) if !r.update));
+    old.assert_closed().await;
+    assert_eq!(s.machines().await[2]["update"], Value::Null);
+}
+
+/// Починка: установщик приходит с ключом машины, у которой уже есть модули и обновление.
+#[tokio::test]
+async fn installer_keeps_what_agent_told() {
+    let s = with_agent().await;
+    let (_, key, id) = s.machine("pc").await;
+    let mut agent = s.connect(&key).await;
+    let modules = json!({"modules": [{"name": "exec", "version": "1.0.0"}]});
+    agent.hello_with(modules).await;
+    let offered = json!({"version": "0.3.0", "state": "offered", "at": 5, "loading": true});
+    let change = "UPDATE machines SET last_seen = 5, last_update = ?";
+    s.db().execute(change, [offered.to_string()]).unwrap();
+    let mut setup = s.connect(&key).await;
+    let extra = json!({"temporary": true, "hostname": "new", "agent_version": "0.2.0"});
+    assert!(matches!(setup.hello_with(extra).await, Control::Welcome(_)));
+    let m = s.machines().await[0].clone();
+    assert_eq!((&m["id"], &m["hostname"]), (&json!(id), &json!("new")));
+    assert!(m["last_seen"].as_i64().unwrap() > 5);
+    assert_eq!(m["modules"][0]["name"], "exec");
+    assert_eq!(m["update"]["state"], "offered");
+    // А сам агент обрыв загрузки подтверждает.
+    s.connect(&key).await.hello(None).await;
+    assert_eq!(s.machines().await[0]["update"]["state"], "refused");
 }
 
 #[tokio::test]

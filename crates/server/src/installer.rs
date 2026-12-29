@@ -147,7 +147,7 @@ pub fn accept(c: &Connection, token: &str) -> rusqlite::Result<Option<i64>> {
 
 pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
     let key = app.sign_key;
-    let (targets, invites) = app
+    let (targets, invites, pairing) = app
         .db
         .call(move |c| {
             let targets: Vec<_> = updates::newest(c, key)?
@@ -170,7 +170,7 @@ pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
                     }))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((targets, invites))
+            Ok((targets, invites, pairing(c)?))
         })
         .await?;
     let warning = match &app.node_url {
@@ -180,9 +180,68 @@ pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
     };
     Ok(Json(
         StatusCode::OK,
-        json!({"min_agent": MIN_AGENT, "warning": warning, "targets": targets,
+        json!({"min_agent": MIN_AGENT, "pairing": pairing, "warning": warning, "targets": targets,
                "invites": invites}),
     ))
+}
+
+const PAIRING: &str = "pairing";
+
+/// Принимает ли сервер заявки с кодом.
+pub fn pairing(c: &Connection) -> rusqlite::Result<bool> {
+    let off: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM settings WHERE name = ? AND value = 'off')",
+        [PAIRING],
+        |r| r.get(0),
+    )?;
+    Ok(!off)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Switch {
+    enabled: bool,
+}
+
+pub async fn set_pairing(
+    State(app): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    Parsed(Switch { enabled }): Parsed<Switch>,
+) -> Result<Json, ApiError> {
+    detached(async move {
+        let a = app.clone();
+        let changed = app
+            .db
+            .run(move |conn| {
+                let changed = db::with_tx(conn, |c| {
+                    if pairing(c)? == enabled {
+                        return Ok(false);
+                    }
+                    c.execute(
+                        "INSERT INTO settings (name, value) VALUES (?1, ?2)
+                         ON CONFLICT (name) DO UPDATE SET value = ?2",
+                        [PAIRING, if enabled { "on" } else { "off" }],
+                    )?;
+                    let audit = Audit {
+                        detail: json!({"enabled": enabled}),
+                        ..actor.audit("installer.pairing")
+                    };
+                    db::audit(c, now(), audit)?;
+                    Ok(true)
+                })?;
+                // Ещё в потоке базы: новая заявка между записью и закрытием не проскочит.
+                if !enabled && a.pairings.turn_off() {
+                    a.events.pairing();
+                }
+                Ok(changed)
+            })
+            .await?;
+        if changed {
+            app.events.installer();
+        }
+        Ok(Json(StatusCode::OK, json!({"ok": true})))
+    })
+    .await
 }
 
 /// Повторный отзыв тоже успешен, но в журнал не пишется.

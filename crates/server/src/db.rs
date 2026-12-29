@@ -222,6 +222,12 @@ CREATE TABLE setup (
 ) WITHOUT ROWID;
 CREATE INDEX setup_task ON setup(task_id);
 ",
+    // Каким приглашением подключилась машина. У прежних это есть только в журнале.
+    "
+ALTER TABLE machines ADD COLUMN invite_id INTEGER;
+UPDATE machines SET invite_id = (SELECT json_extract(detail, '$.invite') FROM audit
+  WHERE action = 'machine.enroll' AND machine_id = machines.id LIMIT 1);
+",
 ];
 
 #[derive(Debug)]
@@ -429,15 +435,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(names, "pc5,ноут7");
-        // Прежним машинам сервер сам ничего не ставит.
+        assert!(crate::installer::pairing(&conn).unwrap());
+        // Прежним машинам сервер сам ничего не ставит, и приглашений у них нет.
         let left: i64 = conn
             .query_row(
-                "SELECT (SELECT count(*) FROM setup) + (SELECT count(*) FROM invites)",
+                "SELECT (SELECT count(*) FROM setup) + (SELECT count(*) FROM invites)
+                      + (SELECT count(invite_id) FROM machines)",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn schema_7_learns_invites_from_journal() {
+        let old = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..7] {
+            old.execute_batch(sql).unwrap();
+        }
+        old.execute_batch(
+            "INSERT INTO machines (id, name, public_key, created_at, last_seen, last_ip, hello)
+             VALUES (1, 'a', x'01', 0, 0, '', '{}'), (2, 'b', x'02', 0, 0, '', '{}'),
+                    (3, 'c', x'03', 0, 0, '', '{}');
+             INSERT INTO audit (at, actor, action, machine_id, detail) VALUES
+               (0, 'agent', 'machine.enroll', 1, '{\"name\":\"a\",\"invite\":5}'),
+               (0, 'agent', 'machine.enroll', 2, '{\"name\":\"b\"}');
+             PRAGMA user_version = 7",
+        )
+        .unwrap();
+        let conn = migrate(old).unwrap();
+        let found: Vec<Option<i64>> = conn
+            .prepare("SELECT invite_id FROM machines ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(found, [Some(5), None, None]);
     }
 
     #[test]

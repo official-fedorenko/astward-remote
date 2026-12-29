@@ -88,8 +88,10 @@ async fn upgrade(
                 Some(Stage::Waiting(waiting)) => wait_owner(&app, *waiting).await,
                 None => None,
             };
-            if let Some(ready) = ready {
-                serve(&app, ready).await;
+            match ready {
+                Some(ready) if ready.temporary => part(&app, ready).await,
+                Some(ready) => serve(&app, ready).await,
+                None => {}
             }
         })
 }
@@ -100,6 +102,8 @@ struct Ready {
     machine: i64,
     /// Протокол не подходит: соединение нужно только для этого обновления.
     update: Option<SignedManifest>,
+    /// Установщик: после `welcome` он уйдёт, а задачи получит поставленный агент.
+    temporary: bool,
 }
 
 enum Stage {
@@ -135,11 +139,12 @@ async fn handshake(app: &Shared, mut socket: WebSocket, ip: IpAddr) -> Option<St
     let Ok(Control::Hello(hello)) = Control::parse(json) else {
         return None;
     };
+    let temporary = hello.temporary;
     let entry = admit(app, peer, hello.clone(), ip).await?;
     let waiter = match entry {
         Entry::Wait(waiter) => waiter,
         Entry::Known(admission, update) => {
-            let ready = enter(socket, session, ip, admission, update).await?;
+            let ready = enter(socket, session, ip, admission, update, temporary).await?;
             return Some(Stage::Ready(Box::new(ready)));
         }
     };
@@ -160,6 +165,7 @@ enum Entry {
 
 async fn admit(app: &Shared, peer: [u8; 32], hello: Hello, ip: IpAddr) -> Option<Entry> {
     let a = app.clone();
+    let temporary = hello.temporary;
     let entry = app
         .db
         .call(move |c| {
@@ -170,6 +176,8 @@ async fn admit(app: &Shared, peer: [u8; 32], hello: Hello, ip: IpAddr) -> Option
                         Ok(waiter) => Entry::Wait(waiter),
                         Err(code) => Entry::Known(Admission::Rejected(code), None),
                     },
+                    // Обновляться установщику незачем, соединение закроется с отказом.
+                    known if temporary => Entry::Known(known, None),
                     Admission::Outdated { machine, invited } => Entry::Known(
                         Admission::Outdated { machine, invited },
                         updates::for_machine(c, a.sign_key, machine, at)?,
@@ -203,6 +211,7 @@ async fn enter(
     ip: IpAddr,
     admission: Admission,
     update: Option<SignedManifest>,
+    temporary: bool,
 ) -> Option<Ready> {
     let reject = |code: &str, update| {
         log!("агент с {ip} отклонён: {code}");
@@ -244,7 +253,17 @@ async fn enter(
         session,
         machine,
         update,
+        temporary,
     })
+}
+
+/// Временное соединение: машина «в сети» не появляется, и прежнее её соединение остаётся.
+/// Ждём, пока закроет агент: если закрыть первыми, `welcome` мог бы до него не дойти.
+async fn part(app: &Shared, ready: Ready) {
+    app.events.machine(ready.machine);
+    let mut socket = ready.socket;
+    let gone = async { while let Some(Ok(_)) = socket.recv().await {} };
+    let _ = timeout(app.timing.handshake, gone).await;
 }
 
 /// Машина ждёт владельца. Кроме `ping`, от неё ничего не принимается.
@@ -258,6 +277,7 @@ async fn wait_owner(app: &Shared, w: Waiting) -> Option<Ready> {
         mut waiter,
     } = w;
     let limit = app.timing.handshake;
+    let temporary = hello.temporary;
     let pair = Control::Pair(Pair {
         code: waiter.code.clone(),
         expires_in_s: waiter.left.as_secs_f64().ceil() as u64,
@@ -298,15 +318,19 @@ async fn wait_owner(app: &Shared, w: Waiting) -> Option<Ready> {
     let (admission, update) = match verdict {
         Verdict::Denied => (Admission::Rejected("pair_denied"), None),
         Verdict::Expired => (Admission::Rejected("pair_expired"), None),
+        Verdict::Off => (Admission::Rejected("pair_off"), None),
         // Ключ уже в базе, а после решения его могли и отозвать: обычная проверка.
         Verdict::Accepted => match admit(app, peer, hello, ip).await? {
             Entry::Known(admission, update) => (admission, update),
             Entry::Wait(_) => return None,
         },
     };
-    timeout(limit, enter(socket, session, ip, admission, update))
-        .await
-        .ok()?
+    timeout(
+        limit,
+        enter(socket, session, ip, admission, update, temporary),
+    )
+    .await
+    .ok()?
 }
 
 async fn say(
@@ -352,6 +376,7 @@ async fn serve(app: &Shared, ready: Ready) {
         session,
         machine,
         update,
+        ..
     } = ready;
     let full = update.is_none();
     let (down, down_rx) = mpsc::channel(8);

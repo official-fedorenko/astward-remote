@@ -4,7 +4,7 @@ use crate::{
     api::{detached, parse_id, stored_json, ApiError, IdPath, Json, Parsed},
     auth::Actor,
     db::{self, Audit},
-    enroll, installer, llm, provision, queue, updates,
+    enroll, installer, llm, modules, provision, queue, updates,
     util::{clean, clip, now, valid_label},
     Shared,
 };
@@ -108,7 +108,13 @@ pub fn admit(
         .optional()?;
     let proto = negotiate((hello.proto_min, hello.proto_max), (PROTO_MIN, PROTO_MAX));
     sanitize(&mut hello);
+    // Это о соединении, а не о машине.
     let pair = std::mem::take(&mut hello.pair);
+    let temporary = std::mem::take(&mut hello.temporary);
+    if let (Some((id, _)), true) = (known, temporary) {
+        // Установщик модулей не знает, а у машины они могут стоять и работать.
+        hello.modules = modules::installed(c, id)?;
+    }
     let text = json!(hello).to_string();
     let mut invited = false;
     let machine = match (known, token) {
@@ -119,7 +125,10 @@ pub fn admit(
                 "UPDATE machines SET last_seen = ?, last_ip = ?, needs_update = ?, hello = ? WHERE id = ?",
                 params![at, ip, proto.is_none(), text, id],
             )?;
-            updates::connected(c, id, &hello.agent_version, at)?;
+            // Версия установщика не говорит, чем кончилось обновление агента.
+            if !temporary {
+                updates::connected(c, id, &hello.agent_version, at)?;
+            }
             id
         }
         (None, token) => {
@@ -145,6 +154,10 @@ pub fn admit(
                 (insert(c, &who, &name, at)?, name, None)
             } else if let Some(invite) = installer::accept(c, &token)? {
                 let (id, name) = add(c, &who, &who.hostname, at)?;
+                c.execute(
+                    "UPDATE machines SET invite_id = ? WHERE id = ?",
+                    [invite, id],
+                )?;
                 invited = true;
                 (id, name, Some(invite))
             } else {
@@ -264,7 +277,7 @@ pub async fn list(
             let own = actor.token.map(|t| llm::machines_of(c, t)).transpose()?;
             c.prepare(
                 "SELECT id, name, groups, created_at, last_seen, last_ip, needs_update, hello,
-                        last_update
+                        last_update, invite_id
                  FROM machines WHERE revoked_at IS NULL
                    AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id",
             )?
@@ -282,6 +295,7 @@ pub async fn list(
                     "last_ip": r.get::<_, String>(5)?,
                     "needs_update": r.get::<_, bool>(6)?,
                     "update": updates::shown(r.get(8)?),
+                    "invite": r.get::<_, Option<i64>>(9)?,
                 });
                 let hello = stored_json(&r.get::<_, String>(7)?);
                 for key in [
