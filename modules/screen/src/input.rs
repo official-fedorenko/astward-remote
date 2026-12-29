@@ -27,10 +27,49 @@ pub const MARK: usize = 0x4843;
 const ENTER: u16 = 0x0d;
 const TAB: u16 = 0x09;
 
+/// Что нажато и что отпускали, но отпускание не дошло.
+struct Held<T> {
+    down: Vec<T>,
+    owed: Vec<T>,
+}
+
+impl<T: Copy + PartialEq> Held<T> {
+    fn new() -> Self {
+        let (down, owed) = (Vec::new(), Vec::new());
+        Self { down, owed }
+    }
+
+    fn pressed(&mut self, one: T) {
+        self.forget(one);
+        self.down.push(one);
+    }
+
+    fn released(&mut self, one: T, reached: bool) {
+        self.forget(one);
+        if !reached {
+            self.owed.push(one);
+        }
+    }
+
+    fn forget(&mut self, one: T) {
+        self.down.retain(|d| *d != one);
+        self.owed.retain(|d| *d != one);
+    }
+
+    fn release_all(&mut self, reached: impl FnMut(&T) -> bool) {
+        self.owed.append(&mut self.down);
+        self.release_owed(reached);
+    }
+
+    fn release_owed(&mut self, mut reached: impl FnMut(&T) -> bool) {
+        self.owed.retain(|one| !reached(one));
+    }
+}
+
 /// `Drop` отпускает всё нажатое.
 pub struct Injector {
-    keys: Vec<u16>,
-    buttons: Vec<Button>,
+    keys: Held<u16>,
+    buttons: Held<Button>,
     /// Куда поставлен курсор: `GetCursorPos` сразу после отправки отдаёт прежнее место.
     at: Option<(i32, i32)>,
 }
@@ -38,8 +77,8 @@ pub struct Injector {
 impl Injector {
     pub fn new() -> Self {
         Self {
-            keys: Vec::new(),
-            buttons: Vec::new(),
+            keys: Held::new(),
+            buttons: Held::new(),
             at: None,
         }
     }
@@ -65,14 +104,14 @@ impl Injector {
         if down {
             self.uncover();
         }
-        press(button, down)?;
-        if down {
-            self.buttons.retain(|b| *b != button);
-            self.buttons.push(button);
-        } else if !still_down(button_code(button)) {
-            self.buttons.retain(|b| *b != button);
+        let sent = press(button, down);
+        if !down {
+            let reached = sent.is_ok() && !still_down(button_code(button));
+            self.buttons.released(button, reached);
+        } else if sent.is_ok() {
+            self.buttons.pressed(button);
         }
-        Ok(())
+        sent
     }
 
     /// 120: один щелчок; плюс: вниз и вправо.
@@ -93,14 +132,14 @@ impl Injector {
         if !keys::allowed(vk) {
             return Err(Fail::bad_args("клавишу с таким кодом нажать нельзя"));
         }
-        send(&[key(vk, down)])?;
-        if down {
-            self.keys.retain(|k| *k != vk);
-            self.keys.push(vk);
-        } else if !still_down(vk) {
-            self.keys.retain(|k| *k != vk);
+        let sent = send(&[key(vk, down)]);
+        if !down {
+            let reached = sent.is_ok() && !still_down(vk);
+            self.keys.released(vk, reached);
+        } else if sent.is_ok() {
+            self.keys.pressed(vk);
         }
-        Ok(())
+        sent
     }
 
     /// `\n` нажимает Enter, `\t` — Tab, прочие управляющие знаки: `bad_args`.
@@ -134,13 +173,25 @@ impl Injector {
         }
     }
 
-    /// Что отпустить не вышло (впереди UAC или окно администратора), остаётся до следующего
-    /// раза: звать можно повторно.
+    /// Что отпустить не вышло (впереди UAC или окно администратора), помнит `release_owed`.
     pub fn release_all(&mut self) {
-        self.buttons
-            .retain(|b| press(*b, false).is_err() || still_down(button_code(*b)));
-        self.keys
-            .retain(|k| send(&[key(*k, false)]).is_err() || still_down(*k));
+        let up = |b: &Button| press(*b, false).is_ok() && !still_down(button_code(*b));
+        self.buttons.release_all(up);
+        let up = |k: &u16| send(&[key(*k, false)]).is_ok() && !still_down(*k);
+        self.keys.release_all(up);
+    }
+
+    /// Повторяет только отпускания, которые не дошли: то, что держат сейчас, не трогает.
+    pub fn release_owed(&mut self) {
+        // Если впереди обычное окно, отпускание дошло. На состояние клавиши не смотрим: её
+        // может держать сам хозяин, и отпускать за него без конца нельзя.
+        let free = || !desktop::elevated_window();
+        if free() {
+            self.buttons
+                .release_owed(|b| press(*b, false).is_ok() && free());
+            self.keys
+                .release_owed(|k| send(&[key(*k, false)]).is_ok() && free());
+        }
     }
 }
 
@@ -256,4 +307,42 @@ fn send(all: &[INPUT]) -> Result<(), Fail> {
         Desktop::Secure => Fail::new("secure_desktop", "открыт запрос прав администратора"),
         Desktop::Normal => Fail::internal("система не приняла ввод"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_lost_releases_are_repeated() {
+        let mut held = Held::new();
+        let tried = |held: &mut Held<u16>, reached: bool| {
+            let mut all = Vec::new();
+            held.release_owed(|k| {
+                all.push(*k);
+                reached
+            });
+            all
+        };
+        held.pressed(1);
+        held.pressed(2);
+        held.pressed(3);
+        // Единицу держат, двойка отпущена, отпускание тройки пропало.
+        held.released(2, true);
+        held.released(3, false);
+        assert_eq!(tried(&mut held, false), [3]);
+        assert_eq!(tried(&mut held, true), [3]);
+        assert!(tried(&mut held, true).is_empty());
+        assert_eq!(held.down, [1]);
+        // Нажали снова: прежнее отпускание больше не нужно.
+        held.released(1, false);
+        held.pressed(1);
+        assert!(tried(&mut held, true).is_empty());
+        // Отпустить всё не вышло: повторяется всё, один раз.
+        held.pressed(4);
+        held.release_all(|_| false);
+        assert!(held.down.is_empty());
+        assert_eq!(tried(&mut held, true), [1, 4]);
+        assert!(tried(&mut held, true).is_empty());
+    }
 }

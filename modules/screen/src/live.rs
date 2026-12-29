@@ -286,7 +286,7 @@ impl Reader<'_> {
                 .take()
                 .unwrap_or_else(|| Fail::internal("захват закончился")));
         }
-        let again = reachable_again((s.desk, s.elevated), (desk, elevated));
+        let moved = s.desk != desk;
         if (s.desk, s.elevated) != (desk, elevated) {
             (s.desk, s.elevated) = (desk, elevated);
             self.shared.changed.notify_all();
@@ -300,8 +300,11 @@ impl Reader<'_> {
         }
         let place = (s.viewer != 0).then_some(s.selected.rect);
         drop(s);
-        if again {
+        if moved {
             self.injector.release_all();
+        } else if desk == Desktop::Normal {
+            // Окно администратора могло появиться и уйти между проверками.
+            self.injector.release_owed();
         }
         self.mark(place)
     }
@@ -434,11 +437,6 @@ fn squeeze(image: &Image, area: Rect, quality: u8) -> Result<Vec<u8>, Fail> {
         }
     }
     Err(Fail::internal("плитка больше 2 МиБ"))
-}
-
-/// Стол или окно, куда ввод не доходил, сменились: отпускание могло пропасть, и его повторяют.
-fn reachable_again(old: (Desktop, bool), new: (Desktop, bool)) -> bool {
-    old.0 != new.0 || old.1 && !new.1
 }
 
 enum Source {
@@ -838,17 +836,6 @@ impl<'a> Writer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn letting_go() {
-        use Desktop::{Normal, Secure};
-        assert!(reachable_again((Normal, true), (Normal, false)));
-        assert!(reachable_again((Normal, false), (Secure, false)));
-        assert!(reachable_again((Secure, false), (Normal, true)));
-        assert!(!reachable_again((Normal, false), (Normal, true)));
-        assert!(!reachable_again((Normal, true), (Normal, true)));
-        assert!(!reachable_again((Normal, false), (Normal, false)));
-    }
 
     /// Шаги до первого кадра с DXGI; `false`: не дождались.
     fn dxgi_works(w: &mut Writer) -> bool {
