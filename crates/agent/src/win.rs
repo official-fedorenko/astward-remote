@@ -15,10 +15,11 @@ use std::{
 use windows_sys::{
     core::PWSTR,
     Win32::{
-        Foundation::{LocalFree, WAIT_TIMEOUT},
+        Foundation::{LocalFree, LUID, WAIT_TIMEOUT},
         Security::{
-            Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, PSID,
-            TOKEN_QUERY, TOKEN_USER,
+            AdjustTokenPrivileges, Authorization::ConvertSidToStringSidW, GetTokenInformation,
+            TokenUser, LUID_AND_ATTRIBUTES, PSID, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+            TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
         },
         Storage::FileSystem::{
             GetFileType, GetFinalPathNameByHandleW, FILE_TYPE_DISK, FILE_TYPE_PIPE,
@@ -209,6 +210,64 @@ pub fn profile_dir(sid: &str) -> Option<PathBuf> {
     (e == 0 && end > 0).then(|| OsString::from_wide(&buf[..end]).into())
 }
 
+/// Право открыть процесс другого пользователя. У администратора оно есть, но выключено.
+struct Debug(OwnedHandle, TOKEN_PRIVILEGES);
+
+impl Debug {
+    fn enable() -> Option<Self> {
+        const SE_DEBUG: LUID = LUID {
+            LowPart: 20,
+            HighPart: 0,
+        };
+        let token = own_token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY).ok()?;
+        let new = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: SE_DEBUG,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let mut old = TOKEN_PRIVILEGES::default();
+        let (size, mut got) = (size_of_val(&old) as u32, 0);
+        // SAFETY: прежнее состояние одного права помещается в `old`.
+        let ok = unsafe {
+            AdjustTokenPrivileges(token.as_raw_handle(), 0, &new, size, &mut old, &mut got)
+        };
+        (ok != 0).then_some(Self(token, old))
+    }
+}
+
+impl Drop for Debug {
+    fn drop(&mut self) {
+        use std::ptr::null_mut;
+        // SAFETY: токен наш, состояние получено от Windows. Если права не было, оно пустое.
+        unsafe {
+            AdjustTokenPrivileges(
+                self.0.as_raw_handle(),
+                0,
+                &self.1,
+                0,
+                null_mut(),
+                null_mut(),
+            )
+        };
+    }
+}
+
+/// Лежит ли программа в каталоге. `dir` полный, в нижнем регистре, с чертой на конце.
+/// Windows отдаёт путь таким, каким программу запустили, в том числе коротким (`LONGDI~1`).
+fn is_inside(path: &str, dir: &str) -> bool {
+    let plain = |p: &str| p.strip_prefix(r"\\?\").unwrap_or(p).to_lowercase();
+    let path = plain(path);
+    if path.starts_with(dir) {
+        return true;
+    }
+    // Полный путь спрашивается у диска, поэтому чужие диски не трогаются.
+    path.contains('~')
+        && path.get(..3) == dir.get(..3)
+        && std::fs::canonicalize(&path).is_ok_and(|p| plain(&p.to_string_lossy()).starts_with(dir))
+}
+
 /// Завершает программы, запущенные из этого каталога. Чьи они, решает полный путь файла, а не
 /// имя. Описатель один на проверку и завершение, поэтому номер процесса смениться не может.
 pub fn stop_inside(dir: &Path) {
@@ -223,6 +282,7 @@ pub fn stop_inside(dir: &Path) {
     if unsafe { K32EnumProcesses(pids.as_mut_ptr(), size_of_val(&pids) as u32, &mut size) } == 0 {
         return;
     }
+    let _debug = Debug::enable();
     let me = std::process::id();
     for &pid in &pids[..size as usize / size_of::<u32>()] {
         const ACCESS: u32 =
@@ -243,8 +303,8 @@ pub fn stop_inside(dir: &Path) {
             if QueryFullProcessImageNameW(raw, 0, buf.as_mut_ptr(), &mut len) == 0 {
                 continue;
             }
-            let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
-            if path.starts_with(&dir) && TerminateProcess(raw, 1) != 0 {
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            if is_inside(&path, &dir) && TerminateProcess(raw, 1) != 0 {
                 WaitForSingleObject(raw, 1000);
             }
         }
@@ -340,6 +400,53 @@ pub fn my_sid() -> io::Result<String> {
 mod tests {
     use super::*;
     use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+    #[test]
+    fn processes_are_stopped_by_their_full_path() {
+        use std::process::{Command, Stdio};
+        let root = std::env::temp_dir().join(format!("homectl-stop-{}", std::process::id()));
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let ping = ping.join(r"System32\ping.exe");
+        let run = |exe: &Path| {
+            let mut c = Command::new(exe);
+            c.args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null());
+            c.spawn().unwrap()
+        };
+        let copy = |dir: &str| {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("long program name.exe");
+            std::fs::copy(&ping, &exe).unwrap();
+            exe
+        };
+        let ours = copy("Long Directory Name");
+        let near = copy("Long Directory Name 2");
+        let short = |path: &Path| {
+            let mut buf = [0u16; 1024];
+            // SAFETY: длина буфера передана.
+            let n = unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+                    wide(path).as_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                )
+            };
+            PathBuf::from(OsString::from_wide(&buf[..n as usize]))
+        };
+        // На диске без коротких имён это тот же длинный путь.
+        println!("{}", short(&ours).display());
+        let mut inside = [run(&ours), run(&short(&ours))];
+        let mut outside = [run(&near), run(&short(&near))];
+        stop_inside(ours.parent().unwrap());
+        let inside_alive = inside.each_mut().map(|c| c.try_wait().unwrap().is_none());
+        let outside_alive = outside.each_mut().map(|c| c.try_wait().unwrap().is_none());
+        for c in inside.iter_mut().chain(&mut outside) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = crate::setup::retry(|| std::fs::remove_dir_all(&root));
+        assert_eq!((inside_alive, outside_alive), ([false; 2], [true; 2]));
+    }
 
     #[test]
     fn profile_comes_from_the_registry() {

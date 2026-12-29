@@ -388,9 +388,8 @@ impl TempDir {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         // Номер процесса повторяется, а каталоги прерванных прогонов остаются.
-        let mut id = [0; 4];
-        getrandom::fill(&mut id).unwrap();
-        let id = u32::from_le_bytes(id);
+        // Случайность из std: этот файл подключают и тесты модулей.
+        let id = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), n) as u32;
         let name = format!("homectl-test-{}-{n}-{id:08x}", std::process::id());
         let dir = std::env::temp_dir().join(name);
         assert!(!dir.exists(), "{dir:?} уже есть");

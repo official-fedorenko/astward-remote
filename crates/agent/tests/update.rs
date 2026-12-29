@@ -671,6 +671,32 @@ fn uninstall_is_called_off_while_modules_are_held() {
     h.until("удаление", || !h.place.program.exists());
 }
 
+/// То же сразу после принятого обновления: дальше работает уже новая программа.
+#[cfg(windows)]
+#[test]
+fn called_off_uninstall_after_update_starts_the_new_program_once() {
+    let tail = json!({"release": 300, "probation": 100});
+    let bytes = new_version(tail.clone());
+    let h = Host::staged(tail, &bytes, 0);
+    let mut p = h.welcome(NEW);
+    p.task(7, "test", "echo", Value::Null, None);
+    h.until_on(&mut p, "замена", || h.journal().trial.is_none());
+    let file = h.place.program.join("modules").join("test");
+    let held = fs::File::open(file.join("manifest.json")).unwrap();
+    // Первая отмена сменяет процесс, вторая уже нет: по кругу программа не перезапускается.
+    for id in [9, 10] {
+        p.start(id, "core", "uninstall", Value::Null, Some(60_000));
+        while p.try_recv().is_some() {}
+        p = h.welcome(NEW);
+        p.assert_silent(Duration::from_secs(2));
+        assert_eq!(h.journal().fresh.map_or(0, |f| f.starts), 0);
+    }
+    drop(held);
+    p.start(11, "core", "uninstall", Value::Null, Some(60_000));
+    while p.try_recv().is_some() {}
+    h.until("удаление", || !h.place.program.exists());
+}
+
 // --- Протокол не подошёл ---
 
 #[test]

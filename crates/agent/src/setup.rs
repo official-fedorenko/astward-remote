@@ -397,8 +397,8 @@ pub fn uninstall(place: &Place) -> io::Result<()> {
     if place.data.is_dir() {
         drop(wait_lock(&data)?);
     }
-    if let Err(e) = release_modules(place) {
-        // Автозапуск ещё на месте: пусть агент работает, как работал.
+    if let Err(e) = begin_removal(place) {
+        // Пусть агент работает, как работал.
         let _ = service::start(place);
         return Err(e);
     }
@@ -419,6 +419,30 @@ fn old_modules(place: &Place) -> PathBuf {
     place.program.join("modules.old")
 }
 
+/// После ошибки всё остаётся на месте: и модули, и автозапуск.
+fn begin_removal(place: &Place) -> io::Result<()> {
+    release_modules(place)?;
+    disable_or_restore(place, service::disable).inspect_err(|_| {
+        // Отключиться он мог наполовину.
+        let _ = service::enable(place);
+    })
+}
+
+fn disable_or_restore(
+    place: &Place,
+    disable: impl FnOnce(&Place) -> io::Result<()>,
+) -> io::Result<()> {
+    let Err(e) = disable(place) else {
+        return Ok(());
+    };
+    let back = retry(|| fs::rename(old_modules(place), place.program.join("modules")));
+    if let Err(e) = gone(back) {
+        log!("каталог модулей не вернулся на место: {e}");
+    }
+    let text = format!("автозапуск не отключён, ничего не удалено: {e}");
+    Err(io::Error::new(e.kind(), text))
+}
+
 /// Первый шаг удаления и единственный, которому может помешать чужая программа. Каталог
 /// переименовывается целиком или остаётся нетронутым, поэтому при неудаче агент работает дальше.
 fn release_modules(place: &Place) -> io::Result<()> {
@@ -436,10 +460,10 @@ fn release_modules(place: &Place) -> io::Result<()> {
     })
 }
 
-/// Агент уже остановлен (или это он сам и есть, в самом конце работы), модули отпущены.
+/// Агент уже остановлен (или это он сам и есть, в самом конце работы), модули отпущены,
+/// автозапуск отключён.
 /// Отсюда назад пути нет: неудача одного шага не отменяет остальных.
 fn remove(place: &Place) -> io::Result<()> {
-    service::disable(place)?;
     let mut failed = None;
     let mut step = |path: &Path, r: io::Result<()>| {
         if let Err(e) = gone(r) {
@@ -500,9 +524,14 @@ pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<End> {
             }
         }
         if uninstall {
-            match release_modules(place) {
+            match begin_removal(place) {
                 Ok(()) => break,
-                Err(e) => log!("удаление отменено: {e}"),
+                // Файл программы мог уже смениться, а этот процесс прежний. По кругу это не
+                // пойдёт: испытание закончено или считает запуски, а команда уже выполнена.
+                Err(e) => {
+                    log!("удаление отменено: {e}");
+                    return Ok(End::Restart);
+                }
             }
         }
         let mut agent = Agent::with_stopper(data.clone(), stopper.clone())?;
@@ -515,7 +544,7 @@ pub fn work(place: &Place, ready: impl FnOnce(Stopper)) -> io::Result<End> {
                 update::stopped_normally(&data);
                 return Ok(End::Stopped);
             }
-            Exit::Uninstall => match release_modules(place) {
+            Exit::Uninstall => match begin_removal(place) {
                 Ok(()) => break,
                 Err(e) => log!("удаление отменено: {e}"),
             },
@@ -596,5 +625,33 @@ fn exists(dir: &Path) -> io::Result<bool> {
         Ok(m) => Ok(m.is_dir()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modules_return_if_autostart_stays() {
+        let name = format!("homectl-undo-{}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        let place = Place {
+            service: false,
+            name,
+            bin: "node".into(),
+            program: dir.clone(),
+            data: dir.clone(),
+        };
+        let file = dir.join("modules").join("m").join("manifest.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "x").unwrap();
+        release_modules(&place).unwrap();
+        assert!(!file.exists());
+        let e = disable_or_restore(&place, |_| Err(io::Error::other("нельзя"))).unwrap_err();
+        assert!(e.to_string().contains("нельзя"), "{e}");
+        let (is_back, has_old) = (file.exists(), old_modules(&place).exists());
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(is_back && !has_old);
     }
 }
