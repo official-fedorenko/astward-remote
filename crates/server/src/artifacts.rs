@@ -73,7 +73,12 @@ pub async fn begin(app: &App, task: u64, data: Value) -> Result<Receiving, Fail>
                 [task as i64],
                 |r| r.get(0),
             )?;
-            if count >= MAX_PER_TASK || quota_left(c, "artifacts", limits)? < size {
+            let llm = c.query_row(
+                "SELECT token_id IS NOT NULL FROM tasks WHERE id = ?",
+                [task as i64],
+                |r| r.get(0),
+            )?;
+            if count >= MAX_PER_TASK || quota_left(c, "artifacts", limits, llm)? < size {
                 return Ok(Err(QUOTA));
             }
             let new = c.execute(

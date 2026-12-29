@@ -197,6 +197,11 @@ CREATE TABLE usage (
 ",
     // Последнее обновление агента: JSON `updates::Last`.
     "ALTER TABLE machines ADD COLUMN last_update TEXT",
+    // История обрезается по времени окончания.
+    "
+DROP INDEX tasks_history;
+CREATE INDEX tasks_history ON tasks(token_id, finished_at, id, bytes);
+",
 ];
 
 #[derive(Debug)]

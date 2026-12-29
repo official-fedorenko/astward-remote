@@ -576,7 +576,7 @@ fn record(
         }
     }
     if let Some(input) = &spec.input {
-        if quota_left(c, "inputs", limits)? < input.size {
+        if quota_left(c, "inputs", limits, who.token.is_some())? < input.size {
             return Ok(Err(ApiError::new(
                 StatusCode::INSUFFICIENT_STORAGE,
                 "quota",
@@ -907,7 +907,7 @@ fn store(
     }
     if let Some(token) = token {
         llm::spend(c, token, 0, more, at)?;
-        llm::trim_history(c, token)?;
+        llm::trim_history(c, token, at)?;
     }
     db::audit(
         c,
@@ -948,7 +948,7 @@ pub fn purge(c: &Connection, at: i64) -> rusqlite::Result<()> {
         [at - REPEAT_S],
     )?;
     llm::forget_usage(c, at)?;
-    Ok(())
+    llm::trim_all(c, at)
 }
 
 /// Чужая задача для токена не существует.

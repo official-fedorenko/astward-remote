@@ -463,22 +463,28 @@ impl Link<'_> {
             return Err("неверный id передачи");
         }
         let sha256 = m.sha256;
-        let size = if self.transfers.len() < MAX_TRANSFERS && valid_sha256(&sha256) {
+        let machine = self.machine;
+        let found = if self.transfers.len() < MAX_TRANSFERS && valid_sha256(&sha256) {
             let wanted = sha256.clone();
-            let found = self
-                .app
-                .db
-                .call(move |c| modules::package_size(c, &wanted))
-                .await;
-            found.ok().flatten()
+            let found = self.app.db.call(move |c| {
+                let Some(size) = modules::package_size(c, &wanted)? else {
+                    return Ok(None);
+                };
+                Ok(Some((size, updates::loading(c, machine, &wanted, now())?)))
+            });
+            found.await.ok().flatten()
         } else {
             None
         };
-        let Some(size) = size else {
+        let Some((size, update)) = found else {
             return self.send(&Control::UpdateEnd(Id { id }));
         };
+        if update == Some(true) {
+            self.app.events.machine(machine);
+        }
         let window = Arc::new(Window::default());
         self.transfers.insert(id, window.clone());
+        let app = self.app.clone();
         let (down, path) = (self.down.clone(), self.app.storage.package(&sha256));
         tokio::spawn(async move {
             let job = Feed {
@@ -489,8 +495,13 @@ impl Link<'_> {
                 size,
                 idle: TRANSFER_IDLE,
             };
-            if let Err(e) = feed(job, &window, &down).await {
-                log!("передача бинарника прервана: {e}");
+            match feed(job, &window, &down).await {
+                // До `update_end`: после него агент вправе сразу переподключиться.
+                Ok(()) if update.is_some() => {
+                    let _ = app.db.call(move |c| updates::loaded(c, machine)).await;
+                }
+                Ok(()) => {}
+                Err(e) => log!("передача бинарника прервана: {e}"),
             }
             window.close();
             let _ = down

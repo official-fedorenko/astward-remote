@@ -801,40 +801,134 @@ async fn history_of_token_is_bounded() {
     agent.expect_task(owners).await;
     agent.done(owners, Status::Ok).await;
     s.wait_state(owners, "ok").await;
+    // Ещё идёт; долгая; четыре коротких.
     let mut ids = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..6 {
         let task = id(&s.llm(&key, "POST", "/tasks", run(m, "x")).await);
         agent.expect_task(task).await;
         ids.push(task);
     }
-    // Первая ещё идёт, вторая и третья закончены.
-    for task in &ids[1..3] {
-        agent.done(*task, Status::Ok).await;
-        s.wait_state(*task, "ok").await;
-    }
     let db = s.db();
+    let left = || -> Vec<i64> {
+        db.prepare("SELECT id FROM tasks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
     db.execute("UPDATE tasks SET bytes = 100 << 20", [])
         .unwrap();
     db.execute("UPDATE tasks SET bytes = 900 << 20 WHERE id = ?", [owners])
         .unwrap();
-    agent.done(ids[3], Status::Ok).await;
-    s.wait_state(ids[3], "ok").await;
-    let left: Vec<i64> = db
-        .prepare("SELECT id FROM tasks ORDER BY id")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(left, [owners, ids[0], ids[2], ids[3]]);
-    let kept: i64 = db
+    // Закончены раньше последней, но в другом порядке: старше всех ids[4].
+    for (i, ago) in [(2, 7200), (3, 7100), (4, 7300), (5, 600)] {
+        agent.done(ids[i], Status::Ok).await;
+        s.wait_state(ids[i], "ok").await;
+        db.execute(
+            "UPDATE tasks SET finished_at = finished_at - ? WHERE id = ?",
+            [ago, ids[i]],
+        )
+        .unwrap();
+    }
+    let all: Vec<i64> = [owners].iter().chain(&ids).copied().collect();
+    let without = |gone: &[usize]| -> Vec<i64> {
+        let gone: Vec<i64> = gone.iter().map(|i| ids[*i]).collect();
+        all.iter().copied().filter(|i| !gone.contains(i)).collect()
+    };
+    assert_eq!(left(), without(&[2, 4]), "предел перешли раньше");
+
+    // У долгой номер меньше, но закончилась она последней.
+    agent.done(ids[1], Status::Ok).await;
+    s.wait_state(ids[1], "ok").await;
+    assert_eq!(left(), without(&[2, 3, 4]));
+
+    // Свежее не удаляется, даже если не помещается; через час его уберёт общая уборка.
+    db.execute("UPDATE tasks SET bytes = 200 << 20 WHERE id = ?", [ids[1]])
+        .unwrap();
+    let last = id(&s.llm(&key, "POST", "/tasks", run(m, "x")).await);
+    agent.expect_task(last).await;
+    agent.done(last, Status::Ok).await;
+    s.wait_state(last, "ok").await;
+    assert_eq!(left().len(), without(&[2, 3, 4]).len() + 1);
+    db.execute("UPDATE tasks SET finished_at = finished_at - 3000", [])
+        .unwrap();
+    // Без незаконченных: их потеря при запуске тоже обрезала бы историю.
+    db.execute(
+        "UPDATE tasks SET state = 'ok', finished_at = CAST(strftime('%s') AS INTEGER)
+         WHERE finished_at IS NULL",
+        [],
+    )
+    .unwrap();
+    let s = s.restart(Default::default()).await;
+    for _ in 0..200 {
+        if left().len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // ids[5] закончена час назад.
+    assert_eq!(left(), [owners, ids[0], ids[1], last]);
+    let kept: i64 = s
+        .db()
         .query_row(
             "SELECT count(*) FROM audit WHERE task_id = ?",
-            [ids[1]],
+            [ids[2]],
             |r| r.get(0),
         )
         .unwrap();
     assert!(kept >= 3, "журнал остаётся");
+}
+
+#[tokio::test]
+async fn tokens_take_half_of_file_space() {
+    let limits = homectl_server::Limits {
+        file: 1000,
+        total: 2000,
+        ..Default::default()
+    };
+    let s = Server::limited(quick(), limits).await.signed_in().await;
+    let (mut agent, m) = with_files(&s, true).await;
+    let (_, first) = s.new_token(&[m], &["*"]).await;
+    let (t, second) = s.new_token(&[m], &["*"]).await;
+    let write = |size: u64| {
+        json!({"machine": m, "module": "files", "action": "write",
+               "args": {"path": "/x"}, "input": {"size": size}})
+    };
+    let r = s.llm(&first, "POST", "/tasks", write(600)).await;
+    assert_eq!(state(&r), (201, "awaiting_input"));
+    let r = s.llm(&second, "POST", "/tasks", write(401)).await;
+    assert_eq!(code(&r), (507, "quota"), "половина на всех");
+    let r = s.llm(&second, "POST", "/tasks", write(400)).await;
+    assert_eq!(state(&r), (201, "awaiting_input"));
+    // Второй половины токены не касаются, а владелец может занять всё свободное.
+    let r = s.api("POST", "/tasks", write(1000)).await;
+    assert_eq!(state(&r), (201, "awaiting_input"));
+
+    s.mode(t, m, json!({"mode": "full"})).await;
+    let declare = |id: i64, name: &str, size: u64| {
+        json!({"t": "event", "id": id, "name": "artifact",
+               "data": {"name": name, "size": size, "stream": 3}})
+    };
+    let llm = id(&s.llm(&second, "POST", "/tasks", run(m, "x")).await);
+    agent.expect_task(llm).await;
+    let owners = s.run_task(m).await;
+    agent.expect_task(owners).await;
+    let taken = || -> i64 {
+        let sql = "SELECT coalesce(sum(size), 0) FROM artifacts";
+        s.db().query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    agent.json(declare(llm, "a", 1000)).await;
+    agent.assert_alive().await;
+    assert_eq!(taken(), 1000);
+    let more = id(&s.llm(&second, "POST", "/tasks", run(m, "x")).await);
+    agent.expect_task(more).await;
+    agent.json(declare(more, "b", 1)).await;
+    agent.assert_alive().await;
+    assert_eq!(taken(), 1000);
+    agent.json(declare(owners, "c", 1000)).await;
+    agent.assert_alive().await;
+    assert_eq!(taken(), 2000);
 }
 
 #[tokio::test]

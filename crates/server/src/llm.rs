@@ -36,6 +36,7 @@ const DAY_TASKS: i64 = 3000;
 const DAY_BYTES: i64 = 512 << 20;
 /// История задач: сверх этого старые удаляются раньше срока.
 const HISTORY: i64 = 256 << 20;
+const FRESH_S: i64 = 3600;
 const DAY_S: i64 = 24 * 3600;
 
 // Хватает на загрузку файла в 2 ГиБ кусками по 4 МиБ через гигабитную сеть.
@@ -171,8 +172,9 @@ pub fn forget_usage(c: &Connection, at: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Удаляет самые старые законченные задачи токена, если история не помещается в предел.
-pub fn trim_history(c: &Connection, token: i64) -> rusqlite::Result<()> {
+/// Удаляет давно законченные задачи токена, если история не помещается в предел. Свежий итог
+/// остаётся в любом случае: его ещё не успели прочитать.
+pub fn trim_history(c: &Connection, token: i64, at: i64) -> rusqlite::Result<()> {
     let total: i64 = c.query_row(
         "SELECT coalesce(sum(bytes), 0) FROM tasks WHERE token_id = ?",
         [token],
@@ -180,15 +182,26 @@ pub fn trim_history(c: &Connection, token: i64) -> rusqlite::Result<()> {
     )?;
     if total > HISTORY {
         c.execute(
-            &format!(
-                "DELETE FROM tasks WHERE state IN {} AND id IN
-                   (SELECT id FROM (SELECT id, sum(bytes) OVER (ORDER BY id DESC) AS total
-                                    FROM tasks WHERE token_id = ?)
-                    WHERE total > ?)",
-                crate::tasks::FINAL
-            ),
-            [token, HISTORY],
+            "DELETE FROM tasks WHERE id IN
+               (SELECT id FROM (SELECT id, finished_at,
+                                       sum(bytes) OVER (ORDER BY finished_at DESC, id DESC
+                                                        ROWS UNBOUNDED PRECEDING) AS total
+                                FROM tasks WHERE token_id = ? AND finished_at IS NOT NULL)
+                WHERE total > ? AND finished_at <= ?)",
+            [token, HISTORY, at - FRESH_S],
         )?;
+    }
+    Ok(())
+}
+
+/// Раз в час: то, что при окончании было свежим, больше некому удалить, если токен молчит.
+pub fn trim_all(c: &Connection, at: i64) -> rusqlite::Result<()> {
+    let tokens: Vec<i64> = c
+        .prepare("SELECT DISTINCT token_id FROM tasks WHERE token_id IS NOT NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for token in tokens {
+        trim_history(c, token, at)?;
     }
     Ok(())
 }

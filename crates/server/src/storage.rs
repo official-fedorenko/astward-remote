@@ -179,11 +179,21 @@ pub fn valid_sha256(s: &str) -> bool {
 }
 
 /// Сколько ещё можно занять под `inputs` или `artifacts`: считаются объявленные размеры.
-pub fn quota_left(c: &Connection, table: &str, limits: Limits) -> rusqlite::Result<u64> {
-    let used: i64 = c.query_row(
-        &format!("SELECT coalesce(sum(size), 0) FROM {table}"),
+/// `llm`: для задачи токена. Всем токенам вместе достаётся не больше половины: место занимает
+/// уже объявленный размер, и без этого они закрыли бы владельцу загрузку и скачивание.
+pub fn quota_left(c: &Connection, table: &str, limits: Limits, llm: bool) -> rusqlite::Result<u64> {
+    let (used, of_llm): (i64, i64) = c.query_row(
+        &format!(
+            "SELECT coalesce(sum(size), 0), coalesce(sum(iif(token_id IS NULL, 0, size)), 0)
+             FROM {table} JOIN tasks ON tasks.id = task_id"
+        ),
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(limits.total.saturating_sub(used as u64))
+    let left = limits.total.saturating_sub(used as u64);
+    Ok(if llm {
+        left.min((limits.total / 2).saturating_sub(of_llm as u64))
+    } else {
+        left
+    })
 }

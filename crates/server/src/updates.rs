@@ -190,7 +190,8 @@ const REASONS: [&str; 9] = [
     "replace",
     "not_available",
 ];
-/// Итогов одного предложения. Машина могла бы чередовать их без конца, а журнал вечный.
+/// Записей в журнале на одно предложение. Машина могла бы чередовать итоги без конца, а журнал
+/// вечный.
 const MAX_RESULTS: u32 = 8;
 
 /// Последнее обновление машины.
@@ -202,6 +203,9 @@ struct Last {
     at: i64,
     #[serde(default)]
     results: u32,
+    /// Машина начала загрузку и ещё не получила всё.
+    #[serde(default)]
+    loading: bool,
 }
 
 /// Поле `update` в списке машин.
@@ -230,24 +234,18 @@ fn save(c: &Connection, machine: i64, last: &Last) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn offered(
-    c: &Connection,
-    machine: i64,
-    version: String,
-    results: u32,
-    at: i64,
-) -> rusqlite::Result<()> {
+fn offered(c: &Connection, machine: i64, version: String, at: i64) -> rusqlite::Result<()> {
     let new = Last {
         version,
         state: "offered".into(),
         reason: None,
         at,
-        results,
+        results: 0,
+        loading: false,
     };
     save(c, machine, &new)
 }
 
-/// `false`: сообщение ничего не меняет.
 fn finish(
     c: &Connection,
     machine: i64,
@@ -255,15 +253,17 @@ fn finish(
     state: &str,
     reason: Option<&str>,
     at: i64,
-) -> rusqlite::Result<bool> {
-    if last.results >= MAX_RESULTS {
-        return Ok(false);
-    }
-    last.results += 1;
+) -> rusqlite::Result<()> {
+    let noted = last.results < MAX_RESULTS;
+    last.results = last.results.saturating_add(1);
+    last.loading = false;
     last.state = state.into();
     last.reason = reason.map(str::to_owned);
     last.at = at;
     save(c, machine, &last)?;
+    if !noted {
+        return Ok(());
+    }
     let audit = Audit {
         actor: "agent",
         action: "machine.update_result",
@@ -271,14 +271,65 @@ fn finish(
         detail: json!({"version": last.version, "state": state, "reason": reason}),
         ..Default::default()
     };
-    db::audit(c, at, audit)?;
-    Ok(true)
+    db::audit(c, at, audit)
 }
 
-/// Машина подключилась с этой версией агента.
+/// Машина подключилась с этой версией агента. Сообщение о неудаче могло пропасть вместе со
+/// связью, поэтому часть итогов видна только отсюда.
 pub fn connected(c: &Connection, machine: i64, version: &str, at: i64) -> rusqlite::Result<()> {
-    if let Some(last) = last(c, machine)?.filter(|u| u.version == version && u.state != "done") {
-        finish(c, machine, last, "done", None, at)?;
+    let Some(last) = last(c, machine)? else {
+        return Ok(());
+    };
+    let older = match (version.parse::<Version>(), last.version.parse()) {
+        (Ok(now), Ok(offered)) => now < offered,
+        _ => version != last.version,
+    };
+    match last.state.as_str() {
+        "done" if older => finish(c, machine, last, "failed", None, at),
+        "done" => Ok(()),
+        _ if version == last.version => finish(c, machine, last, "done", None, at),
+        // Начатая загрузка обрыв не переживает. Прежняя версия без неё ничего не значит: агент
+        // мог загрузить всё и ждать конца задач или следующего испытания.
+        "offered" if last.loading => finish(c, machine, last, "refused", Some("download"), at),
+        _ => Ok(()),
+    }
+}
+
+/// Машина запросила файл. Если это предложенная сборка, загрузка началась, даже если прошлая
+/// попытка не удалась. `None`: сборка другая, иначе сменилось ли состояние.
+pub fn loading(
+    c: &Connection,
+    machine: i64,
+    sha256: &str,
+    at: i64,
+) -> rusqlite::Result<Option<bool>> {
+    let version: Option<String> = c
+        .query_row(
+            "SELECT version FROM agent_updates WHERE sha256 = ?",
+            [sha256],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let last = last(c, machine)?.filter(|u| u.state != "done");
+    let Some(mut last) = last.filter(|u| Some(&u.version) == version.as_ref()) else {
+        return Ok(None);
+    };
+    let changed = last.state != "offered";
+    if changed {
+        last.state = "offered".into();
+        last.reason = None;
+        last.at = at;
+    }
+    last.loading = true;
+    save(c, machine, &last)?;
+    Ok(Some(changed))
+}
+
+/// Файл отправлен целиком.
+pub fn loaded(c: &Connection, machine: i64) -> rusqlite::Result<()> {
+    if let Some(mut last) = last(c, machine)?.filter(|u| u.loading) {
+        last.loading = false;
+        save(c, machine, &last)?;
     }
     Ok(())
 }
@@ -299,11 +350,13 @@ pub fn reported(
         "update_refused" if about == "waiting" => Ok(false),
         "update_refused" if last.state == "offered" => {
             let known = REASONS.into_iter().find(|r| *r == about);
-            finish(c, machine, last, "refused", known.or(Some("other")), at)
+            finish(c, machine, last, "refused", known.or(Some("other")), at)?;
+            Ok(true)
         }
         // И после `done`: новая программа могла подключиться и тут же упасть на испытании.
         "update_failed" if last.state != "failed" && last.version == about => {
-            finish(c, machine, last, "failed", None, at)
+            finish(c, machine, last, "failed", None, at)?;
+            Ok(true)
         }
         _ => Ok(false),
     }
@@ -324,9 +377,8 @@ pub fn for_machine(
         return Ok(None);
     };
     let version = version.to_string();
-    let same = last(c, machine)?.filter(|u| u.version == version);
-    if same.as_ref().is_none_or(|u| u.state == "done") {
-        offered(c, machine, version, same.map_or(0, |u| u.results), at)?;
+    if last(c, machine)?.is_none_or(|u| u.version != version) {
+        offered(c, machine, version, at)?;
     }
     Ok(Some(signed))
 }
@@ -377,7 +429,7 @@ pub async fn update(
                 ..actor.audit("machine.update_offer")
             };
             db::audit(c, now(), audit)?;
-            offered(c, id, version.clone(), 0, now())?;
+            offered(c, id, version.clone(), now())?;
             a.events.machine(id);
             Ok(Ok(Json(StatusCode::ACCEPTED, json!({"version": version}))))
         })

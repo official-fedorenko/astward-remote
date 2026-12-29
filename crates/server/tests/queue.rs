@@ -501,17 +501,22 @@ async fn result_of_update_is_shown() {
     agent.hello(None).await;
     agent.json(error("update_failed", "0.1.9")).await;
     agent.assert_alive().await;
-    assert_eq!(last_update(&s).await["state"], "done", "чужая версия");
+    assert_eq!(last_update(&s).await, state("failed", Value::Null));
     agent.json(error("update_failed", "0.2.0")).await;
     agent.assert_alive().await;
     assert_eq!(last_update(&s).await, state("failed", Value::Null));
 
-    // Чередуя итоги, машина не раздует вечный журнал.
+    // Чередуя итоги, машина не раздует вечный журнал, но состояние остаётся верным.
     for _ in 0..10 {
         let mut agent = s.connect(&key).await;
         agent.hello_with(new.clone()).await;
+        assert_eq!(last_update(&s).await["state"], "done");
+        agent.json(error("update_failed", "0.1.9")).await;
+        agent.assert_alive().await;
+        assert_eq!(last_update(&s).await["state"], "done", "чужая версия");
         agent.json(error("update_failed", "0.2.0")).await;
         agent.assert_alive().await;
+        assert_eq!(last_update(&s).await["state"], "failed");
     }
     let audit = s.api("GET", "/audit?limit=100", Value::Null).await.body;
     let results: Vec<&Value> = audit["entries"]
@@ -535,4 +540,59 @@ async fn result_of_update_is_shown() {
     let mut agent = s.connect(&key).await;
     agent.hello_with(new).await;
     assert_eq!(last_update(&s).await["state"], "done");
+}
+
+#[tokio::test]
+async fn lost_answers_about_update() {
+    let s = Server::new().await;
+    let binary = vec![7; 1024 * 1024];
+    add_update(&s, "0.2.0", LINUX, &binary).await;
+    let (mut agent, key, m) = s.machine("pc").await;
+    let path = format!("/machines/{m}/update");
+    let of = |version: &str| json!({"agent_version": version});
+    let get = json!({"t": "update_get", "id": AGENT_ID_BASE + 1, "sha256": sha(&binary)});
+    let state = |u: &Value| (u["state"].clone(), u["reason"].clone());
+    let offered = (json!("offered"), Value::Null);
+    let refused = (json!("refused"), json!("download"));
+
+    // Загрузка не начиналась: ждём дальше.
+    s.api("POST", &path, Value::Null).await;
+    assert!(matches!(agent.recv().await, Some(Control::UpdateOffer(_))));
+    let mut other = s.connect(&key).await;
+    other.hello(None).await;
+    assert_eq!(state(&last_update(&s).await), offered);
+    agent.assert_closed().await;
+
+    // Связь оборвалась посреди загрузки: дальше окна без `credit` сервер не шлёт.
+    let mut agent = other;
+    agent.json(get).await;
+    assert!(matches!(agent.next().await, Some(In::Data(..))));
+    drop(agent);
+    let mut agent = s.connect(&key).await;
+    agent.hello(None).await;
+    assert_eq!(state(&last_update(&s).await), refused);
+
+    // Новая попытка дошла до конца, и агент ждёт конца задач: переподключение ничего не значит.
+    let mut events = s.ws("/events").await.unwrap();
+    assert_eq!(fetch(&mut agent, &sha(&binary)).await, binary);
+    machine_event(&mut events).await;
+    for _ in 0..2 {
+        agent = s.connect(&key).await;
+        agent.hello(None).await;
+        assert_eq!(state(&last_update(&s).await), offered);
+    }
+
+    // Испытание прервалось молча, и вернулась прежняя версия.
+    let mut agent = s.connect(&key).await;
+    agent.hello_with(of("0.2.0")).await;
+    assert_eq!(last_update(&s).await["state"], "done");
+    let mut agent = s.connect(&key).await;
+    agent.hello(None).await;
+    assert_eq!(last_update(&s).await["state"], "failed");
+    // Версия новее предложенной неудачей не считается.
+    for version in ["0.2.0", "0.3.0"] {
+        let mut agent = s.connect(&key).await;
+        agent.hello_with(of(version)).await;
+        assert_eq!(last_update(&s).await["state"], "done", "{version}");
+    }
 }
