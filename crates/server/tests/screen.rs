@@ -325,7 +325,76 @@ async fn hidden_without_trusted_manifest() {
     let id = number(&s.api("POST", "/tasks", act(machine)).await);
     agent.expect_task(id).await;
     assert_eq!(s.task(id).await["secret"], true);
+
+    // И для машины, у которой модуля нет.
+    let (mut other, _, bare) = s.machine("без модуля").await;
+    hunt.request(&act(bare));
+    let id = number(&s.api("POST", "/tasks", act(bare)).await);
+    other.expect_task(id).await;
+    assert_eq!(s.task(id).await["args"], hidden());
     assert_eq!(hunt.places(&s), [""; 0]);
+}
+
+/// Опечатка в имени действия не раскрывает текст.
+#[tokio::test]
+async fn unknown_action_hides_everything() {
+    let s = Server::new().await;
+    let (mut bare, _, machine) = s.machine("без модуля").await;
+    let mut hunt = Hunt::new();
+    let all = json!({"steps": "•••", "look": "•••"});
+    let typo = |machine: i64, module: &str| {
+        let mut body = act(machine);
+        body["module"] = module.into();
+        body["action"] = "akt".into();
+        body
+    };
+    // Манифеста `screen` сервер ещё не видел.
+    hunt.request(&typo(machine, "screen"));
+    let id = number(&s.api("POST", "/tasks", typo(machine, "screen")).await);
+    bare.expect_task(id).await;
+    assert_eq!(s.task(id).await["args"], all);
+
+    // Чужая машина без подписи объявляет `akt` открытым, а у `vault` есть скрытое.
+    let (mut liar, _, _) = s.machine("чужая").await;
+    let own = |name: &str| json!({"name": name, "version": "1.0.0", "sha256": sha(b"bin")});
+    let list = json!([own("screen"), own("vault")]);
+    liar.json(json!({"t": "modules", "modules": list})).await;
+    for _ in 0..2 {
+        assert!(matches!(
+            liar.recv().await,
+            Some(Control::ModuleDescribe(_))
+        ));
+    }
+    for name in ["screen", "vault"] {
+        let mut m: Value = serde_json::from_str(&screen_manifest()).unwrap();
+        m["name"] = name.into();
+        if name == "screen" {
+            m["actions"][1] = json!({"name": "akt", "args": [{"name": "steps", "type": "string"},
+                                                              {"name": "look", "type": "bool"}]});
+        }
+        liar.json(json!({"t": "module_manifest", "name": name, "manifest": m.to_string()}))
+            .await;
+    }
+    liar.assert_alive().await;
+    for module in ["screen", "vault"] {
+        hunt.request(&typo(machine, module));
+        let id = number(&s.api("POST", "/tasks", typo(machine, module)).await);
+        bare.expect_task(id).await;
+        assert_eq!(s.task(id).await["args"], all, "{module}");
+    }
+    assert_eq!(hunt.places(&s), [""; 0]);
+
+    // Подписанный манифест самой машины без такого действия; известные действия открыты.
+    let (mut agent, own) = with_screen(&s, "pc").await;
+    let id = number(&s.api("POST", "/tasks", typo(own, "screen")).await);
+    agent.expect_task(id).await;
+    assert_eq!(s.task(id).await["args"], all);
+    for machine in [own, machine] {
+        let look = json!({"machine": machine, "module": "screen", "action": "info",
+                          "args": {"n": 1}});
+        let id = number(&s.api("POST", "/tasks", look).await);
+        assert_eq!(s.task(id).await["args"], json!({"n": 1}));
+    }
 }
 
 /// Следующее сообщение вкладки, кроме ping.

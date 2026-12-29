@@ -81,6 +81,8 @@ pub struct Rule {
     /// Остальные объявленные. Необъявленный скрывается тоже: опечатка в имени не должна
     /// раскрыть пароль.
     open: BTreeSet<String>,
+    /// Действие никому не известно: скрыть всё.
+    all: bool,
 }
 
 impl Rule {
@@ -112,7 +114,9 @@ impl Rule {
 
     /// Скрытый вид и имена скрытых аргументов. `None`: скрывать нечего.
     pub fn hide(&self, args: &Value) -> Option<(Value, Vec<String>)> {
-        let args = args.as_object().filter(|_| !self.secret.is_empty())?;
+        let args = args
+            .as_object()
+            .filter(|_| self.all || !self.secret.is_empty())?;
         let mut names = Vec::new();
         let mut view = Map::new();
         for (name, value) in args {
@@ -143,7 +147,8 @@ fn cover(value: &mut Value, show: &BTreeSet<String>) {
         Value::Object(map) => {
             for (name, v) in map {
                 // Видимо только простое значение: внутри вложенного действуют свои имена.
-                if !show.contains(name) || v.is_array() || v.is_object() {
+                let seen = show.contains(name) && !(name == "keys" && typed(v));
+                if !seen || v.is_array() || v.is_object() {
                     cover(v, show);
                 }
             }
@@ -153,22 +158,66 @@ fn cover(value: &mut Value, show: &BTreeSet<String>) {
     }
 }
 
-/// Правило для `screen.act`, пока манифест модуля серверу неизвестен.
-fn built_in(module: &str, action: &str) -> Option<Action> {
-    const ACT: &str = r#"{"name":"act","args":[
+/// Печатает ли сочетание клавиш знак: так пароль набрали бы по буквам. Непонятное считается
+/// печатным, иначе текст оказался бы виден в самом названии клавиши.
+fn typed(keys: &Value) -> bool {
+    const NAMED: [&str; 18] = [
+        "shift",
+        "enter",
+        "esc",
+        "tab",
+        "backspace",
+        "delete",
+        "insert",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "up",
+        "down",
+        "left",
+        "right",
+        "menu",
+        "printscreen",
+        "capslock",
+    ];
+    let Some(keys) = keys.as_str() else {
+        return true;
+    };
+    let (mut held, mut signs) = (false, 0);
+    for key in keys.to_lowercase().split('+').map(str::trim) {
+        let number = key.strip_prefix('f').and_then(|n| n.parse().ok());
+        if ["ctrl", "alt", "win"].contains(&key) {
+            held = true;
+        } else if key == "space" || key.chars().count() == 1 {
+            signs += 1;
+        } else if !NAMED.contains(&key) && !number.is_some_and(|n: u8| (1..=24).contains(&n)) {
+            return true;
+        }
+    }
+    signs > usize::from(held)
+}
+
+/// Модуль `screen` сервер знает и без манифеста.
+const SCREEN: &str = r#"[
+    {"name":"info"},{"name":"look"},{"name":"wait"},{"name":"view"},{"name":"control"},
+    {"name":"act","args":[
         {"name":"steps","type":"string","secret":true,
          "show":["do","x","y","to_x","to_y","dx","dy","button","hold","count","keys","ms","until",
                  "area","window","hide"]},
         {"name":"view","type":"string"},{"name":"look","type":"bool"},
-        {"name":"settle_ms","type":"int"}]}"#;
-    if (module, action) != ("screen", "act") {
-        return None;
-    }
-    serde_json::from_str(ACT).ok()
+        {"name":"settle_ms","type":"int"}]}]"#;
+
+fn built_in(module: &str, action: &str) -> Option<Action> {
+    let all: Vec<Action> = serde_json::from_str(SCREEN).ok()?;
+    all.into_iter()
+        .find(|a| module == "screen" && a.name == action)
 }
 
 /// Правило по манифесту машины. Нет его или он без подписи: решают и остальные известные
-/// манифесты модуля, иначе машина могла бы отменить скрытие.
+/// манифесты модуля вместе со вшитым правилом, иначе машина могла бы отменить скрытие.
+/// Незнакомое действие модуля, у которого бывает скрытое, скрывается целиком: опечатка
+/// в имени не должна раскрыть пароль.
 pub fn rule(
     c: &Connection,
     machine: Option<i64>,
@@ -185,12 +234,13 @@ pub fn rule(
         Some((action, false)) => known.push(action),
         None => {}
     }
-    let doubt = !known.is_empty();
-    known.extend(modules::described_anywhere(c, module, action)?);
-    if doubt || known.is_empty() {
-        known.extend(built_in(module, action));
-    }
-    Ok(Rule::of(&known))
+    let screen = module == "screen";
+    let (others, secret) = modules::described_anywhere(c, module, action, !screen)?;
+    known.extend(others);
+    known.extend(built_in(module, action));
+    let mut rule = Rule::of(&known);
+    rule.all = known.is_empty() && (secret || screen);
+    Ok(rule)
 }
 
 #[cfg(test)]
@@ -242,6 +292,50 @@ mod tests {
             json!({"steps": HIDDEN, "Steps": HIDDEN, "view": "v", "look": false})
         );
         assert!(r.hide(&json!({"view": "v"})).is_none());
+    }
+
+    #[test]
+    fn typed_keys_are_hidden() {
+        let r = act();
+        let seen = |keys: Value| {
+            let text = steps(&r, &json!([{"do": "key", "keys": keys}]).to_string());
+            !text.contains(HIDDEN)
+        };
+        for keys in [
+            "enter",
+            "shift+tab",
+            "F5",
+            "f24",
+            "ctrl+shift+s",
+            "Alt + F4",
+            "win+7",
+            "ctrl+space",
+            "win",
+        ] {
+            assert!(seen(keys.into()), "{keys}");
+        }
+        for keys in [
+            "s",
+            "S",
+            "7",
+            "ж",
+            "shift+e",
+            " e ",
+            "space",
+            "shift+space",
+            "+",
+            "shift++",
+            "",
+            "a+b",
+            "pass",
+            "ctrl+pass",
+            "ctrl+p+a",
+            "f25",
+            "f1234",
+        ] {
+            assert!(!seen(keys.into()), "{keys}");
+        }
+        assert!(!seen(7.into()) && !seen(json!(["s"])));
     }
 
     #[test]

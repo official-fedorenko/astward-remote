@@ -386,26 +386,34 @@ pub fn described(
     }))
 }
 
-/// Описания действия во всех известных манифестах модуля. Манифест, который видела только одна
-/// машина и без подписи, берётся, лишь когда других нет.
+/// Описания действия в известных манифестах модуля и есть ли в них хоть один скрытый аргумент.
+/// Манифесты без подписи с других машин описывают действие, лишь когда общих нет и это
+/// разрешено (`foreign`): иначе чужая машина объявила бы своё действие открытым.
 pub fn described_anywhere(
     c: &Connection,
     module: &str,
     action: &str,
-) -> rusqlite::Result<Vec<Action>> {
+    foreign: bool,
+) -> rusqlite::Result<(Vec<Action>, bool)> {
     let rows: Vec<(String, bool, i64)> = c
         .prepare("SELECT manifest, signed, machine_id FROM modules WHERE name = ?")?
         .query_map([module], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
-    let (common, own): (Vec<_>, Vec<_>) = rows
+    let known: Vec<(bool, Manifest)> = rows
         .into_iter()
-        .filter_map(|(text, signed, machine)| {
-            let m = parse_stored(&text, signed)?;
-            Some((machine == COMMON, m.action(action)?.clone()))
-        })
-        .partition(|(common, _)| *common);
-    let best = if common.is_empty() { own } else { common };
-    Ok(best.into_iter().map(|(_, a)| a).collect())
+        .filter_map(|(text, signed, id)| Some((id == COMMON, parse_stored(&text, signed)?)))
+        .collect();
+    let secret = known
+        .iter()
+        .flat_map(|(_, m)| &m.actions)
+        .any(|a| a.args.iter().any(|arg| arg.secret));
+    let foreign = foreign && !known.iter().any(|(common, _)| *common);
+    let actions = known
+        .iter()
+        .filter(|(common, _)| *common || foreign)
+        .filter_map(|(_, m)| m.action(action).cloned())
+        .collect();
+    Ok((actions, secret))
 }
 
 /// Модули машины без известного манифеста: о них надо спросить агента.
