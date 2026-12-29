@@ -767,43 +767,86 @@ function argList(args) {
 }
 
 const BUTTONS = { left: '', right: 'правой кнопкой ', middle: 'средней кнопкой ' };
-const TIMES = { 2: 'дважды ', 3: 'трижды ' };
-const xy = (x, y) => clean(`${x}, ${y}`);
+const TIMES = { 1: '', 2: 'дважды ', 3: 'трижды ' };
+const times = (n) => count(n, 'раз', 'раза', 'раз');
 
 /** Текст, который введёт ассистент. Enter показан отдельно: в окне команд он запускает набранное. */
-function typing(s) {
-  const text = String(s.text);
+function typing(text, hide, masked) {
+  if (masked && text === '•••') return 'ввести текст (скрыт)';
   const show = () => h('code', { class: 'pre' }, text.split(/([\n\t])/).map((p) => (p === '\n' ? h('kbd', null, 'Enter') : p === '\t' ? h('kbd', null, 'Tab') : clean(p))));
-  if (text === '•••') return 'ввести текст (скрыт)';
-  if (s.hide !== true) return ['ввести: ', show()];
-  const box = h('span', null, `ввести скрытый текст, ${count([...text].length, 'знак', 'знака', 'знаков')} `, h('button', { type: 'button', onclick: () => fill(box, 'ввести скрытый текст: ', show()) }, 'Показать'));
+  if (!hide) return ['ввести: ', show()];
+  const pressed = [['\n', 'Enter'], ['\t', 'Tab']].map(([c, name]) => {
+    const n = text.split(c).length - 1;
+    return !n ? '' : n === 1 && text.endsWith(c) ? `, в конце ${name}` : `, ${name} нажмётся ${times(n)}`;
+  });
+  const box = h('span', null, `ввести скрытый текст, ${count([...text].length, 'знак', 'знака', 'знаков')}`, pressed, ' ', h('button', { type: 'button', onclick: () => fill(box, 'ввести скрытый текст: ', show()) }, 'Показать'));
   return box;
 }
 
-/** Шаг `screen.act` словами или null, если он незнаком: тогда его видно как есть. */
-function stepText(s) {
-  if (!isObj(s)) return null;
-  const how = Object.hasOwn(BUTTONS, s.button ?? 'left') ? BUTTONS[s.button ?? 'left'] : `кнопкой «${clean(s.button)}» `;
-  switch (s.do) {
-    case 'move': return ['навести мышь на ', xy(s.x, s.y)];
-    case 'click': return ['щёлкнуть ', TIMES[s.count] ?? '', how, s.hold && ['с зажатой ', h('kbd', null, clean(s.hold)), ' '], xy(s.x, s.y)];
-    case 'drag': return ['перетащить ', how, 'из ', xy(s.x, s.y), ' в ', xy(s.to_x, s.to_y)];
-    case 'scroll': return ['прокрутить', s.dy ? ` ${s.dy > 0 ? 'вниз' : 'вверх'} на ${clean(Math.abs(s.dy))}` : '', s.dx ? ` ${s.dx > 0 ? 'вправо' : 'влево'} на ${clean(Math.abs(s.dx))}` : '', ' в точке ', xy(s.x, s.y)];
-    case 'key': return ['нажать ', h('kbd', null, clean(s.keys)), s.count > 1 && ` ${count(Number(s.count), 'раз', 'раза', 'раз')}`];
-    case 'text': return typing(s);
-    case 'wait': return s.until === undefined ? `подождать ${clean((s.ms ?? 0) / 1000)} с` : [s.until === 'still' ? 'дождаться, пока экран замрёт' : s.until === 'change' ? 'дождаться, пока экран изменится' : `дождаться «${clean(s.until)}»`, s.ms !== undefined && `, не дольше ${clean(s.ms / 1000)} с`];
-    case 'expect': return ['проверить, что открыто окно «', bdi(s.window), '», иначе остановиться'];
-    default: return null;
-  }
+/** Шаг `screen.act` словами. Показанное поле вычёркивается, остаток печатается как есть: владелец видит всё. */
+function stepText(s, masked) {
+  const raw = (v) => h('code', null, clean(JSON.stringify(v)));
+  if (!isObj(s)) return raw(s);
+  const left = { ...s };
+  const take = (name, fits) => {
+    if (!Object.hasOwn(left, name) || !fits(left[name])) return undefined;
+    const v = left[name];
+    delete left[name];
+    return v;
+  };
+  const text = (name) => take(name, (v) => typeof v === 'string');
+  const int = (name) => take(name, Number.isInteger);
+  const some = (name) => take(name, (v) => Number.isInteger(v) && v !== 0);
+  const xy = (x, y) => `${int(x) ?? '?'}, ${int(y) ?? '?'}`;
+  const how = () => BUTTONS[take('button', (v) => typeof v === 'string' && Object.hasOwn(BUTTONS, v)) ?? 'left'];
+  const words = () => {
+    switch (text('do')) {
+      case 'move': return ['навести мышь на ', xy('x', 'y')];
+      case 'click': {
+        const n = int('count') ?? 1;
+        const hold = text('hold');
+        return ['щёлкнуть ', TIMES[n] ?? `${times(n)} `, how(), hold !== undefined && ['с зажатой ', h('kbd', null, clean(hold)), ' '], xy('x', 'y')];
+      }
+      case 'drag': {
+        const ms = int('ms');
+        return ['перетащить ', how(), 'из ', xy('x', 'y'), ' в ', xy('to_x', 'to_y'), ms !== undefined && ` за ${ms / 1000} с`];
+      }
+      case 'scroll': {
+        const [dx, dy] = [some('dx'), some('dy')];
+        return ['прокрутить', dy && ` ${dy > 0 ? 'вниз' : 'вверх'} на ${Math.abs(dy)}`, dx && ` ${dx > 0 ? 'вправо' : 'влево'} на ${Math.abs(dx)}`, ' в точке ', xy('x', 'y')];
+      }
+      case 'key': {
+        const n = int('count') ?? 1;
+        return ['нажать ', h('kbd', null, clean(text('keys') ?? '?')), n !== 1 && ` ${times(n)}`];
+      }
+      case 'text': {
+        const hide = take('hide', (v) => typeof v === 'boolean');
+        const typed = text('text');
+        return typed === undefined ? 'ввести текст' : typing(typed, hide, masked);
+      }
+      case 'wait': {
+        const until = take('until', (v) => v === 'still' || v === 'change');
+        const ms = int('ms');
+        if (!until) return ['подождать', ms !== undefined && ` ${ms / 1000} с`];
+        const area = text('area');
+        return ['дождаться, пока ', area === undefined ? 'экран' : `область ${clean(area)}`, until === 'still' ? ' замрёт' : ' изменится', ms !== undefined && `, не дольше ${ms / 1000} с`];
+      }
+      case 'expect': return ['проверить, что открыто окно «', bdi(text('window') ?? '?'), '», иначе остановиться'];
+      default: return null;
+    }
+  };
+  const known = words();
+  if (!known) return raw(s);
+  return [known, Object.keys(left).length > 0 && [' и ещё ', raw(left)]];
 }
 
 /** Параметры задачи; шаги управления экраном словами. */
-function taskArgs({ module, action, args }) {
+function taskArgs({ module, action, args, secret }) {
   let steps = null;
   if (module === 'screen' && action === 'act' && typeof args?.steps === 'string') try { steps = JSON.parse(args.steps); } catch { /* покажем как есть */ }
   if (!Array.isArray(steps)) return argList(args);
   const { steps: _, ...rest } = args;
-  return [h('ol', { class: 'steps' }, steps.map((s) => h('li', null, stepText(s) ?? h('code', null, clean(JSON.stringify(s)))))), Object.keys(rest).length > 0 && argList(rest)];
+  return [h('ol', { class: 'steps' }, steps.map((s) => h('li', null, stepText(s, secret === true)))), Object.keys(rest).length > 0 && argList(rest)];
 }
 
 /** Живой вид одной задачи. `full` добавляет параметры и повтор: для отдельной страницы. */
