@@ -301,12 +301,15 @@ def download(osname, **order):
     assert h["Content-Disposition"].startswith("attachment") and re.search(r"[='\"]astward-remote-setup" + re.escape(ext) + r'"?$', h["Content-Disposition"]), h["Content-Disposition"]
     good = open(os.path.join(d, "homectl-agent" + ext), "rb").read(); assert raw.startswith(good) and len(raw) > len(good), osname
     path = os.path.join(TMP, f"{osname}-{order['kind']}{ext}"); open(path, "wb").write(raw); return path, m["sha256"]
-def connected(osname, before, i, sha):
+def connected(osname, before, i, sha, invite=None):
     """Новая машина на связи, программа без хвоста, модули приехали сами."""
     want = set(os.listdir(os.path.join(DIST, osname, "modules")))
     m = until("новая машина", lambda: next((m for m in machines() if m["id"] not in before and m["online"]), 0), 60)
     until(f"модули {want}", lambda: {x["name"] for m2 in machines() if m2["id"] == m["id"] for x in m2["modules"]} >= want, 90)
-    assert i.sha256() == sha, "установлена не та программа"
+    assert i.sha256() == sha, "установлена не та программа"; assert m["invite"] == invite, m
+    # Временное соединение установщика задач не получает: терять нечего, каждая удалась с первого раза.
+    def tasks(): return [t for t in api("GET", f"/tasks?machine={m['id']}&limit=100")[1]["tasks"] if t["action"] == "module_install"]
+    until("задачи модулей закончены", lambda: all(t["state"] in FINAL for t in tasks())); assert sorted(t["state"] for t in tasks()) == ["ok"] * len(want), [(t["id"], t["state"]) for t in tasks()]
     t = run(m["id"], "echo привет"); assert t["state"] == "ok" and "привет" in t["stdout"], t; return m["id"]
 def clean(i):
     r = i.uninstall(); assert r.returncode == 0 and not i.traces(), (i.osname, r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace"), i.traces())
@@ -324,16 +327,40 @@ def test_installer_code(ids):
             i.ended(False, "отклонил", "ничего не установлено"); assert not i.traces() and {m["id"] for m in machines()} == before, i.traces()
             code, r = api("POST", ask(), {"decision": "accept", "name": "e2e " + osname}); assert code == 200, (code, r); i.ended(True)
             new = connected(osname, before, i, sha); assert new == r["machine"] and online("e2e " + osname) and not requests(), (new, r)
-            i.start(""); i.ended(True, "уже стоит"); assert not requests(); clean(i)
+            i.start("н\n"); i.ended(True, "уже стоит", "Ничего не изменено"); assert i.traces() and not requests()
+            i.start("д\n"); i.ended(True, "удалено"); assert not i.traces() and not requests(), i.traces()
             assert api("DELETE", f"/machines/{new}")[0] < 300
         finally: i.remove()
+def pairing(on): code, r = api("PUT", "/installers/pairing", {"enabled": on}); assert code < 300 and api("GET", "/installers")[1]["pairing"] is on, (code, r)
+def test_installer_closed_windows(ids):
+    """Три подряд закрытых окна не мешают четвёртому; выключенный приём отказывает сразу."""
+    not_admin(); i = Installed("windows", download("windows", kind="code")[0])
+    def ask():
+        i.start("д\n"); p = until("заявка на связи", lambda: next((p for p in requests() if p["online"]), 0)); until("код на экране", lambda: f"\n  {p['code']}\n" in i.text().replace("\r", "")); return p
+    try:
+        for _ in range(3): ask(); i.p.kill(); i.p.wait(); until("окно закрыто", lambda: not any(p["online"] for p in requests()))
+        assert len(requests()) == 3, requests()
+        p = ask(); assert len(requests()) == 3, requests(); code, r = api("POST", f"/pairings/{p['id']}", {"decision": "deny"}); assert code == 200, (code, r); i.ended(False, "отклонил")
+        for p in requests(): assert api("POST", f"/pairings/{p['id']}", {"decision": "deny"})[0] == 200
+        pairing(False); i.start("д\n"); i.ended(False, "выключено в панели", "ничего не установлено"); assert not requests() and not i.traces(), i.traces()
+    finally:
+        i.remove(); pairing(True)
+        for p in requests(): api("POST", f"/pairings/{p['id']}", {"decision": "deny"})
 def test_installer_open(ids):
     not_admin()
     for osname in ("windows", "linux"):
-        before = {m["id"] for m in machines()}; mine = []; file, sha = download(osname, kind="open", name="e2e " + osname); a, b, c = (Installed(osname, file) for _ in range(3))
+        before = {m["id"] for m in machines()}; mine = []; file, sha = download(osname, kind="open", name="e2e " + osname); spare = file.replace("-open", "-spare"); shutil.copy(file, spare)
+        a, b, c = (Installed(osname, f) for f in (file, file, spare))
+        def there(i): return os.path.exists(i.file) if i.win else in_wsl(f"test -e {i.file}").returncode == 0
         def invite(): return next(v for v in api("GET", "/installers")[1]["invites"] if v["name"] == "e2e " + osname)
         try:
-            for i in (a, b): i.start("д\n"); i.ended(True); mine.append(connected(osname, before | set(mine), i, sha)); assert i.traces() and not requests()
+            pairing(False)  # файлам без кода выключатель не мешает
+            for i in (a, b):
+                i.start("д\nн\n" if i is a else "д\nд\n"); i.ended(True); asked = "можно подключить любой компьютер" in i.text()
+                assert asked == i.win, i.text()  # в WSL файл в /tmp, а это память: не встроенный диск
+                if i is a or not i.win: assert there(i)
+                else: until("файл без кода удалён", lambda: not there(i))
+                mine.append(connected(osname, before | set(mine), i, sha, invite()["id"])); assert i.traces() and not requests()
             v = invite(); assert v["used"] == 2 and not v["revoked"], v
             code, r = api("DELETE", f"/installers/{v['id']}"); assert code < 300, (code, r)
             c.start("д\n"); c.ended(False, "владелец его отозвал", "ничего не установлено"); assert not c.traces(), c.traces()
@@ -343,6 +370,7 @@ def test_installer_open(ids):
             for i in (a, b): clean(i)
             for m in mine: assert api("DELETE", f"/machines/{m}")[0] < 300
         finally:
+            pairing(True)
             for i in (a, b, c): i.remove()
 def test_zz_reconnect(ids):
     i = create(ids["lin"], "exec", "run", {"cmd": "sleep 60"}); until("running", lambda: api("GET", f"/tasks/{i}")[1]["state"] == "running")
