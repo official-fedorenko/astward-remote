@@ -27,8 +27,8 @@ export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 fmt()     { if [ "${pk[0]}" = --workspace ]; then cargo fmt --all --check; else cargo fmt "${pk[@]}" --check; fi; }
 clippy()  { CARGO_TARGET_DIR="$base/clippy" cargo clippy -q "${pk[@]}" "${ft[@]}" --all-targets -- -D warnings; }
-linux()   { CARGO_TARGET_DIR="$base/linux" cargo test -q "${pk[@]}" "${ft[@]}"; }
-windows() { CARGO_TARGET_DIR="$base/windows" cargo test -q "${pk[@]}" "${ft[@]}" --target $WIN; }
+linux()   { CARGO_TARGET_DIR="$base/linux" cargo test -q --no-fail-fast "${pk[@]}" "${ft[@]}"; }
+windows() { CARGO_TARGET_DIR="$base/windows" cargo test -q --no-fail-fast "${pk[@]}" "${ft[@]}" --target $WIN; }
 size()    { CARGO_TARGET_DIR="$base/size" cargo build -q --release "${pk[@]}" --target $MUSL &&
             CARGO_TARGET_DIR="$base/size" cargo build -q --release "${pk[@]}" --target $WIN &&
             find "$base/size"/*/release -maxdepth 1 -type f \( -perm -u+x -o -name '*.exe' \) -printf '%s %P %h\n'; }
@@ -39,5 +39,6 @@ for t in "$@"; do
   if wait "${pid[$t]}"; then echo "OK $t"; grep -E '^test result|^[0-9]+ .*release' "$logs/$t.log"
   else rc=1; echo "FAILED $t"; tail -n 60 "$logs/$t.log"; fi
 done
-gb=$(du -xs --block-size=1G "$root" | cut -f1); [ "$gb" -gt 40 ] && echo "ВНИМАНИЕ: каталоги сборки заняли $gb ГБ ($root)"
+# Обойти каталоги (`du`) на жёстком диске это минуты, поэтому занятое всей файловой системой.
+gb=$(df --output=used -BG "$root" | tail -1 | tr -dc 0-9); [ "$gb" -gt 60 ] && echo "ВНИМАНИЕ: в WSL занято $gb ГБ, сборки лежат в $root"
 exit $rc

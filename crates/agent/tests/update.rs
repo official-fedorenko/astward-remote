@@ -73,10 +73,10 @@ impl Host {
         };
         let mut c = Command::new(self.place.exe());
         c.arg(mode).stdin(Stdio::null()).stdout(Stdio::null());
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(60);
         self.process = Some(loop {
             match c.spawn() {
-                // Параллельный тест запускал процесс, пока этот писал файл.
+                // Параллельный тест запускал процесс, пока этот писал файл: на занятом диске надолго.
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                     assert!(Instant::now() < until, "{e}");
                     thread::sleep(Duration::from_millis(20));
