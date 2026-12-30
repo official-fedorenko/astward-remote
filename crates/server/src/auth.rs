@@ -352,10 +352,11 @@ pub async fn session_or_token(
     let ip = client_ip(peer.0, request.headers());
     let app = &state.0;
     let found = app.db.call(move |c| {
-        let Some((id, name)) = llm::find(c, &token)? else {
+        let at = now();
+        let Some((id, name)) = llm::find(c, &token, at)? else {
             return Ok(None);
         };
-        Ok(Some((id, name, assistants::used(c, id, now())?)))
+        Ok(Some((id, name, assistants::used(c, id, at)?)))
     });
     let (id, name) = match found.await {
         Ok(Some((id, name, first))) => {

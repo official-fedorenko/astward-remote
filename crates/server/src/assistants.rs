@@ -15,7 +15,7 @@ use crate::{
     net::client_ip,
     provision::{builds, Build},
     tasks::{self, Spec},
-    util::{lock, now, random_token, sha256, valid_label},
+    util::{lock, log, now, random_token, sha256, valid_label},
     App, Shared,
 };
 use axum::{
@@ -43,8 +43,14 @@ use std::{
 pub const MODULE: &str = "assistant";
 const HOST_CODE_S: i64 = 10 * 60;
 const FILE_CODE_S: i64 = 3600;
+/// За столько программа с новым токеном должна дойти до сервера или закончить задачу. Не успела:
+/// токен не действует (`llm::find`), кто бы его ни получил.
+const PROOF_S: i64 = 10 * 60;
+const INSTALL_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const CONNECT_TIMEOUT_MS: u64 = 120 * 1000;
 const POLL: Duration = Duration::from_millis(200);
+const SAVE_TRIES: u32 = 5;
+const SAVE_PAUSE: Duration = Duration::from_secs(1);
 
 pub fn only_by_button() -> ApiError {
     ApiError::new(
@@ -189,9 +195,9 @@ fn redeem(
 ) -> rusqlite::Result<Option<(i64, String)>> {
     let found: Option<(i64, String, String, Option<i64>)> = c
         .query_row(
-            "UPDATE assistants SET code = NULL
+            "UPDATE assistants SET code = NULL, code_until = ?3
              WHERE code = ?2 AND code_until > ?1 RETURNING token_id, slug, mode, full_s",
-            params![at, sha256(code.as_bytes())],
+            params![at, sha256(code.as_bytes()), at + PROOF_S],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
@@ -222,7 +228,7 @@ pub fn used(c: &Connection, id: i64, at: i64) -> rusqlite::Result<bool> {
     Ok(n > 0)
 }
 
-fn finish(c: &Connection, id: i64, result: Result<(), Why>, at: i64) -> rusqlite::Result<()> {
+fn finish(c: &Connection, id: i64, result: &Result<(), Why>, at: i64) -> rusqlite::Result<()> {
     match result {
         Ok(()) => {
             c.execute(
@@ -253,7 +259,7 @@ pub fn interrupted(c: &Connection, at: i64) -> rusqlite::Result<()> {
         .collect::<Result<_, _>>()?;
     for id in ids {
         let why = ("interrupted".into(), "сервер перезапускался".into());
-        finish(c, id, Err(why), at)?;
+        finish(c, id, &Err(why), at)?;
     }
     Ok(())
 }
@@ -271,22 +277,27 @@ pub fn forget_full(c: &Connection) -> rusqlite::Result<()> {
 pub fn state(c: &Connection, token: i64, at: i64) -> rusqlite::Result<Option<Value>> {
     c.query_row(
         "SELECT host, a.mode, full_s, code_until, ready_at, a.error_code, a.error_message,
-                action, result
+                action, result, code IS NULL
          FROM assistants a LEFT JOIN tasks t ON t.id = task_id WHERE a.token_id = ?",
         [token],
         |r| {
             let host: Option<i64> = r.get(0)?;
             let until: Option<i64> = r.get(3)?;
             let ready = r.get::<_, Option<i64>>(4)?.is_some();
-            let error: Option<String> = r.get(5)?;
+            let claimed: bool = r.get(9)?;
+            let mut error: Option<String> = r.get(5)?;
             let state = match (ready, &error, host) {
                 (true, ..) => "connected",
                 (_, Some(_), _) => "failed",
                 (_, None, Some(_)) => "connecting",
                 _ if until.is_none() => "new",
+                _ if until.is_some_and(|u| u > at) && claimed => "claimed",
                 _ if until.is_some_and(|u| u > at) => "waiting",
                 _ => "failed",
             };
+            if state == "failed" && claimed && error.is_none() {
+                error = Some("no_contact".into());
+            }
             let action: Option<String> = r.get(7)?;
             let result: Option<String> = r.get(8)?;
             let message =
@@ -296,7 +307,7 @@ pub fn state(c: &Connection, token: i64, at: i64) -> rusqlite::Result<Option<Val
                 "host": host,
                 "mode": r.get::<_, String>(1)?,
                 "ttl_s": r.get::<_, Option<i64>>(2)?,
-                "until": until.filter(|_| state == "waiting"),
+                "until": until.filter(|_| ["waiting", "claimed"].contains(&state)),
                 "installing": state == "connecting" && action.as_deref() == Some("module_install"),
                 "error": error.map(message),
                 "result": result.filter(|_| ready).map(|t| stored_json(&t)),
@@ -418,14 +429,23 @@ fn base(e: DbError) -> Why {
 /// Ставит модуль, если его нет, и подключает. Итог виден в `GET /tokens`.
 async fn lead(app: Shared, actor: Actor, id: i64, machine: i64) {
     let result = steps(&app, actor, id, machine).await;
-    let _ = app.db.call(move |c| finish(c, id, result, now())).await;
+    for _ in 0..SAVE_TRIES {
+        let result = result.clone();
+        let saved = app.db.call(move |c| finish(c, id, &result, now())).await;
+        if saved.is_ok() {
+            break;
+        }
+        log!("подключение нейросети {id}: итог не записан");
+        tokio::time::sleep(SAVE_PAUSE).await;
+    }
     app.events.token(id);
 }
 
 async fn steps(app: &Shared, actor: Actor, id: i64, machine: i64) -> Result<(), Why> {
     let missing = app.db.call(move |c| missing(c, machine)).await;
     if let Some(build) = missing.map_err(base)?.map_err(why)? {
-        let spec = install_spec(&build.manifest, Some(&build.signature));
+        let mut spec = install_spec(&build.manifest, Some(&build.signature));
+        spec.timeout_ms = Some(Some(INSTALL_TIMEOUT_MS));
         step(app, actor.clone(), id, machine, spec).await?;
     }
     let code = random_token().map_err(|_| why(ApiError::internal()))?;
@@ -690,16 +710,16 @@ mod tests {
         // Повтор отменяет прежний код.
         assert!(issue(&c, id, "b", 60, 200).unwrap());
         assert!(redeem(&c, "a", "t", 201).unwrap().is_none());
-        assert!(llm::find(&c, "t").unwrap().is_none());
+        assert!(llm::find(&c, "t", 201).unwrap().is_none());
         assert_eq!(
             redeem(&c, "b", "t", 201).unwrap(),
             Some((id, "codex".into()))
         );
         assert!(redeem(&c, "b", "u", 201).unwrap().is_none(), "один раз");
-        assert_eq!(llm::find(&c, "t").unwrap().unwrap().0, id);
+        assert_eq!(llm::find(&c, "t", 202).unwrap().unwrap().0, id);
         assert_eq!(
             state_of(&c, id, 202),
-            "waiting",
+            "claimed",
             "код взяли, но не проверили"
         );
         assert!(used(&c, id, 203).unwrap() && !used(&c, id, 204).unwrap());
@@ -712,6 +732,41 @@ mod tests {
         c.execute("DELETE FROM tokens WHERE id = ?", [next])
             .unwrap();
         assert!(state(&c, next, 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn token_dies_if_program_never_came() {
+        let c = base();
+        let found = |token: &str, at| llm::find(&c, token, at).unwrap().is_some();
+        for host in [None, Some(1)] {
+            let id = add(&c, "full", None, host);
+            issue(&c, id, "a", FILE_CODE_S, 100).unwrap();
+            // Код обменян в последний миг: на первый запрос всё равно есть время.
+            let at = 99 + FILE_CODE_S;
+            redeem(&c, "a", "t", at).unwrap().unwrap();
+            let end = at + PROOF_S;
+            assert!(found("t", end - 1) && !found("t", end) && !found("t", end + 30 * 86400));
+            if host.is_none() {
+                assert_eq!(state_of(&c, id, end - 1), "claimed");
+                let v = state(&c, id, end).unwrap().unwrap();
+                assert_eq!(
+                    (&v["state"], &v["error"]["code"]),
+                    (&json!("failed"), &json!("no_contact"))
+                );
+                // Новый файл начинает сначала.
+                assert!(issue(&c, id, "b", 60, end).unwrap());
+                assert_eq!(state_of(&c, id, end), "waiting");
+                redeem(&c, "b", "t", end).unwrap().unwrap();
+                used(&c, id, end).unwrap();
+            } else {
+                finish(&c, id, &Ok(()), end).unwrap();
+            }
+            assert!(
+                found("t", end + 30 * 86400),
+                "подключённой срок не касается"
+            );
+            lock_out(&c, id).unwrap();
+        }
     }
 
     #[test]
@@ -737,9 +792,9 @@ mod tests {
         assert_eq!(modes(&c, id), [full(1), full(2)]);
         // Подключить не вышло: токен и режим пропадают.
         assert_eq!(state_of(&c, id, 501), "connecting");
-        finish(&c, id, Err(("network".into(), "нет связи".into())), 501).unwrap();
+        finish(&c, id, &Err(("network".into(), "нет связи".into())), 501).unwrap();
         assert_eq!(state_of(&c, id, 501), "failed");
-        assert!(modes(&c, id).is_empty() && llm::find(&c, "t").unwrap().is_none());
+        assert!(modes(&c, id).is_empty() && llm::find(&c, "t", 501).unwrap().is_none());
 
         let id = add(&c, "full", None, None);
         issue(&c, id, "b", 600, 200).unwrap();
@@ -764,7 +819,7 @@ mod tests {
         );
         issue(&c, going, "a", 600, 100).unwrap();
         issue(&c, file, "b", 600, 100).unwrap();
-        finish(&c, ready, Ok(()), 100).unwrap();
+        finish(&c, ready, &Ok(()), 100).unwrap();
         interrupted(&c, 101).unwrap();
         assert!(redeem(&c, "a", "t", 102).unwrap().is_none());
         assert_eq!(state_of(&c, going, 102), "failed");

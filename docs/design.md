@@ -149,7 +149,7 @@ API (только cookie, токенам LLM `403` или `404`, как у пр�
 - `DELETE /approvals/rules/{id}` отзывает «всегда»; `DELETE /approvals/grants/{token}/{machine}` отзывает «15 минут».
 - `GET /tokens`: `{"tokens":[{"id","name","machines":[id],"actions":["exec.run"],"modes":[{"machine","mode","expires_at","after"}]}]}`; `after` есть только у `full`: режим, который вернётся после срока и после «Стоп»; нет записи в `modes` значит `ask`. `POST` отвечает `{"id","token"}`. `actions` пустой: никаких, `"*"`: все.
   `connect`: `null` или `{"state","host","mode","ttl_s","until","installing","error":{"code","message"},"result"}`, если нейросеть подключали кнопкой. `state`: `new` (файл ещё не скачан),
-  `waiting` (файл ждёт запуска до `until`), `connecting`, `connected`, `failed`. `result`: ответ модуля, `message` это сообщение для нейросети.
+  `waiting` (файл ждёт запуска до `until`), `claimed` (код обменян, программа должна прийти с токеном до `until`, иначе он не действует и `failed` с кодом `no_contact`), `connecting`, `connected`, `failed`. `result`: ответ модуля, `message` это сообщение для нейросети.
 - `PUT .../modes/{machine}`: `ttl_s` только для `full`; `null` бессрочно, без поля 3600.
 - `GET /scripts`: `{"scripts":[{"id","name","module","action","args","run_as","machines":[id]}]}`.
 - `/events`: `{"t","id"}`, `t`: `machine`, `task`, `approval`, `token`, `script`, `module`, без `id` ещё `pairing` и `installer`.

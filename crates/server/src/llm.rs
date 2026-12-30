@@ -63,10 +63,14 @@ impl Rates {
     }
 }
 
-pub fn find(c: &Connection, token: &str) -> rusqlite::Result<Option<(i64, String)>> {
+/// Токен, с которым вовремя не закончили подключение кнопкой, не подходит (assistants.rs).
+pub fn find(c: &Connection, token: &str, at: i64) -> rusqlite::Result<Option<(i64, String)>> {
     c.query_row(
-        "SELECT id, name FROM tokens WHERE hash = ?",
-        [sha256(token.as_bytes())],
+        "SELECT id, name FROM tokens WHERE hash = ? AND NOT EXISTS (
+           SELECT 1 FROM assistants
+           WHERE token_id = tokens.id AND ready_at IS NULL
+             AND coalesce(code_until, 0) <= ?)",
+        params![sha256(token.as_bytes()), at],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .optional()

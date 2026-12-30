@@ -3,7 +3,7 @@
 
 use crate::{
     api::ApiError,
-    modules,
+    assistants, modules,
     util::{lock, random, sha256},
 };
 use axum::http::StatusCode;
@@ -208,10 +208,19 @@ const SCREEN: &str = r#"[
         {"name":"view","type":"string"},{"name":"look","type":"bool"},
         {"name":"settle_ms","type":"int"}]}]"#;
 
+/// Код подключения скрыт, что бы ни говорил манифест машины.
+const ASSISTANT: &str = r#"[
+    {"name":"connect","args":[
+        {"name":"url","type":"string"},{"name":"code","type":"string","secret":true}]}]"#;
+
 fn built_in(module: &str, action: &str) -> Option<Action> {
-    let all: Vec<Action> = serde_json::from_str(SCREEN).ok()?;
-    all.into_iter()
-        .find(|a| module == "screen" && a.name == action)
+    let text = match module {
+        "screen" => SCREEN,
+        assistants::MODULE => ASSISTANT,
+        _ => return None,
+    };
+    let all: Vec<Action> = serde_json::from_str(text).ok()?;
+    all.into_iter().find(|a| a.name == action)
 }
 
 /// Правило по манифесту машины. Нет его или он без подписи: решают и остальные известные
@@ -230,7 +239,8 @@ pub fn rule(
     };
     let mut known = Vec::new();
     match own {
-        Some((action, true)) => return Ok(Rule::of(&[action])),
+        Some((action, true)) if module != assistants::MODULE => return Ok(Rule::of(&[action])),
+        Some((action, true)) => known.push(action),
         Some((action, false)) => known.push(action),
         None => {}
     }

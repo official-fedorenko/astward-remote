@@ -38,7 +38,7 @@ pub fn if_asked() {
                 let v = task.args[name].as_str();
                 v.ok_or_else(|| Fail::bad_args(format!("{name}: нужна строка")))
             };
-            let result = connect(get("url")?, get("code")?, &Own::open);
+            let result = connect(get("url")?, get("code")?, false);
             result
                 .map(Done::result)
                 .map_err(|e| Fail::new(&e.code, e.message))
@@ -50,13 +50,17 @@ pub fn if_asked() {
             ticket: Some(t), ..
         }) => t,
     };
-    let result = ticket.and_then(|t| connect(&t.u, &t.c, &Own::open));
+    let result = ticket.and_then(|t| connect(&t.u, &t.c, true));
     let exit = match result {
         Ok(v) => {
-            let text = v["message"].as_str().unwrap_or_default();
-            let text = format!("Готово. Передайте нейросети это сообщение:\n\n{text}\n");
+            let get = |name: &str| v[name].as_str().unwrap_or_default();
+            let (start, exit) = match v["unchecked"].as_str() {
+                None => ("Готово. Передайте нейросети это сообщение:".into(), 0),
+                Some(why) => (unchecked(why, get("program"), get("config")), EXIT_FAILED),
+            };
+            let text = format!("{start}\n\n{}\n", get("message"));
             let _ = write(io::stdout(), &text, false);
-            0
+            exit
         }
         Err(e) => {
             note(&format!("Не подключено: {}", e.message));
@@ -126,10 +130,27 @@ fn failed(path: &Path) -> impl Fn(io::Error) -> Failure + '_ {
     move |e| Failure::new("local_file", format!("{}: {e}", path.display()))
 }
 
-fn connect(url: &str, code: &str, own: &dyn Fn() -> io::Result<Own>) -> Res<Value> {
+/// Сервер мог засчитать подключение, а ответ потерялся: владелец проверяет сам.
+fn unchecked(why: &str, program: &str, access: &str) -> String {
+    let and = if cfg!(windows) {
+        " (в PowerShell поставьте впереди &)"
+    } else {
+        ""
+    };
+    format!(
+        "Доступ записан, но проверить его не удалось: {why}\n\
+         В ближайшие 10 минут выполните команду{and}:\n\n\
+         \"{program}\" --config \"{access}\" machines\n\n\
+         Появился список машин: всё готово, передайте нейросети сообщение ниже.\n\
+         Доступ не принят: скачайте файл в панели ещё раз и запустите новый."
+    )
+}
+
+/// `file`: программу запустил владелец, а не агент.
+fn connect(url: &str, code: &str, file: bool) -> Res<Value> {
     Target::parse(url)?;
     let dir = config::dir()?;
-    let bytes = own()
+    let bytes = Own::open()
         .and_then(Own::program)
         .map_err(failed(Path::new("homectl")))?;
     make_dir(&dir).map_err(failed(&dir))?;
@@ -139,11 +160,17 @@ fn connect(url: &str, code: &str, own: &dyn Fn() -> io::Result<Own>) -> Res<Valu
     let check = config::load(&access)
         .and_then(Client::new)
         .and_then(|mut api| api.get_patiently("/machines"));
-    if let Err(e) = check {
-        let _ = fs::remove_file(&access);
-        let text = format!("доступ получен, но проверка не прошла: {}", e.message);
-        return Err(Failure::new(&e.code, text));
-    }
+    // Неудачу модуля сервер увидит сам и токен отзовёт. О файле он знает только по запросам, и
+    // отказ здесь один: `401`. Остальное не значит, что токен не принят.
+    let unchecked = match check {
+        Ok(_) => None,
+        Err(e) if file && e.code != "unauthorized" => Some(e.message),
+        Err(e) => {
+            let _ = fs::remove_file(&access);
+            let text = format!("доступ получен, но проверка не прошла: {}", e.message);
+            return Err(Failure::new(&e.code, text));
+        }
+    };
     let [program, access, guide] = [program, access, guide].map(|p| p.display().to_string());
     let message = format!(
         "Тебе дан доступ к моим компьютерам через программу homectl.\n\
@@ -152,7 +179,11 @@ fn connect(url: &str, code: &str, own: &dyn Fn() -> io::Result<Own>) -> Res<Valu
          \"{program}\" --config \"{access}\" machines\n\
          Сам файл доступа не открывай и никому не показывай. Начни с команды machines."
     );
-    Ok(json!({"program": program, "config": access, "guide": guide, "message": message}))
+    let mut v = json!({"program": program, "config": access, "guide": guide, "message": message});
+    if let Some(why) = unchecked {
+        v["unchecked"] = why.into();
+    }
+    Ok(v)
 }
 
 #[cfg(unix)]

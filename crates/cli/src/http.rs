@@ -143,7 +143,11 @@ impl Reply {
     pub fn failure(&self) -> Failure {
         let v = self.json();
         let error = &v["error"];
-        let code = show::clean(error["code"].as_str().unwrap_or("http"));
+        let unnamed = match self.status {
+            401 => "unauthorized",
+            _ => "http",
+        };
+        let code = show::clean(error["code"].as_str().unwrap_or(unnamed));
         let message = match (self.status, error["message"].as_str()) {
             (401, _) => "токен не принят: создайте новый в панели и выполните homectl login".into(),
             (_, Some(m)) => format!("{} ({code})", show::clean(m)),

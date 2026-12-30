@@ -134,6 +134,7 @@ async fn host_gets_module_then_access() {
 
     let install = task(&mut agent, "core").await;
     assert_eq!(install.action, "module_install");
+    assert_eq!(install.timeout_ms, Some(600_000));
     assert_eq!(entry(&s, id).await["connect"]["installing"], true);
     // Описание модуля сервер знает из загруженного.
     let own = json!({"name": "assistant", "version": "0.2.0", "sha256": sha(b"client")});
@@ -254,6 +255,52 @@ async fn failure_takes_access_back_and_is_repeated() {
     assert_eq!(claim(&s, &lost).await.status, 404);
 }
 
+/// Описание модуля на машине без подписи и не называет код скрытым, другого описания нет.
+#[tokio::test]
+async fn code_is_hidden_without_manifest() {
+    let s = Server::new().await;
+    let (mut agent, _, machine) = s.machine("pc").await;
+    let own = json!({"name": "assistant", "version": "0.2.0", "sha256": sha(b"client")});
+    agent.json(json!({"t": "modules", "modules": [own]})).await;
+    let Some(Control::ModuleDescribe(_)) = agent.recv().await else {
+        panic!("манифест не спросили");
+    };
+    let text = text("0.2.0", b"client").replace(",\"secret\":true", "");
+    assert!(!text.contains("secret"));
+    let m = json!({"t": "module_manifest", "name": "assistant", "manifest": text});
+    agent.json(m).await;
+    agent.assert_alive().await;
+    create(&s, order(machine, Some(machine))).await;
+    let connect = task(&mut agent, "assistant").await;
+    nowhere(&s, &[connect.args["code"].as_str().unwrap()]).await;
+}
+
+/// База не приняла итог с первого раза: неудача всё равно отбирает доступ.
+#[tokio::test]
+async fn failure_is_saved_later() {
+    let s = Server::new().await;
+    upload(&s).await;
+    let (mut agent, _, machine) = s.machine("pc").await;
+    has_newer(&mut agent).await;
+    let id = create(&s, order(machine, Some(machine))).await;
+    let connect = task(&mut agent, "assistant").await;
+    let r = claim(&s, connect.args["code"].as_str().unwrap()).await;
+    let token = r.body["token"].as_str().unwrap().to_owned();
+    s.db()
+        .execute_batch(
+            "CREATE TRIGGER broken BEFORE UPDATE OF error_code ON assistants
+             BEGIN SELECT RAISE(ABORT, 'проверка'); END",
+        )
+        .unwrap();
+    fail(&mut agent, connect.id, "local_file").await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(entry(&s, id).await["connect"]["state"], "connecting");
+    s.db().execute_batch("DROP TRIGGER broken").unwrap();
+    wait(&s, id, "failed").await;
+    let r = s.llm(&token, "GET", "/machines", Value::Null).await;
+    assert_eq!(r.status, 401);
+}
+
 #[tokio::test]
 async fn file_connects_without_agent() {
     let s = Server::new().await;
@@ -281,7 +328,24 @@ async fn file_connects_without_agent() {
     assert_eq!(claim(&s, &first).await.status, 404, "прежний файл отменён");
     let r = claim(&s, &second).await;
     let token = r.body["token"].as_str().unwrap().to_owned();
-    assert_eq!(entry(&s, id).await["connect"]["state"], "waiting");
+    assert_eq!(entry(&s, id).await["connect"]["state"], "claimed");
+    // Срок вышел, а программа так и не пришла: токен не принимает ни один маршрут.
+    let until = |at: &str| {
+        let set = format!("UPDATE assistants SET code_until = {at} WHERE token_id = {id}");
+        s.db().execute(&set, []).unwrap();
+    };
+    until("1");
+    for path in ["/machines", "/modules", "/tasks", "/tokens", "/events"] {
+        let r = s.llm(&token, "GET", path, Value::Null).await;
+        assert!([401, 403].contains(&r.status), "{path}: {}", r.status);
+    }
+    let r = s.llm(&token, "GET", "/machines", Value::Null).await;
+    assert_eq!(code(&r), (401, "unauthorized"));
+    assert_eq!(
+        entry(&s, id).await["connect"]["error"]["code"],
+        "no_contact"
+    );
+    until("unixepoch() + 60");
     let r = s.llm(&token, "GET", "/machines", Value::Null).await;
     assert_eq!(r.status, 200);
     assert_eq!(entry(&s, id).await["connect"]["state"], "connected");

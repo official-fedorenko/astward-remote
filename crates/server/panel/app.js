@@ -321,7 +321,11 @@ const loaders = {
     // О том, что срок файла вышел, сервер сам не сообщает.
     const next = Math.min(...all.map((t) => t.connect?.until ?? Infinity));
     clearTimeout(fileEnds);
-    if (next < Infinity) fileEnds = setTimeout(() => refresh('tokens'), Math.max(1, next - nowS() + 1) * 1000);
+    if (next < Infinity) {
+      const left = next - nowS();
+      // Срок по здешним часам вышел, а сервер так не считает: часы спешат.
+      fileEnds = setTimeout(() => refresh('tokens'), (left > 0 ? left + 1 : 30) * 1000);
+    }
     return all;
   },
   async updates() { return arr((await api('GET', '/agent-updates')).updates).filter((x) => isObj(x) && typeof x.target === 'string'); },
@@ -2456,7 +2460,7 @@ function machineChecks(chosen = []) {
 }
 
 const TERMS = [[3600, '1 час'], [14400, '4 часа'], [86400, 'сутки'], ['', 'бессрочно']];
-const CONNECT = { new: 'Не подключена: файл ещё не скачан', waiting: 'Ждёт запуска файла', connecting: 'Подключается…', connected: 'Подключена', failed: 'Не подключена' };
+const CONNECT = { new: 'Не подключена: файл ещё не скачан', waiting: 'Ждёт запуска файла', claimed: 'Файл запущен, проверяется связь', connecting: 'Подключается…', connected: 'Подключена', failed: 'Не подключена' };
 
 async function connectAssistant() {
   const name = h('input', { maxlength: 128, autocomplete: 'off', placeholder: 'Codex' });
@@ -2530,7 +2534,8 @@ function connectBox(id) {
       return void fill(el, h('p', { class: 'error' }, own[code] ?? (byCode(code, c.error?.message) || 'Не получилось.')), h('div', { class: 'row' }, button('Повторить', again, 'primary')));
     }
     if (c.state === 'waiting') return void fill(el, h('p', null, `Файл скачан и ждёт запуска до ${when(c.until)}. Это окно покажет, когда нейросеть подключится.`), h('details', null, h('summary', null, 'Скачать другой файл'), h('p', null, 'Прежний файл перестанет действовать.'), file('Скачать заново')));
-    fill(el, c.state === 'failed' && h('p', { class: 'error' }, 'Файл не запустили вовремя, он больше не действует.'), file('Скачать файл'));
+    if (c.state === 'claimed') return void fill(el, h('p', null, `Файл запустили, но программа ещё не связалась с сервером. Если этого не случится до ${when(c.until)}, доступ пропадёт.`), h('details', null, h('summary', null, 'Скачать другой файл'), h('p', null, 'Прежний доступ пропадёт сразу.'), file('Скачать заново')));
+    fill(el, c.state === 'failed' && h('p', { class: 'error' }, c.error?.code === 'no_contact' ? 'Файл запустили, но программа не связалась с сервером. Доступ отменён, скачайте файл ещё раз.' : 'Файл не запустили вовремя, он больше не действует.'), file('Скачать файл'));
   };
   on('tokens', draw, over.signal);
   draw();
@@ -3019,7 +3024,7 @@ function drawChrome() {
 
 let bannerMark = '';
 function drawBanner() {
-  const full = arr(S.tokens).flatMap((t) => arr(t.modes).filter((x) => isObj(x) && x.mode === 'full' && !(x.expires_at && x.expires_at < nowS())).map((x) => [t, x]));
+  const full = arr(S.tokens).filter((t) => t.connect?.state !== 'failed').flatMap((t) => arr(t.modes).filter((x) => isObj(x) && x.mode === 'full' && !(x.expires_at && x.expires_at < nowS())).map((x) => [t, x]));
   const grants = arr(S.grants).filter((g) => g.expires_at > nowS());
   const mark = JSON.stringify([link.state, link.live, full.map(([t, x]) => [t.id, x]), grants, [...full.map(([, x]) => x), ...grants].map((x) => machineName(x.machine)), grants.map((g) => tokenName(g.token))]);
   if (mark === bannerMark) return;

@@ -281,6 +281,35 @@ fn failed_check_leaves_no_access() {
     silent(&out);
     assert_eq!(fail["t"], "fail");
     assert!(!home.file("codex.json").exists());
+
+    let (url, _) = server(401);
+    let out = home.run(&home.copy("refused", &tail(&url)), &[], "");
+    silent(&out);
+    assert!(!out.status.success());
+    assert!(!home.file("codex.json").exists());
+}
+
+/// Сервер мог уже засчитать подключение: файл доступа остаётся, но только у скачанного файла.
+#[test]
+fn unclear_check_keeps_access_of_file() {
+    let home = Home::new("unclear");
+    let (url, _) = server(500);
+    let (fail, _) = home.module(&url);
+    assert_eq!(fail["t"], "fail");
+    assert!(!home.file("codex.json").exists());
+
+    let (url, _) = server(500);
+    let out = home.run(&home.copy("lost", &tail(&url)), &[], "");
+    silent(&out);
+    assert!(!out.status.success());
+    let access = home.file("codex.json");
+    assert!(access.exists());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let command = format!("--config \"{}\" machines", access.display());
+    assert!(
+        text.contains(&command) && text.contains("10 минут"),
+        "{text}"
+    );
 }
 
 /// Без данных в конце всё как раньше: справка, и ничего не записано.
