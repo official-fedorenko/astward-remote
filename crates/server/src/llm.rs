@@ -2,6 +2,7 @@
 
 use crate::{
     api::{parse_id, stored_json, ApiError, IdPath, Json, Parsed},
+    assistants,
     auth::Actor,
     db::{self, Audit},
     machines, modules, queue, scripts, secret,
@@ -26,7 +27,7 @@ use std::{
 pub const PREFIX: &str = "hcl_";
 const GRANT_S: i64 = 15 * 60;
 const FULL_S: i64 = 3600;
-const MAX_FULL_S: i64 = 366 * 24 * 3600;
+pub const MAX_FULL_S: i64 = 366 * 24 * 3600;
 /// Незаконченные задачи одного токена: иначе он завалил бы владельца запросами.
 pub const MAX_OPEN: i64 = 100;
 // Пределы на токен: на том же диске живут журнал и задачи владельца.
@@ -95,9 +96,10 @@ pub fn scope(c: &Connection, token: i64) -> rusqlite::Result<(Vec<i64>, Value)> 
 
 pub fn listed(actions: &Value, module: &str, action: &str) -> bool {
     let name = format!("{module}.{action}");
-    actions
-        .as_array()
-        .is_some_and(|all| all.iter().any(|a| *a == "*" || *a == *name))
+    module != assistants::MODULE
+        && actions
+            .as_array()
+            .is_some_and(|all| all.iter().any(|a| *a == "*" || *a == *name))
 }
 
 /// Ключи по алфавиту: одинаковые аргументы дают одинаковую строку.
@@ -317,6 +319,7 @@ pub async fn tokens(State(app): State<Shared>) -> Result<Json, ApiError> {
                 out.push(json!({
                     "id": id, "name": name, "machines": machines_of(c, id)?,
                     "actions": stored_json(&actions), "modes": modes,
+                    "connect": assistants::state(c, id, at)?,
                 }));
             }
             Ok(out)
@@ -493,6 +496,7 @@ pub async fn stop(
     change(app, move |app, c, at, _| {
         c.execute("DELETE FROM grants", [])?;
         end_full(c, None)?;
+        assistants::forget_full(c)?;
         let tasks = queue::halt(app, c, None, at)?;
         let audit = Audit {
             detail: json!({"cancelled": tasks}),
@@ -825,22 +829,23 @@ mod tests {
             of("files", "live"),
             of("core", "uninstall"),
             of("core", "module_install"),
+            of("assistant", "connect"),
         ];
         let line = |at| asked.iter().map(|q| letter(&c, q, at)).collect::<String>();
-        assert_eq!(line(0), "rraaaaaddddd", "по умолчанию ask");
+        assert_eq!(line(0), "rraaaaadddddd", "по умолчанию ask");
         for (name, want) in [
-            ("off", "dddddddddddd"),
-            ("readonly", "rrdddddddddd"),
-            ("ask", "rraaaaaddddd"),
-            ("scripts", "rraaaaaddddd"),
-            ("full", "rrrrrrrddddd"),
+            ("off", "ddddddddddddd"),
+            ("readonly", "rrddddddddddd"),
+            ("ask", "rraaaaadddddd"),
+            ("scripts", "rraaaaadddddd"),
+            ("full", "rrrrrrrdddddd"),
         ] {
             mode(&c, name, None);
             assert_eq!(line(0), want, "{name}");
         }
         mode(&c, "full", Some(100));
-        assert_eq!(line(99), "rrrrrrrddddd");
-        assert_eq!(line(100), "rraaaaaddddd");
+        assert_eq!(line(99), "rrrrrrrdddddd");
+        assert_eq!(line(100), "rraaaaadddddd");
         // Подпись не подтверждена: пометке «безопасно» верить нельзя.
         c.execute("UPDATE modules SET signed = 0", []).unwrap();
         assert_eq!(letter(&c, &of("files", "list"), 100), 'a');

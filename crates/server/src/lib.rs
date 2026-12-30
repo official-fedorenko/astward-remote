@@ -3,6 +3,7 @@
 mod agent_conn;
 mod api;
 mod artifacts;
+mod assistants;
 mod auth;
 mod db;
 mod enroll;
@@ -124,6 +125,7 @@ pub(crate) struct App {
     key: Keypair,
     hub: hub::Hub,
     logins: auth::Logins,
+    claims: std::sync::Mutex<auth::Attempts>,
     pending: net::PendingLimit,
     pairings: pair::Pairings,
     timing: Timing,
@@ -180,6 +182,7 @@ pub async fn start(config: Config) -> Res<Running> {
         key,
         hub: hub::Hub::new(config.timing.task_grace),
         logins: auth::Logins::new(auth::known_addresses(&conn, now())?),
+        claims: Default::default(),
         pending: net::PendingLimit::default(),
         pairings: pair::Pairings::new(tokio::runtime::Handle::current()),
         timing: config.timing,
@@ -205,7 +208,8 @@ pub async fn start(config: Config) -> Res<Running> {
             modules::recheck_signatures(c, sign_key)?;
             c.execute("DELETE FROM artifacts WHERE complete = 0", [])?;
             // Процесс, который вёл эти задачи, уже не существует.
-            tasks::lose_all_unfinished(c, now())
+            tasks::lose_all_unfinished(c, now())?;
+            assistants::interrupted(c, now())
         })
         .await?;
 

@@ -1,7 +1,8 @@
 [package]
 name = "homectl-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+description = "Astward Remote: управление компьютерами"
 
 [[bin]]
 name = "homectl"
@@ -9,6 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 getrandom.workspace = true
+# Обе маленькие и без новых крейтов: протокол модулей и хвост файла из панели.
+homectl-module-sdk.workspace = true
+homectl-proto.workspace = true
 serde_json.workspace = true
 sha2 = { version = "0.11", default-features = false }
 

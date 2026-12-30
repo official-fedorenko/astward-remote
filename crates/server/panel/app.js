@@ -211,10 +211,17 @@ const CODES = {
   unsupported: 'На этой системе управление экраном не работает.',
   secret_args: 'В этой команде скрытый текст: сохранить её или разрешить навсегда нельзя.',
   black_screen: 'Экран полностью чёрный: он выключен или закрыт от захвата.',
+  no_assistant_module: 'На сервере нет модуля assistant для этой системы. Загрузите его в разделе «Модули».',
+  button_only: 'Нейросеть подключается только кнопкой в разделе «Ассистент».',
+  already_connected: 'Она уже подключается или подключена.',
+  bad_code: 'Код подключения устарел или уже использован.',
+  local_file: 'Не удалось записать файлы на том компьютере.',
+  network: 'Программа на том компьютере не смогла связаться с панелью.',
+  interrupted: 'Сервер перезапустился посреди подключения.',
   too_many_attempts: 'Слишком много попыток входа. Подождите 15 минут.',
 };
 /** Коды, у которых подробности от сервера или модуля говорят больше, чем наш текст. */
-const DETAILED = new Set(['bad_args', 'internal', 'no_privilege', 'module_crashed', 'bad_result', 'bad_module', 'denied_by_local_policy', 'too_large', 'unknown_module', 'unknown_action']);
+const DETAILED = new Set(['bad_args', 'internal', 'no_privilege', 'module_crashed', 'bad_result', 'bad_module', 'denied_by_local_policy', 'too_large', 'unknown_module', 'unknown_action', 'local_file', 'network']);
 
 function byCode(code, message) {
   const known = CODES[code];
@@ -297,6 +304,7 @@ async function api(method, path, body, opt) {
 
 const S = { grants: null, updates: null, machines: null, modules: null, approvals: null, tokens: null, rules: null, scripts: null, installers: null, pairings: null };
 const failed = {};
+let fileEnds;
 const queue = {};
 
 const loaders = {
@@ -308,7 +316,14 @@ const loaders = {
     S.grants = arr(r.grants).filter(isObj);
     return arr(r.approvals).filter(isObj);
   },
-  async tokens() { return arr((await api('GET', '/tokens')).tokens).filter(isObj); },
+  async tokens() {
+    const all = arr((await api('GET', '/tokens')).tokens).filter(isObj);
+    // О том, что срок файла вышел, сервер сам не сообщает.
+    const next = Math.min(...all.map((t) => t.connect?.until ?? Infinity));
+    clearTimeout(fileEnds);
+    if (next < Infinity) fileEnds = setTimeout(() => refresh('tokens'), Math.max(1, next - nowS() + 1) * 1000);
+    return all;
+  },
   async updates() { return arr((await api('GET', '/agent-updates')).updates).filter((x) => isObj(x) && typeof x.target === 'string'); },
   async installers() { const r = await api('GET', '/installers'); return isObj(r) ? r : {}; },
   async pairings() { return arr((await api('GET', '/pairings')).pairings).filter(isObj); },
@@ -2081,6 +2096,9 @@ function argsForm(specs, initial = {}) {
   };
 }
 
+/** Этот модуль подключает нейросети, запускает его только кнопка в «Ассистенте». */
+const CONNECTS = 'assistant';
+
 function actTab({ id, signal }) {
   const el = h('div', { class: 'stack' });
   let sig = null;
@@ -2089,7 +2107,7 @@ function actTab({ id, signal }) {
     const wait = stateOf('modules', 'Действия модулей появятся здесь, когда сервер научится отдавать их описания.');
     if (wait) { sig = null; return void fill(el, wait); }
     if (!m) return;
-    const mods = arr(m.modules).filter((x) => isObj(x) && !x.disabled).map((x) => [x, manifestOf(x, id)]);
+    const mods = arr(m.modules).filter((x) => isObj(x) && !x.disabled && x.name !== CONNECTS).map((x) => [x, manifestOf(x, id)]);
     // Заполненную форму не пересобираем, пока описания те же.
     const mark = JSON.stringify(mods.map(([x, man]) => [x.name, x.signed, man]));
     if (mark === sig) return;
@@ -2288,10 +2306,11 @@ const ACTIONS = {
   'agent.upload': 'Сборка агента загружена на сервер', 'machine.update_offer': 'Обновление агента отправлено', 'machine.update_result': 'Результат обновления агента', 'token.create': 'Токен создан', 'token.delete': 'Токен удалён', 'llm.mode': 'Режим ассистента изменён',
   'llm.stop': 'Стоп: доступ ассистента остановлен', 'llm.decision': 'Ответ на запрос ассистента', 'llm.rule.delete': 'Разрешение «всегда» отозвано', 'llm.grant.delete': 'Разрешение на 15 минут отозвано',
   'installer.create': 'Создан файл без кода', 'installer.revoke': 'Файл без кода отозван', 'installer.pairing': 'Приём подключений по коду', 'pair.request': 'Компьютер просит подключиться', 'pair.accept': 'Компьютер подключён по коду', 'pair.deny': 'Заявка компьютера отклонена',
+  'assistant.create': 'Начато подключение нейросети', 'assistant.file': 'Создан файл для подключения нейросети', 'assistant.claim': 'Нейросеть получила доступ',
   'admin.reset': 'Пароль и код панели сброшены', 'task.refused': 'Задача ассистента отклонена',
   'script.create': 'Сценарий создан', 'script.update': 'Сценарий изменён', 'script.delete': 'Сценарий удалён',
 };
-const ACTORS = { panel: 'панель', server: 'сервер', agent: 'агент', local: 'на самом сервере' };
+const ACTORS = { assistant: 'программа homectl', panel: 'панель', server: 'сервер', agent: 'агент', local: 'на самом сервере' };
 
 function auditView({ signal }) {
   const p = pages({
@@ -2395,21 +2414,23 @@ function llmView({ signal }) {
     const mark = JSON.stringify([S.tokens, arr(S.machines).map((m) => [m.id, m.name])]);
     if (mark === sig) return;
     sig = mark;
-    fill(list, S.tokens.length ? S.tokens.map(tokenCard) : h('li', null, note('Токенов нет. Токен даёт ассистенту доступ к выбранным машинам; на опасные действия он по умолчанию спрашивает разрешение.')));
+    fill(list, S.tokens.length ? S.tokens.map(tokenCard) : h('li', null, note('Пока ничего не подключено. Нажмите «Подключить нейросеть»: она получит доступ к выбранным машинам, а на опасные действия будет спрашивать разрешение. «Новый токен» нужен для своих программ.')));
   };
   const setMode = async (t, mid, mode, ttl) => { await api('PUT', `/tokens/${t.id}/modes/${mid}`, mode === 'full' ? { mode, ttl_s: ttl } : { mode }); refresh('approvals'); await refresh('tokens'); };
   const tokenCard = (t) => h('li', { class: 'card' },
     h('div', { class: 'row' }, h('h2', { class: 'grow' }, bdi(t.name)), button('Удалить', async () => {
       if (await confirmBox('Удалить токен?', h('p', null, bdi(t.name), ' сразу потеряет доступ. Вернуть этот же токен нельзя, только создать новый.'), 'Удалить', () => api('DELETE', `/tokens/${t.id}`))) { refresh('tokens'); refresh('approvals'); }
     }, 'quiet danger')),
-    h('p', { class: 'muted wrap' }, 'Действия: ', Array.isArray(t.actions) ? t.actions.includes('*') ? 'любые' : t.actions.map(clean).join(', ') || 'никакие' : 'любые'),
-    h('ul', { class: 'list' }, arr(t.machines).map((mid) => {
+    isObj(t.connect) && h('div', { class: 'row' }, h('span', { class: `grow ${t.connect.state === 'failed' ? 'error' : 'muted'}` }, CONNECT[t.connect.state] ?? clean(t.connect.state)),
+      (t.connect.state !== 'connected' || t.connect.result) && button(t.connect.state === 'connected' ? 'Сообщение для нейросети' : t.connect.state === 'connecting' ? 'Показать' : 'Продолжить', () => connectBox(t.id))),
+    (!isObj(t.connect) || t.connect.state === 'connected') && h('p', { class: 'muted wrap' }, 'Действия: ', Array.isArray(t.actions) ? t.actions.includes('*') ? 'любые' : t.actions.map(clean).join(', ') || 'никакие' : 'любые'),
+    (!isObj(t.connect) || t.connect.state === 'connected') && h('ul', { class: 'list' }, arr(t.machines).map((mid) => {
       const now = modeOf(t, mid);
       const s = select(MODES, now.mode, { 'aria-label': `Режим: ${machineName(mid)}`, async onchange() {
         const mode = s.value;
         try {
           if (mode === 'full') {
-            const ttl = select([[3600, '1 час'], [14400, '4 часа'], [86400, 'сутки'], ['', 'бессрочно']], 3600);
+            const ttl = select(TERMS, 3600);
             const ok = await dialog({ title: 'Включить полный доступ?', danger: true, ok: 'Включить', body: [h('p', null, bdi(t.name), ' сможет выполнять на машине ', machineName(mid), ' любые команды без вопросов.'), field('На сколько', ttl)],
               submit: () => setMode(t, mid, mode, ttl.value ? Number(ttl.value) : null) });
             if (!ok) s.value = now.mode;
@@ -2420,9 +2441,10 @@ function llmView({ signal }) {
     })));
   on('tokens', draw, signal);
   on('machines', draw, signal);
+  if (!S.modules) refresh('modules');
   refresh('tokens');
   draw();
-  return { title: 'Ассистент', el: [h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Ассистент'), stopButton(), h('button', { type: 'button', class: 'primary', onclick: addToken }, 'Новый токен')),
+  return { title: 'Ассистент', el: [h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Ассистент'), stopButton(), button('Подключить нейросеть', connectAssistant, 'primary'), button('Новый токен', addToken)),
     list, h('details', null, h('summary', null, 'Что значат режимы'), h('dl', { class: 'facts' }, [
       ['Выключен', 'ассистент не может ничего'], ['Только безопасное', 'опасные действия отклоняются'], ['Спрашивать', 'опасные действия ждут вашего подтверждения'],
       ['Сценарии', 'сохранённые вами сценарии выполняются, остальное спрашивает'], ['Полный доступ', 'всё выполняется без вопросов']].map(([k, v]) => [h('dt', null, k), h('dd', null, v)])))] };
@@ -2433,10 +2455,92 @@ function machineChecks(chosen = []) {
   return { el: h('fieldset', { class: 'field' }, h('legend', null, 'Машины'), all.length ? all.map((x) => x.el) : h('p', { class: 'muted' }, 'Машин пока нет.')), read: () => all.filter((x) => x.box.checked).map((x) => x.id) };
 }
 
+const TERMS = [[3600, '1 час'], [14400, '4 часа'], [86400, 'сутки'], ['', 'бессрочно']];
+const CONNECT = { new: 'Не подключена: файл ещё не скачан', waiting: 'Ждёт запуска файла', connecting: 'Подключается…', connected: 'Подключена', failed: 'Не подключена' };
+
+async function connectAssistant() {
+  const name = h('input', { maxlength: 128, autocomplete: 'off', placeholder: 'Codex' });
+  const all = arr(S.machines);
+  const hosts = [...all.filter((m) => m.online), ...all.filter((m) => !m.online)];
+  const host = select([...hosts.map((m) => [m.id, `${clean(m.name)}${m.online ? '' : ' (не в сети)'}`]), ['', 'На другом компьютере, скачаю файл']], hosts[0]?.online ? hosts[0].id : '');
+  const machines = machineChecks();
+  machines.el.querySelector('legend').textContent = 'Какими машинами управляет';
+  const term = field('На сколько', select(TERMS, 3600));
+  const ttl = term.querySelector('select');
+  const full = h('div', { class: 'stack', hidden: true }, term, h('div', { class: 'note warn' }, 'Нейросеть сможет выполнять на отмеченных машинах любые команды без вопросов: менять и удалять файлы, ставить программы. Прервать можно кнопкой «Стоп».'));
+  const mode = select([['ask', 'Спрашивать'], ['full', 'Полный доступ']], 'ask', { onchange() { full.hidden = mode.value !== 'full'; } });
+  const made = await dialog({
+    title: 'Подключить нейросеть', ok: 'Подключить',
+    body: [field('Имя', name, 'Любое, чтобы отличать её от других.'), field('Где она работает', host), machines.el, field('Режим', mode, '«Спрашивать»: опасные действия ждут вашего подтверждения.'), full,
+      h('p', { class: 'muted' }, 'Нейросеть, которая запускает команды от вашего имени, может прочитать и другие файлы в папке .homectl на своём компьютере.')],
+    async submit() {
+      if (!name.value.trim()) throw new Error('Введите имя.');
+      const ids = machines.read();
+      if (!ids.length) throw new Error('Отметьте хотя бы одну машину.');
+      return api('POST', '/assistants', { name: name.value.trim(), machines: ids, mode: mode.value, ttl_s: mode.value === 'full' && ttl.value ? Number(ttl.value) : null, host: host.value ? Number(host.value) : null });
+    },
+  });
+  if (!made) return;
+  await refresh('tokens');
+  await connectBox(made.id);
+}
+
+/** Как идёт подключение; окно можно закрыть и открыть снова. */
+function connectBox(id) {
+  const over = new AbortController();
+  const el = h('div', { class: 'stack', role: 'status' });
+  const targets = arr(S.modules).filter((m) => m.name === CONNECTS && m.uploaded && m.signed);
+  const systems = [...new Set(targets.map((m) => m.target))].sort((a, b) => Number(b.includes('-windows')) - Number(a.includes('-windows')));
+  const target = select(systems.map((t) => [t, platform(t)]), systems[0]);
+  const again = async () => {
+    await api('POST', `/assistants/${id}/repeat`);
+    await refresh('tokens');
+  };
+  const download = async () => {
+    try {
+      const r = await request('POST', `/assistants/${id}/file`, { target: target.value }, { timeout: 300000 });
+      const blob = await r.blob().catch(() => { throw new ApiError(0, 'offline', 'Связь оборвалась, файл не скачан.'); });
+      saveAs(blob, target.value.includes('-linux') ? 'astward-remote-connect' : 'astward-remote-connect.exe');
+    } finally { await refresh('tokens'); }
+  };
+  const file = (text) => !systems.length ? note(CODES.no_assistant_module) : [systems.length > 1 && field('Система на том компьютере', target), h('div', { class: 'row' }, button(text, download, 'primary')),
+    h('p', null, 'На том компьютере откройте файл двойным щелчком. Если Windows покажет синее окно, нажмите «Подробнее», затем «Выполнить в любом случае». В Linux запустите его в терминале: ', h('code', null, 'chmod +x astward-remote-connect && ./astward-remote-connect')),
+    h('p', { class: 'muted' }, 'Файл действует один час и один раз. Не пересылайте его чужим: кто его запустит первым, тот и получит доступ.')];
+  let mark = '';
+  const draw = () => {
+    const t = arr(S.tokens).find((x) => x.id === id);
+    const c = t?.connect;
+    const next = JSON.stringify([c ?? null]);
+    if (next === mark) return;
+    mark = next;
+    if (!isObj(c)) return void fill(el, h('p', null, 'Этой записи больше нет.'));
+    if (c.state === 'connecting') {
+      const where = machineName(c.host);
+      return void fill(el, h('p', null, c.installing ? `Ставлю модуль на машину ${where}…` : `Подключаю на машине ${where}…`), h('p', { class: 'muted' }, 'Обычно это меньше минуты. Окно можно закрыть, подключение продолжится.'));
+    }
+    if (c.state === 'connected') {
+      const text = typeof c.result?.message === 'string' ? c.result.message : '';
+      if (!text) return void fill(el, h('p', null, 'Подключена. Сообщение для нейросети напечатала программа на том компьютере.'));
+      const line = h('textarea', { readonly: true, rows: 8, 'aria-label': 'Сообщение для нейросети', value: text, onfocus() { this.select(); } });
+      return void fill(el, h('p', null, 'Готово. Отправьте нейросети это сообщение:'), line, h('div', { class: 'row' }, button('Скопировать', () => copy(line.value), 'primary')));
+    }
+    if (c.state === 'failed' && c.host) {
+      const code = String(c.error?.code ?? '');
+      const own = { no_user_session: 'На том компьютере никто не вошёл в систему. Войдите в Windows и повторите.', timeout: 'Компьютер не успел ответить.', lost: 'Связь с компьютером оборвалась.', cancelled: 'Подключение отменили.', expired: 'Компьютер не в сети.' };
+      return void fill(el, h('p', { class: 'error' }, own[code] ?? (byCode(code, c.error?.message) || 'Не получилось.')), h('div', { class: 'row' }, button('Повторить', again, 'primary')));
+    }
+    if (c.state === 'waiting') return void fill(el, h('p', null, `Файл скачан и ждёт запуска до ${when(c.until)}. Это окно покажет, когда нейросеть подключится.`), h('details', null, h('summary', null, 'Скачать другой файл'), h('p', null, 'Прежний файл перестанет действовать.'), file('Скачать заново')));
+    fill(el, c.state === 'failed' && h('p', { class: 'error' }, 'Файл не запустили вовремя, он больше не действует.'), file('Скачать файл'));
+  };
+  on('tokens', draw, over.signal);
+  draw();
+  return dialog({ title: 'Подключение нейросети', body: el, ok: null, cancel: 'Закрыть', onclose: () => over.abort() });
+}
+
 async function addToken() {
   const name = h('input', { maxlength: 128, autocomplete: 'off', placeholder: 'Claude' });
   const machines = machineChecks();
-  const names = [...new Set([...arr(S.modules).flatMap((m) => m.actions.filter((a) => !a.interactive).map((a) => `${m.name}.${a.name}`)), 'core.wol'])].sort();
+  const names = [...new Set([...arr(S.modules).filter((m) => m.name !== CONNECTS).flatMap((m) => m.actions.filter((a) => !a.interactive).map((a) => `${m.name}.${a.name}`)), 'core.wol'])].sort();
   const sum = h('summary');
   const tally = () => { sum.textContent = `Действия: отмечено ${acts.filter((x) => x.box.checked).length} из ${acts.length}`; };
   const acts = names.map((n) => ({ n, ...check(h('code', null, clean(n)), { checked: true, onchange: () => tally() }) }));
@@ -2491,7 +2595,7 @@ function scriptsView({ signal }) {
   const edit = async (s) => {
     if (!S.modules) await refresh('modules');
     const acts = new Map();
-    for (const m of arr(S.modules)) for (const a of m.actions) if (!a.interactive && !a.input && !a.args.some((x) => x.secret)) acts.set(`${m.name}.${a.name}`, [m, a]);
+    for (const m of arr(S.modules)) for (const a of m.actions) if (m.name !== CONNECTS && !a.interactive && !a.input && !a.args.some((x) => x.secret)) acts.set(`${m.name}.${a.name}`, [m, a]);
     if (s && !acts.has(`${s.module}.${s.action}`)) acts.set(`${s.module}.${s.action}`, [{ name: s.module, title: '' }, { name: s.action, title: '', args: Object.keys(s.args ?? {}).map((n) => ({ name: n, title: '', type: 'json', required: false })) }]);
     if (!acts.size) throw new Error('Сервер пока не отдал описания модулей, выбирать не из чего.');
     const name = h('input', { value: s?.name ?? '', maxlength: 128, autocomplete: 'off' });

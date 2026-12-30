@@ -2,6 +2,7 @@
 
 use crate::{
     api::{detached, ApiError, Json, Parsed},
+    assistants,
     db::{self, Audit},
     init::MAX_PASSWORD,
     llm,
@@ -125,12 +126,12 @@ async fn heavy<T: Send + 'static>(
 }
 
 #[derive(Default)]
-struct Attempts(Vec<(Instant, IpAddr)>);
+pub struct Attempts(Vec<(Instant, IpAddr)>);
 
 impl Attempts {
     /// Попытка заранее считается неудачной, иначе параллельные запросы обошли бы предел.
     /// Возвращает число неудач со всех адресов.
-    fn reserve(&mut self, at: Instant, ip: IpAddr) -> Option<usize> {
+    pub fn reserve(&mut self, at: Instant, ip: IpAddr) -> Option<usize> {
         self.0.retain(|(t, _)| at.duration_since(*t) < WINDOW);
         let key = rate_key(ip);
         if self.0.iter().filter(|(_, k)| *k == key).count() >= MAX_PER_ADDR {
@@ -140,7 +141,7 @@ impl Attempts {
         Some(self.0.len())
     }
 
-    fn succeeded(&mut self, ip: IpAddr) {
+    pub fn succeeded(&mut self, ip: IpAddr) {
         let key = rate_key(ip);
         self.0.retain(|(_, k)| *k != key);
     }
@@ -152,7 +153,7 @@ pub struct Login {
     totp: String,
 }
 
-fn too_many(message: &str) -> ApiError {
+pub fn too_many(message: &str) -> ApiError {
     ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", message)
 }
 
@@ -350,9 +351,19 @@ pub async fn session_or_token(
     }
     let ip = client_ip(peer.0, request.headers());
     let app = &state.0;
-    let found = app.db.call(move |c| llm::find(c, &token)).await;
-    let (id, name) = match found {
-        Ok(Some(found)) => found,
+    let found = app.db.call(move |c| {
+        let Some((id, name)) = llm::find(c, &token)? else {
+            return Ok(None);
+        };
+        Ok(Some((id, name, assistants::used(c, id, now())?)))
+    });
+    let (id, name) = match found.await {
+        Ok(Some((id, name, first))) => {
+            if first {
+                app.events.token(id);
+            }
+            (id, name)
+        }
         Ok(None) => return ApiError::unauthorized().into_response(),
         Err(_) => return ApiError::internal().into_response(),
     };

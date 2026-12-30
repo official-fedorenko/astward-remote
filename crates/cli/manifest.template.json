@@ -1,0 +1,9 @@
+{
+ "component": "module", "name": "assistant", "api": 1, "title": "Подключение нейросети",
+ "actions": [
+  {"name": "connect", "title": "Подключить нейросеть", "dangerous": true, "args": [
+    {"name": "url", "type": "string", "required": true, "title": "Адрес панели"},
+    {"name": "code", "type": "string", "required": true, "secret": true, "title": "Одноразовый код"}
+  ]}
+ ]
+}

@@ -841,9 +841,11 @@ dependencies = [
 
 [[package]]
 name = "homectl-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
+ "homectl-module-sdk",
+ "homectl-proto",
  "libc",
  "native-tls",
  "rustls",

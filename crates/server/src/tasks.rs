@@ -2,7 +2,7 @@
 
 use crate::{
     api::{detached, parse_id, stored_json, ApiError, IdPath, Json, Parsed},
-    artifacts,
+    artifacts, assistants,
     auth::Actor,
     db::{self, Audit},
     hub::{Buf, Output, Unfinished},
@@ -116,6 +116,8 @@ pub fn check_action(module: &str, action: &str, args: &Value) -> Result<(), ApiE
             // Для установки и удаления модулей есть /machines/{id}/modules.
             _ => return Err(ApiError::not_supported("это действие core")),
         }
+    } else if module == assistants::MODULE {
+        return Err(assistants::only_by_button());
     } else if !valid_module_name(module) {
         return Err(ApiError::bad_request("module: неверное имя"));
     }
@@ -519,6 +521,9 @@ fn record(
             let Some(s) = scripts::load(c, id)? else {
                 return Ok(Err(ApiError::not_found()));
             };
+            if s.module == assistants::MODULE {
+                return Ok(Err(assistants::only_by_button()));
+            }
             machines.retain(|m| s.machines.contains(m));
             if machines.is_empty() {
                 return Ok(Err(ApiError::bad_request("сценарий не для этой машины")));
@@ -1242,6 +1247,7 @@ mod tests {
             json!({"module": "exec"}),
             json!({"module": "../x", "action": "run"}),
             json!({"module": "core", "action": "module_install"}),
+            json!({"module": "assistant", "action": "connect"}),
             json!({"module": "core", "action": "wol", "args": {"mac": "x"}}),
             json!({"module": "exec", "action": "run", "timeout_ms": 0}),
             json!({"module": "exec", "action": "run", "timeout_ms": 86_400_001}),

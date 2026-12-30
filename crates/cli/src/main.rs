@@ -5,6 +5,7 @@
 
 mod args;
 mod config;
+mod connect;
 mod files;
 mod http;
 // Создавать файл, доступный только владельцу, уже умеет homectl-sign.
@@ -78,7 +79,11 @@ impl Output {
 }
 
 fn main() {
+    homectl_module_sdk::only_system_dlls();
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    if raw.is_empty() {
+        connect::if_asked();
+    }
     // До разбора: ошибка в аргументах тоже должна быть в JSON.
     let as_json = args::wants_json(&raw);
     let exit = match args::parse(raw).and_then(run) {
@@ -113,7 +118,7 @@ fn main() {
 }
 
 /// Без `println!`: он паникует, когда вывод не принимают.
-fn write(mut out: impl Write + IsTerminal, text: &str, raw: bool) -> io::Result<()> {
+pub fn write(mut out: impl Write + IsTerminal, text: &str, raw: bool) -> io::Result<()> {
     let cleaned;
     let mut text = text;
     if !raw && out.is_terminal() {

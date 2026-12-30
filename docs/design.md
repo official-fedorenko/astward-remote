@@ -124,6 +124,9 @@ API (только cookie, токенам LLM `403` или `404`, как у пр�
 | `PATCH /api/v1/machines/{id}` `{"name","groups"}`, `DELETE` | переименовать, отозвать ключ |
 | `GET/POST/DELETE /api/v1/tokens` | токены LLM `hcl_<43 символа>`: `name`, `machines`, `actions`; показывается один раз |
 | `PUT /api/v1/tokens/{id}/modes/{machine}` `{"mode","ttl_s"}` | режим LLM |
+| `POST /api/v1/assistants` `{"name","machines","mode":"ask|full","ttl_s","host"}` | подключить нейросеть (connect.md) → `{"id"}`, это и id токена |
+| `POST /api/v1/assistants/{id}/repeat`, `/file` `{"target"}` | подключить снова; файл с новым кодом |
+| `POST /api/v1/assistants/claim` `{"code"}` | без входа: код → `{"id","name","token"}`; любой негодный код `404 bad_code`, после пяти неудач за 15 минут `429` |
 | `POST /api/v1/llm/stop` | «Стоп» |
 | `GET /api/v1/approvals`, `POST /api/v1/approvals/{id}` `{"decision":"once|always|15m|deny"}` | подтверждения |
 | `GET/POST/PUT/DELETE /api/v1/scripts` | сценарии: `name`, `module`, `action`, `args` |
@@ -145,6 +148,8 @@ API (только cookie, токенам LLM `403` или `404`, как у пр�
   Действие с незнакомым `live`: `501 not_supported`.
 - `DELETE /approvals/rules/{id}` отзывает «всегда»; `DELETE /approvals/grants/{token}/{machine}` отзывает «15 минут».
 - `GET /tokens`: `{"tokens":[{"id","name","machines":[id],"actions":["exec.run"],"modes":[{"machine","mode","expires_at","after"}]}]}`; `after` есть только у `full`: режим, который вернётся после срока и после «Стоп»; нет записи в `modes` значит `ask`. `POST` отвечает `{"id","token"}`. `actions` пустой: никаких, `"*"`: все.
+  `connect`: `null` или `{"state","host","mode","ttl_s","until","installing","error":{"code","message"},"result"}`, если нейросеть подключали кнопкой. `state`: `new` (файл ещё не скачан),
+  `waiting` (файл ждёт запуска до `until`), `connecting`, `connected`, `failed`. `result`: ответ модуля, `message` это сообщение для нейросети.
 - `PUT .../modes/{machine}`: `ttl_s` только для `full`; `null` бессрочно, без поля 3600.
 - `GET /scripts`: `{"scripts":[{"id","name","module","action","args","run_as","machines":[id]}]}`.
 - `/events`: `{"t","id"}`, `t`: `machine`, `task`, `approval`, `token`, `script`, `module`, без `id` ещё `pairing` и `installer`.
@@ -166,6 +171,7 @@ API (только cookie, токенам LLM `403` или `404`, как у пр�
   `homectl machines`, `run <машина> <команда>`, `ps`, `ls`, `get`, `put`, `screenshot`, `task <id>`, `cancel <id>`; `--json`.
 - Работает токеном LLM и подчиняется его режиму: в `ask` ждёт подтверждения в панели и сообщает об этом. Обхода режимов нет.
 - Адрес и токен лежат в `%USERPROFILE%\.homectl\client.json` (доступ только владельцу); токен вводится через stdin, не аргументом, и не печатается.
+- Та же программа под именем `assistant` это модуль, а с данными в конце файл из панели: connect.md.
 
 ## Агент
 

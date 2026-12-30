@@ -3,6 +3,8 @@
 pub mod frame;
 pub mod msg;
 pub mod setup;
+mod tail;
+pub mod ticket;
 pub mod traits;
 
 pub use frame::{Frame, FrameError};

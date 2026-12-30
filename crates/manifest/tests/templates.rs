@@ -42,6 +42,15 @@ fn templates_are_valid() {
     assert_eq!(write.input, Some(Input::File));
     assert_eq!(safe(&load!("processes")), ["list"]);
     assert_eq!(safe(&load!("screenshot")), ["list"]);
+    let template = include_str!("../../cli/manifest.template.json");
+    let assistant = load("assistant", template);
+    assert!(safe(&assistant).is_empty());
+    let connect = assistant.action("connect").unwrap();
+    let secret = connect.args.iter().filter(|a| a.secret);
+    assert_eq!(
+        secret.map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        ["code"]
+    );
     let screen = load!("screen");
     assert_eq!(safe(&screen), ["info"]);
     let interactive = screen.actions.iter().filter(|a| a.interactive);

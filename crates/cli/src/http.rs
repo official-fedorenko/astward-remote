@@ -161,7 +161,7 @@ impl Reply {
         }
     }
 
-    fn into_json(self) -> Res<Value> {
+    pub fn into_json(self) -> Res<Value> {
         if !self.ok() {
             return Err(self.failure());
         }
@@ -208,6 +208,14 @@ pub struct Client {
 type Take<'a> = &'a mut dyn FnMut(u16, &[u8]) -> io::Result<()>;
 
 impl Client {
+    /// Без токена: для обмена кода.
+    pub fn anonymous(url: &str) -> Res<Self> {
+        Self::new(Config {
+            url: url.to_owned(),
+            token: String::new(),
+        })
+    }
+
     pub fn new(config: Config) -> Res<Self> {
         Ok(Self {
             target: Target::parse(&config.url)?,
@@ -403,13 +411,16 @@ fn write_request(
     r: &Request,
 ) -> io::Result<()> {
     let mut head = format!(
-        "{} /api/v1{} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\
+        "{} /api/v1{} HTTP/1.1\r\nHost: {}\r\n\
          User-Agent: homectl/{}\r\nAccept: */*\r\n",
         r.method,
         r.path,
         target.header(),
         env!("CARGO_PKG_VERSION")
     );
+    if !token.is_empty() {
+        head += &format!("Authorization: Bearer {token}\r\n");
+    }
     if let Some(kind) = r.kind {
         head += &format!("Content-Type: {kind}\r\n");
     }

@@ -65,6 +65,9 @@ for os in linux windows; do
     [ "$m$os" = screenlinux ] && continue
     pack module "$m" "$r/$m$e" "modules/$m/manifest.template.json" "$(version "modules/$m")" "$d/modules/$m"
   done
+  # Модуль подключения нейросети это сам клиент под другим именем (docs/connect.md).
+  cp "$r/homectl$e" "$r/assistant$e"
+  pack module assistant "$r/assistant$e" crates/cli/manifest.template.json "$(version crates/cli)" "$d/modules/assistant"
 done
 printf '%s\n' "$kind" "$HOMECTL_SIGN_PUBKEY" > "$new/KEY"; echo "$commit" > "$new/COMMIT"
 rm -f "$out/COMMIT"; mv -f "$new/KEY" "$out/KEY"

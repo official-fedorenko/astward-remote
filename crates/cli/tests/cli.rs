@@ -95,7 +95,12 @@ fn serve(tcp: TcpStream, log: &Mutex<Vec<Seen>>, handler: &Handler) {
             let found = head.iter().find_map(|l| l.strip_prefix(name));
             found.unwrap_or_default().to_owned()
         };
-        assert_eq!(header("Authorization: "), format!("Bearer {TOKEN}"));
+        let wanted = if head[0].contains("/assistants/claim ") {
+            String::new()
+        } else {
+            format!("Bearer {TOKEN}")
+        };
+        assert_eq!(header("Authorization: "), wanted);
         let mut body = vec![0; header("Content-Length: ").parse().unwrap_or(0)];
         r.read_exact(&mut body).unwrap();
         let line = head[0].strip_suffix(" HTTP/1.1").unwrap();

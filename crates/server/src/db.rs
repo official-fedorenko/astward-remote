@@ -230,6 +230,23 @@ UPDATE machines SET invite_id = (SELECT json_extract(detail, '$.invite') FROM au
 ",
     // `secret`: в `args` скрытый вид, настоящие аргументы только в памяти.
     "ALTER TABLE tasks ADD COLUMN secret INTEGER NOT NULL DEFAULT 0",
+    // Нейросети, подключённые кнопкой. `host`: где она работает, без него подключает файл.
+    // `code`: хеш одноразового кода. Режим начинает действовать, когда код обменян на токен.
+    "
+CREATE TABLE assistants (
+  token_id INTEGER PRIMARY KEY REFERENCES tokens(id) ON DELETE CASCADE,
+  slug TEXT NOT NULL UNIQUE,
+  host INTEGER,
+  mode TEXT NOT NULL,
+  full_s INTEGER,
+  code BLOB UNIQUE,
+  code_until INTEGER,
+  task_id INTEGER,
+  ready_at INTEGER,
+  error_code TEXT,
+  error_message TEXT
+);
+",
 ];
 
 #[derive(Debug)]
@@ -516,6 +533,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rest, 6);
+    }
+
+    #[test]
+    fn schema_9_keeps_tokens() {
+        let old = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..9] {
+            old.execute_batch(sql).unwrap();
+        }
+        old.execute_batch(
+            "INSERT INTO tokens VALUES (4, 'x', x'01', '[1]', '[\"*\"]', 0);
+             INSERT INTO modes (token_id, machine_id, mode, before) VALUES (4, 1, 'full', 'off');
+             PRAGMA user_version = 9",
+        )
+        .unwrap();
+        let conn = migrate(old).unwrap();
+        let found: String = conn
+            .query_row(
+                "SELECT name || hex(hash) || machines || actions || mode || before
+                 FROM tokens, modes",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, r#"x01[1]["*"]fulloff"#);
+        // Обычный токен подключением не считается.
+        assert!(crate::assistants::state(&conn, 4, 0).unwrap().is_none());
     }
 
     #[test]

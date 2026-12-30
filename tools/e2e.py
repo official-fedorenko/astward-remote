@@ -54,8 +54,8 @@ def wait(i, limit=30):
     return until(f"задача {i}", lambda: (t := api("GET", f"/tasks/{i}")[1]) and t["state"] in FINAL and t, limit)
 def run(m, cmd, **kw): return wait(create(m, "exec", "run", {"cmd": cmd}, **kw))
 
-def spawn(args, log):
-    p = subprocess.Popen(args, stdout=open(log, "wb"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL); procs.append(p); return p
+def spawn(args, log, env=None):
+    p = subprocess.Popen(args, stdout=open(log, "wb"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env); procs.append(p); return p
 
 def setup():
     in_wsl(f"mkdir -p {W} && cp -r {wsl(DIST)}/linux/. {W}/bin/ && chmod -R u+x {W}/bin")
@@ -73,7 +73,7 @@ def setup():
         if name == "win":
             pass
         else:
-            in_wsl(f"mkdir -p {W}/agent && cp {wsl(d)}/c.txt {W}/c.txt")
+            in_wsl(f"mkdir -p {W}/agent {W}/home && cp {wsl(d)}/c.txt {W}/c.txt")
         start_agent(name, first=True)
         ids[name] = until(f"{name} в сети", lambda: next((m["id"] for m in machines() if m["name"] == name and m["online"]), 0))
     install(ids)
@@ -122,13 +122,17 @@ def start_server():
         try: return api("GET", "/machines")[0]
         except OSError: return 0
     until("сервер", up)
+def home(name):
+    """Домашний каталог агента: настоящий `~/.homectl` проверка трогать не должна."""
+    if name != "lin": d = os.path.join(TMP, name, "home"); os.makedirs(d, exist_ok=True); return d
+    return f"{W}/home"
 def start_agent(name, first=False):
     d = os.path.join(TMP, name)
     if name == "win":
         a = [os.path.join(DIST, "windows", "homectl-agent.exe"), "-run", "--data", os.path.join(d, "data")] + (["--connect-file", os.path.join(d, "c.txt")] if first else [])
     else:
-        a = ["wsl.exe", "-d", "Ubuntu", "--", "env", "HISTFILE=/dev/null", f"{W}/bin/homectl-agent", "-run", "--data", f"{W}/agent"] + (["--connect-file", f"{W}/c.txt"] if first else [])
-    return spawn(a, os.path.join(d, "log.txt"))
+        a = ["wsl.exe", "-d", "Ubuntu", "--", "env", "HISTFILE=/dev/null", f"HOME={home(name)}", f"{W}/bin/homectl-agent", "-run", "--data", f"{W}/agent"] + (["--connect-file", f"{W}/c.txt"] if first else [])
+    return spawn(a, os.path.join(d, "log.txt"), {**os.environ, "USERPROFILE": home("win")} if name == "win" else None)
 def online(name): return any(m["name"] == name and m["online"] for m in machines())
 
 def test_run(ids):
@@ -261,6 +265,46 @@ def test_llm_modes(ids):
     mode("ask"); mode("full", ttl_s=60); assert api("POST", "/llm/stop")[0] < 300
     assert decide("deny", "run", "win", "exit 0")[0] == 254, "после «Стоп» нужен вопрос"
     code, r = api("DELETE", f"/tokens/{tok['id']}"); assert code < 300, r; cli("machines", check=255)
+def test_connect_assistant(ids):
+    """Кнопка «Подключить нейросеть»: через агента и файлом. Полученным доступом работает настоящий homectl."""
+    def order(host, **kw):
+        code, r = api("POST", "/assistants", {"name": "Codex", "machines": list(ids.values()), "mode": "ask", "ttl_s": None, "host": host, **kw}); assert code == 201 and list(r) == ["id"], (code, r); return r["id"]
+    def token(i): return next(t for t in api("GET", "/tokens")[1]["tokens"] if t["id"] == i)
+    def state(i): return token(i)["connect"]["state"]
+    secrets = []; made = []
+    for name, m in ids.items():
+        there = run(m, "echo %USERPROFILE%" if name == "win" else "echo $HOME")["stdout"].strip(); assert there == home(name), f"домашний каталог настоящий: {there}"
+        code, t = api("DELETE", f"/machines/{m}/modules/assistant"); assert code < 300 and wait(t["id"])["state"] == "ok", (name, t)
+        i = order(m, mode="full", ttl_s=600); made.append(i); until("подключение", lambda: state(i) in ("connected", "failed"), 90)
+        t = token(i); c = t["connect"]; assert c["state"] == "connected", c; r = c["result"]; assert {x["mode"] for x in t["modes"]} == {"full"} and len(t["modes"]) == len(ids), t
+        call = [r["program"], "--config", r["config"]]; assert " ".join(f'"{x}"' if x != "--config" else x for x in call) in r["message"] and r["guide"] in r["message"], r
+        assert all(r[k].startswith(there) for k in ("program", "config", "guide")), r
+        def use(*a): p = subprocess.run((call if name == "win" else ["wsl.exe", "-d", "Ubuntu", "--", *call]) + [*a], capture_output=True, timeout=60); return p.returncode, p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace")
+        code, out = use("machines"); assert code == 0 and all(n in out for n in ids), (code, out)
+        code, out = use("run", name, "exit 7"); assert code == 7, (code, out)
+        code, out = use("call", name, "assistant.connect", '{}'); assert code == 254, (code, out)
+        text = open(r["config"], encoding="utf-8").read() if name == "win" else in_wsl(f"stat -c %a '{r['config']}' '{r['program']}'; cat '{r['config']}'").stdout.decode()
+        if name == "lin": assert text.startswith("600\n700\n"), "права файлов"
+        secrets.append(re.search(r"hcl_[\w-]{43}", text)[0])
+        good = open(os.path.join(DIST, "windows" if name == "win" else "linux", "homectl" + (".exe" if name == "win" else "")), "rb").read()
+        assert (open(r["program"], "rb").read() if name == "win" else in_wsl(f"cat '{r['program']}'").stdout) == good, "не та программа"
+        code, t = api("POST", "/tasks", {"machine": m, "module": "assistant", "action": "connect", "args": {"url": "x", "code": "y"}}); assert code == 403, (code, t)
+    # Файл: машина с нейросетью агента не имеет, поэтому у неё свой каталог.
+    for osname, ext in (("windows", ".exe"), ("linux", "")):
+        i = order(None); made.append(i); assert state(i) == "new"; target = json.load(open(os.path.join(DIST, osname, "modules", "assistant", "manifest.json"), encoding="utf-8"))["target"]
+        code, raw, h = api.raw("POST", f"/assistants/{i}/file", json.dumps({"target": target}).encode(), {"Content-Type": "application/json"}); assert code == 200 and h["Content-Disposition"].endswith("astward-remote-connect" + ext), (code, raw[:200])
+        n = struct.unpack("<I", raw[-12:-8])[0]; secrets.append(json.loads(raw[-12 - n:-12])["c"]); assert state(i) == "waiting"
+        path = os.path.join(TMP, "astward-remote-connect" + ext); open(path, "wb").write(raw)
+        if osname == "windows": there = home("file"); cmd, env = [path], {**os.environ, "USERPROFILE": there}
+        else: there = f"{W}/file"; in_wsl(f"mkdir -p {there} && cp {wsl(path)} {W}/connect && chmod +x {W}/connect"); cmd, env = ["wsl.exe", "-d", "Ubuntu", "--", "env", f"HOME={there}", f"{W}/connect"], None
+        def start(): p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=90, env=env); return p.returncode, p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace")
+        code, out = start(); assert code == 0 and there in out and not any(s in out for s in secrets), (code, out.replace(secrets[-1], "КОД")); assert state(i) == "connected"
+        code, out = start(); assert code != 0 and "код не подходит" in out and secrets[-1] not in out, (code, out)
+    # Ни кода, ни токена в базе, в журнале, в истории и в выводе программ.
+    everything = b"".join(open(os.path.join(TMP, f), "rb").read() for f in ("server.log", "win/log.txt", "lin/log.txt"))
+    everything += in_wsl(f"cat {W}/srv/homectl.db*").stdout + b"".join(api.raw("GET", p)[1] for p in ("/audit?limit=500", "/tasks?limit=100", "/tokens"))
+    assert b"assistant.claim" in everything and len(secrets) == 4 and not any(s.encode() in everything for s in secrets), "секрет сохранился"
+    for i in made: assert api("DELETE", f"/tokens/{i}")[0] < 300
 def test_offline_queue(ids):
     in_wsl(f"pkill -TERM -f '^{W}/bin/homectl-agent'"); until("lin ушёл", lambda: not online("lin"), 60)
     t = wait(create(ids["lin"], "exec", "run", {"cmd": "echo"})); assert t["state"] == "expired", t
@@ -340,7 +384,7 @@ def download(osname, **order):
     path = os.path.join(TMP, f"{osname}-{order['kind']}{ext}"); open(path, "wb").write(raw); return path, m["sha256"]
 def connected(osname, before, i, sha, invite=None):
     """Новая машина на связи, программа без хвоста, модули приехали сами."""
-    want = set(os.listdir(os.path.join(DIST, osname, "modules")))
+    want = set(os.listdir(os.path.join(DIST, osname, "modules"))) - {"assistant"}  # его ставит только кнопка
     m = until("новая машина", lambda: next((m for m in machines() if m["id"] not in before and m["online"]), 0), 60)
     until(f"модули {want}", lambda: {x["name"] for m2 in machines() if m2["id"] == m["id"] for x in m2["modules"]} >= want, 90)
     assert i.sha256() == sha, "установлена не та программа"; assert m["invite"] == invite, m

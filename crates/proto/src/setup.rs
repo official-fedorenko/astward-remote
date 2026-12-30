@@ -2,12 +2,11 @@
 //!
 //! `[программа][JSON][u32 LE длина JSON][8 байт MAGIC]`. Описание: docs/design.md, «Установщик».
 
+use crate::tail::{pack, unpack};
+pub use crate::tail::{MAX_JSON, MAX_TAIL};
 use serde::{Deserialize, Serialize};
 
 pub const MAGIC: &[u8; 8] = b"HCSETUP1";
-pub const MAX_JSON: usize = 4096;
-/// Столько байт с конца файла достаточно прочитать, чтобы найти настройки.
-pub const MAX_TAIL: usize = MAX_JSON + 12;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Setup {
@@ -27,29 +26,13 @@ pub struct Endpoint {
 
 /// Хвост, который дописывают к программе. `None`: настройки слишком большие.
 pub fn encode(setup: &Setup) -> Option<Vec<u8>> {
-    let mut out = serde_json::to_vec(setup).ok()?;
-    if out.len() > MAX_JSON {
-        return None;
-    }
-    out.extend_from_slice(&(out.len() as u32).to_le_bytes());
-    out.extend_from_slice(MAGIC);
-    Some(out)
+    pack(MAGIC, setup)
 }
 
 /// Настройки из конца файла и длина хвоста, который надо отрезать, чтобы получить программу.
 /// `Ok(None)`: обычная программа. `Err`: метка есть, но содержимое испорчено.
 pub fn decode(tail: &[u8]) -> Result<Option<(Setup, usize)>, &'static str> {
-    const BAD: &str = "настройки в файле установщика испорчены";
-    let Some(rest) = tail.strip_suffix(MAGIC) else {
-        return Ok(None);
-    };
-    let (rest, len) = rest.split_last_chunk::<4>().ok_or(BAD)?;
-    let len = u32::from_le_bytes(*len) as usize;
-    if len > MAX_JSON || len > rest.len() {
-        return Err(BAD);
-    }
-    let setup = serde_json::from_slice(&rest[rest.len() - len..]).map_err(|_| BAD)?;
-    Ok(Some((setup, len + 12)))
+    unpack(MAGIC, tail).map_err(|()| "настройки в файле установщика испорчены")
 }
 
 #[cfg(test)]

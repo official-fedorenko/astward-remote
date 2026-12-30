@@ -17,11 +17,16 @@ fn failed(path: &Path) -> impl Fn(std::io::Error) -> Failure + '_ {
     move |e| Failure::new("config", format!("{}: {e}", path.display()))
 }
 
-pub fn default_path() -> Res<PathBuf> {
+/// `~/.homectl`.
+pub fn dir() -> Res<PathBuf> {
     let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let home = std::env::var_os(name).filter(|v| !v.is_empty());
     let home = home.ok_or_else(|| Failure::new("config", format!("не задана {name}")))?;
-    Ok(Path::new(&home).join(".homectl").join("client.json"))
+    Ok(Path::new(&home).join(".homectl"))
+}
+
+pub fn default_path() -> Res<PathBuf> {
+    Ok(dir()?.join("client.json"))
 }
 
 pub fn load(path: &Path) -> Res<Config> {
@@ -60,12 +65,16 @@ pub fn load(path: &Path) -> Res<Config> {
 }
 
 pub fn save(path: &Path, url: &str, token: &str) -> Res<()> {
+    save_text(path, &json!({"url": url, "token": token}).to_string())
+}
+
+/// Записывает целиком или не трогает прежний файл; читать его может только владелец.
+pub fn save_text(path: &Path, text: &str) -> Res<()> {
     let mut new = path.as_os_str().to_owned();
     new.push(".new");
     let new = PathBuf::from(new);
     // Остаток прерванной записи: `create` существующий файл не трогает.
     let _ = fs::remove_file(&new);
-    let text = json!({"url": url, "token": token}).to_string();
     let mut file = private::create(&new).map_err(failed(&new))?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
@@ -75,7 +84,7 @@ pub fn save(path: &Path, url: &str, token: &str) -> Res<()> {
 }
 
 /// Токен идёт в заголовок, поэтому лишние символы недопустимы.
-fn valid_token(token: &str) -> bool {
+pub fn valid_token(token: &str) -> bool {
     token.strip_prefix("hcl_").is_some_and(|t| {
         t.len() == 43
             && t.bytes()

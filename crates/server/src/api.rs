@@ -1,7 +1,7 @@
 //! HTTP API панели и LLM.
 
 use crate::{
-    artifacts,
+    artifacts, assistants,
     auth::{self, Actor},
     db::DbError,
     enroll, events, inputs, installer, llm, machines, modules, net, pair, panel, scripts, tasks,
@@ -135,6 +135,9 @@ fn routes() -> Routes {
         .panel(GET, "/tokens", llm::tokens)
         .panel(POST, "/tokens", llm::create_token)
         .panel(DELETE, "/tokens/{id}", llm::delete_token)
+        .panel(POST, "/assistants", assistants::create)
+        .panel(POST, "/assistants/{id}/repeat", assistants::repeat)
+        .panel(POST, "/assistants/{id}/file", assistants::file)
         .panel(PUT, "/tokens/{id}/modes/{machine}", llm::set_mode)
         .panel(POST, "/llm/stop", llm::stop)
         .panel(GET, "/approvals", llm::approvals)
@@ -169,7 +172,8 @@ pub fn router(app: Shared) -> Router {
             app.clone(),
             auth::session_or_token,
         )))
-        .route("/login", post(auth::login));
+        .route("/login", post(auth::login))
+        .route("/assistants/claim", post(assistants::claim));
     Router::new()
         .nest("/api/v1", v1)
         .merge(panel::routes())
@@ -208,6 +212,10 @@ impl ApiError {
             code,
             message: message.into(),
         }
+    }
+
+    pub fn parts(&self) -> (&'static str, &str) {
+        (self.code, &self.message)
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {

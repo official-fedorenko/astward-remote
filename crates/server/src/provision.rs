@@ -4,6 +4,7 @@
 //! (`done`), а потерянная из-за обрыва или перезапуска задача создаётся заново.
 
 use crate::{
+    assistants,
     modules::{self, host, install_spec},
     queue::{self, Ready},
     tasks,
@@ -19,18 +20,20 @@ const AT_ONCE: usize = 3;
 const MAX_TRIES: i64 = 3;
 const TTL_S: i64 = 3600;
 
-struct Build {
-    version: Version,
-    sha256: String,
-    manifest: String,
-    signature: String,
+pub struct Build {
+    pub version: Version,
+    pub sha256: String,
+    pub size: u64,
+    pub windows: bool,
+    pub manifest: String,
+    pub signature: String,
 }
 
 /// Последние подписанные модули для этой системы по именам.
-fn builds(c: &Connection, host: &str) -> rusqlite::Result<BTreeMap<String, Build>> {
+pub fn builds(c: &Connection, host: &str) -> rusqlite::Result<BTreeMap<String, Build>> {
     let mut out: BTreeMap<String, Build> = BTreeMap::new();
     let mut rows = c.prepare(
-        "SELECT name, target, version, sha256, manifest, signature FROM modules
+        "SELECT name, target, version, sha256, manifest, signature, size FROM modules
          WHERE uploaded = 1 AND signed = 1 AND machine_id = 0 AND signature IS NOT NULL",
     )?;
     let mut rows = rows.query([])?;
@@ -45,6 +48,8 @@ fn builds(c: &Connection, host: &str) -> rusqlite::Result<BTreeMap<String, Build
         let build = Build {
             version,
             sha256: r.get(3)?,
+            size: r.get::<_, i64>(6)? as u64,
+            windows: target.contains("windows"),
             manifest: r.get(4)?,
             signature: r.get(5)?,
         };
@@ -53,9 +58,11 @@ fn builds(c: &Connection, host: &str) -> rusqlite::Result<BTreeMap<String, Build
     Ok(out)
 }
 
-/// Записывает, что поставить новой машине.
+/// Записывает, что поставить новой машине. Модуль, который раздаёт доступ, ставится только
+/// кнопкой «Подключить нейросеть».
 pub fn plan(c: &Connection, machine: i64, os: &str, arch: &str) -> rusqlite::Result<()> {
-    for name in builds(c, &host(os, arch))?.keys() {
+    let names = builds(c, &host(os, arch))?.into_keys();
+    for name in names.filter(|n| n != assistants::MODULE) {
         c.execute(
             "INSERT INTO setup (machine_id, module) VALUES (?, ?)",
             params![machine, name],

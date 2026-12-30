@@ -37,7 +37,7 @@ Claude управляет машинами через консольный `home
 |---|---|
 | `crates/server` | сервер и панель (`panel/`) |
 | `crates/agent` | агент |
-| `crates/cli` | `homectl`: управление из консоли |
+| `crates/cli` | `homectl`: управление из консоли; она же модуль `assistant` |
 | `crates/proto`, `crates/noise` | сообщения и шифрование между агентом и сервером |
 | `crates/manifest` | манифест модуля, подпись, программа `homectl-sign` |
 | `crates/module-sdk` | основа для своих модулей |
