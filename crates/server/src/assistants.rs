@@ -14,6 +14,7 @@ use crate::{
     modules::{self, host, install_spec},
     net::client_ip,
     provision::{builds, Build},
+    queue,
     tasks::{self, Spec},
     util::{lock, log, now, random_token, sha256, valid_label},
     App, Shared,
@@ -49,8 +50,7 @@ const PROOF_S: i64 = 10 * 60;
 const INSTALL_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const CONNECT_TIMEOUT_MS: u64 = 120 * 1000;
 const POLL: Duration = Duration::from_millis(200);
-const SAVE_TRIES: u32 = 5;
-const SAVE_PAUSE: Duration = Duration::from_secs(1);
+const MAX_SAVE_PAUSE: Duration = Duration::from_secs(60);
 
 pub fn only_by_button() -> ApiError {
     ApiError::new(
@@ -429,15 +429,26 @@ fn base(e: DbError) -> Why {
 /// Ставит модуль, если его нет, и подключает. Итог виден в `GET /tokens`.
 async fn lead(app: Shared, actor: Actor, id: i64, machine: i64) {
     let result = steps(&app, actor, id, machine).await;
-    for _ in 0..SAVE_TRIES {
+    // Не записать итог нельзя: панель вечно показывала бы «Подключается…».
+    let mut pause = Duration::from_secs(1);
+    loop {
         let result = result.clone();
-        let saved = app.db.call(move |c| finish(c, id, &result, now())).await;
-        if saved.is_ok() {
+        let saved = queue::call(&app, move |app, c, at, _| {
+            finish(c, id, &result, at)?;
+            if result.is_err() {
+                // Программа могла успеть что-то запустить с токеном, который теперь отозван.
+                queue::halt(app, c, Some(id), at)?;
+            }
+            Ok(())
+        });
+        if saved.await.is_ok() {
             break;
         }
         log!("подключение нейросети {id}: итог не записан");
-        tokio::time::sleep(SAVE_PAUSE).await;
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(MAX_SAVE_PAUSE);
     }
+    app.events.approval(id);
     app.events.token(id);
 }
 

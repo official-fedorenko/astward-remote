@@ -216,8 +216,18 @@ async fn failure_takes_access_back_and_is_repeated() {
     assert_eq!(code(&r), (409, "already_connected"));
     let r = claim(&s, &old).await;
     let token = r.body["token"].as_str().unwrap().to_owned();
+    let asked =
+        json!({"machine": machine, "module": "exec", "action": "run", "args": {"cmd": "x"}});
+    let r = s.llm(&token, "POST", "/tasks", asked).await;
+    assert!(r.status < 300, "{}", r.body);
+    let started = format!("/tasks/{}", r.body["id"]);
     fail(&mut agent, first.id, "local_file").await;
     let failed = wait(&s, id, "failed").await;
+    let left = s.api("GET", &started, Value::Null).await;
+    assert_eq!(
+        left.body["state"], "cancelled",
+        "запущенное с отозванным токеном"
+    );
     assert_eq!(failed["connect"]["error"]["code"], "local_file");
     let r = s.llm(&token, "GET", "/machines", Value::Null).await;
     assert_eq!(r.status, 401, "неудача не оставляет доступа");
