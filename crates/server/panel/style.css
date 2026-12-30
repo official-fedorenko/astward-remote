@@ -157,12 +157,14 @@ summary.line::-webkit-details-marker { display: none; }
 .setup thead .hint { display: block; font-weight: 400; }
 .setup tbody tr:last-child > * { border-bottom: 0; }
 .setup thead th:first-child { width: 8.5rem; }
-.setup thead th:last-child { width: 40%; }
 .setup tbody th { font-size: 1.05rem; }
 .setup tbody th .hint { display: block; font-size: .85rem; font-weight: 400; }
 .setup .soon > * { color: var(--muted); }
-.setup .url { flex: 1 1 9rem; min-width: 0; }
-.switch { max-width: 62rem; display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+.direct { max-width: 62rem; }
+.links { list-style: none; margin: 0; padding: 0; }
+.links > li { padding: 10px 0; border-top: 1px solid var(--line); }
+.links .url { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; font-size: 1.05rem; }
+.switch { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
 .switch > p { flex: 1 1 18rem; }
 @media (max-width: 759.98px) {
   .setup, .setup tbody, .setup thead, .setup tr, .setup th, .setup td { display: block; }

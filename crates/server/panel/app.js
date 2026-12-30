@@ -2809,15 +2809,15 @@ function installView({ signal }) {
     } });
   };
   const SYSTEMS = [['windows', 'Windows'], ['linux', 'Linux'], ['android', 'Android']];
-  const HEADS = [['С кодом', 'Покажет код, а вы подтвердите его здесь.'], ['Без кода', 'Подключает сразу, удобно для флешки.'], ['Ссылка', 'Адрес, по которому любой скачает файл без кода.']];
+  const HEADS = [['С кодом', 'Покажет код, а вы подтвердите его здесь.'], ['Без кода', 'Подключает сразу, удобно для флешки.']];
   const packages = () => h('a', { href: '#/packages' }, 'Модули');
   // Роли заданы явно: на телефоне таблица показана карточками, и без них она перестала бы быть таблицей.
   const cell = (i, ...kids) => h('td', { role: 'cell', 'data-label': HEADS[i][0] }, h('div', { class: 'row' }, kids));
-  const systemRow = ([os, title], all, min, link) => {
+  const systemRow = ([os, title], all, min) => {
     const own = all.filter((t) => osOf(t.target) === os);
     const ready = own.filter((t) => t.ready === true);
     const row = (hint, cells, cls) => h('tr', { role: 'row', class: cls }, h('th', { scope: 'row', role: 'rowheader' }, title, hint && h('span', { class: 'hint' }, hint)), cells);
-    const wide = (...kids) => h('td', { role: 'cell', colspan: 3 }, kids);
+    const wide = (...kids) => h('td', { role: 'cell', colspan: 2 }, kids);
     if (os === 'android') return row(null, wide('Скоро'), 'soon');
     if (!own.length) return row(null, wide('Программы для этой системы на сервере ещё нет. Загрузите сборку агента в разделе «', packages(), '».'));
     if (!ready.length) return row(clean(own[0].version), wide(`Программа на сервере слишком старая, нужна ${min} или новее. Загрузите новую в разделе «`, packages(), '».'));
@@ -2826,11 +2826,7 @@ function installView({ signal }) {
       b.setAttribute('aria-label', `${b.textContent}: ${platform(t.target)}, ${kind}`);
       return b;
     });
-    const url = typeof link.urls?.[os] === 'string' ? link.urls[os] : '';
-    const copyUrl = button('Скопировать', () => copy(url));
-    copyUrl.setAttribute('aria-label', `Скопировать ссылку для ${title}`);
-    return row(clean(ready[0].version), [cell(0, load('с кодом', (t) => get(t, { kind: 'code' }))), cell(1, load('без кода', open)),
-      cell(2, link.enabled === true && url ? [h('code', { class: 'url' }, clean(url)), copyUrl] : h('span', { class: 'muted' }, 'Выключена'))]);
+    return row(clean(ready[0].version), [cell(0, load('с кодом', (t) => get(t, { kind: 'code' }))), cell(1, load('без кода', open))]);
   };
   const HOWTO = {
     windows: () => [h('p', null, 'Откройте файл двойным щелчком. Windows может спросить дважды:'),
@@ -2840,13 +2836,13 @@ function installView({ signal }) {
   const setLink = async (enabled) => {
     if (enabled) {
       await api('PUT', '/installers/link', { enabled });
-      toast('Ссылка включена');
+      toast('Ссылки включены');
     } else {
-      const old = check('Отозвать и уже скачанные по ней файлы');
-      const ok = await dialog({ title: 'Выключить ссылку?', ok: 'Выключить', submit: () => api('PUT', '/installers/link', { enabled, revoke: old.box.checked }),
-        body: [h('p', null, 'По ссылке больше ничего не скачать. Подключённые компьютеры останутся.'), old.el, h('p', { class: 'hint' }, 'Без этой отметки скачанные файлы продолжат подключать новые компьютеры.')] });
+      const old = check('Отозвать и уже скачанные по ним файлы');
+      const ok = await dialog({ title: 'Выключить ссылки?', ok: 'Выключить', submit: () => api('PUT', '/installers/link', { enabled, revoke: old.box.checked }),
+        body: [h('p', null, 'По ссылкам больше ничего не скачать. Подключённые компьютеры останутся.'), old.el, h('p', { class: 'hint' }, 'Без этой отметки скачанные файлы продолжат подключать новые компьютеры.')] });
       if (!ok) return;
-      toast('Ссылка выключена');
+      toast('Ссылки выключены');
     }
     await refresh('installers');
   };
@@ -2854,7 +2850,21 @@ function installView({ signal }) {
   const linkButton = button('', async () => {
     try { await setLink(S.installers?.link?.enabled !== true); } finally { setTimeout(() => { if (document.activeElement === document.body) linkButton.focus(); }); }
   });
-  const linkRow = h('div', { class: 'switch', hidden: true }, linkText, linkButton);
+  const linkList = h('ul', { class: 'links' });
+  const LINKS = { windows: 'для компьютеров с Windows', linux: 'для компьютеров и серверов с Linux' };
+  const drawLinks = (link, all) => fill(linkList, SYSTEMS.map(([os, title]) => {
+    if (os === 'android') return h('li', { class: 'muted' }, h('strong', null, title), ': ссылка появится вместе с приложением.');
+    const url = typeof link.urls?.[os] === 'string' ? link.urls[os] : '';
+    const ready = all.some((t) => t.ready === true && osOf(t.target) === os);
+    const copyUrl = button('Скопировать', () => copy(url));
+    copyUrl.setAttribute('aria-label', `Скопировать ссылку для ${title}`);
+    return url && h('li', null, h('p', null, h('strong', null, title), `, ${LINKS[os]}`, !ready && h('span', { class: 'muted' }, '. Не сработает, пока на сервере нет файла для этой системы')),
+      h('div', { class: 'row' }, h('code', { class: 'url' }, clean(url)), copyUrl));
+  }));
+  const linkRow = h('section', { class: 'card direct', hidden: true }, h('h2', null, 'Ссылки для прямого скачивания'),
+    h('p', null, 'Чтобы быстро настроить компьютер, свой или знакомого. Откройте адрес на нём или отправьте в сообщении: сразу скачается файл без кода, вход и пароль не нужны. После запуска компьютер сам появится в «Машинах».'),
+    h('div', { class: 'switch' }, linkText, linkButton), linkList,
+    h('p', { class: 'muted' }, 'Предупредите человека: вы получите полный доступ к его компьютеру. Закончили помогать, откройте страницу компьютера, «Сведения», и нажмите «Удалить агента».'));
   let mark = '';
   let filesMark = '';
   const draw = () => {
@@ -2866,20 +2876,21 @@ function installView({ signal }) {
     // Без перемен не трогаем: иначе кнопка теряла бы фокус, а подсказка закрывалась сама.
     if (next !== mark) {
       mark = next;
+      drawLinks(link, all);
       const opened = new Set([...body.querySelectorAll('details[open]')].map((d) => d.dataset.os));
       const usable = SYSTEMS.filter(([os]) => HOWTO[os] && all.some((t) => t.ready === true && osOf(t.target) === os));
       fill(body, S.installers.warning && h('div', { class: 'note warn' }, h('strong', null, 'Внимание: '), clean(S.installers.warning)),
         h('table', { class: 'setup', role: 'table', 'aria-label': 'Файлы для подключения компьютеров' },
           h('thead', { role: 'rowgroup' }, h('tr', { role: 'row' }, h('th', { scope: 'col', role: 'columnheader' }, 'Система'),
             HEADS.map(([t, hint]) => h('th', { scope: 'col', role: 'columnheader' }, t, ' ', h('span', { class: 'hint' }, hint))))),
-          h('tbody', { role: 'rowgroup' }, SYSTEMS.map((s) => systemRow(s, all, clean(S.installers.min_agent), link)))),
+          h('tbody', { role: 'rowgroup' }, SYSTEMS.map((s) => systemRow(s, all, clean(S.installers.min_agent))))),
         h('div', { class: 'note warn' }, 'Файл без кода подключает к вам любой компьютер, пока вы его не отзовёте. Файл с кодом потерять не страшно.'),
         usable.map(([os, title]) => h('details', { 'data-os': os, open: opened.has(os) }, h('summary', null, `Как запустить на ${title}`), h('div', { class: 'stack' }, HOWTO[os]()))));
     }
     linkRow.hidden = typeof link.enabled !== 'boolean';
-    const about = link.enabled ? 'Ссылка включена. Адрес открыт всем, пароля нет. Не больше 10 новых компьютеров в час.' : 'Ссылка выключена. Если включить, адрес будет открыт всем, без пароля.';
+    const about = link.enabled ? 'Ссылки включены. Адреса открыты всем: незнакомый компьютер в списке отключите на его странице. За час подключится не больше 10 новых.' : 'Ссылки сейчас выключены, файл по ним не скачать. Если включить, адреса будут открыты всем.';
     if (linkText.textContent !== about) linkText.textContent = about;
-    linkButton.textContent = link.enabled ? 'Выключить ссылку' : 'Включить ссылку';
+    linkButton.textContent = link.enabled ? 'Выключить ссылки' : 'Включить ссылки';
     codes.hidden = typeof S.installers.pairing !== 'boolean';
     if (!accepting.box.disabled) {
       accepting.box.checked = S.installers.pairing === true;
@@ -2910,7 +2921,7 @@ function installView({ signal }) {
   const revokeFile = async (x) => {
     await refresh('machines');
     const now = invited(x);
-    const ok = await confirmBox('Отозвать файл?', [h('p', null, 'Файл «', bdi(x.name), '» больше никого не подключит, вернуть его нельзя.'), isLink(x) && h('p', null, 'Ссылка для скачивания тоже выключится.'),
+    const ok = await confirmBox('Отозвать файл?', [h('p', null, 'Файл «', bdi(x.name), '» больше никого не подключит, вернуть его нельзя.'), isLink(x) && h('p', null, 'Ссылки для скачивания тоже выключатся.'),
       now.length > 0 ? [h('p', null, 'Этим файлом подключены и останутся подключёнными:'), h('ul', null, now.map((m) => h('li', null, bdi(m.name)))), h('p', null, 'Незнакомый компьютер отключите на его странице: «Сведения», затем «Отозвать доступ».')]
         : h('p', null, 'Компьютеров, подключённых этим файлом, сейчас в списке нет.')], 'Отозвать', () => revokeInvite(x.id));
     if (ok) { toast('Файл отозван'); refresh('installers'); }
