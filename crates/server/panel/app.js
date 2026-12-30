@@ -2808,17 +2808,21 @@ function installView({ signal }) {
       } finally { refresh('installers'); }
     } });
   };
+  const androidUrl = (link) => (typeof link.urls?.android === 'string' && link.urls.android.startsWith('https://') ? link.urls.android : '');
   const SYSTEMS = [['windows', 'Windows'], ['linux', 'Linux'], ['android', 'Android']];
   const HEADS = [['С кодом', 'Покажет код, а вы подтвердите его здесь.'], ['Без кода', 'Подключает сразу, удобно для флешки.']];
   const packages = () => h('a', { href: '#/packages' }, 'Модули');
   // Роли заданы явно: на телефоне таблица показана карточками, и без них она перестала бы быть таблицей.
   const cell = (i, ...kids) => h('td', { role: 'cell', 'data-label': HEADS[i][0] }, h('div', { class: 'row' }, kids));
-  const systemRow = ([os, title], all, min) => {
+  const systemRow = ([os, title], all, min, android) => {
     const own = all.filter((t) => osOf(t.target) === os);
     const ready = own.filter((t) => t.ready === true);
     const row = (hint, cells, cls) => h('tr', { role: 'row', class: cls }, h('th', { scope: 'row', role: 'rowheader' }, title, hint && h('span', { class: 'hint' }, hint)), cells);
     const wide = (...kids) => h('td', { role: 'cell', colspan: 2 }, kids);
-    if (os === 'android') return row(null, wide('Скоро'), 'soon');
+    if (os === 'android') {
+      return android ? row('пробная', wide(h('div', { class: 'row' }, h('a', { class: 'btn primary', href: android }, 'Скачать приложение'),
+        h('span', { class: 'hint' }, 'Подключается строкой: «Машины», «Добавить машину».')))) : row(null, wide('Скоро'), 'soon');
+    }
     if (!own.length) return row(null, wide('Программы для этой системы на сервере ещё нет. Загрузите сборку агента в разделе «', packages(), '».'));
     if (!ready.length) return row(clean(own[0].version), wide(`Программа на сервере слишком старая, нужна ${min} или новее. Загрузите новую в разделе «`, packages(), '».'));
     const load = (kind, act) => ready.map((t) => {
@@ -2851,15 +2855,22 @@ function installView({ signal }) {
     try { await setLink(S.installers?.link?.enabled !== true); } finally { setTimeout(() => { if (document.activeElement === document.body) linkButton.focus(); }); }
   });
   const linkList = h('ul', { class: 'links' });
+  const copyRow = (url, title) => {
+    const b = button('Скопировать', () => copy(url));
+    b.setAttribute('aria-label', `Скопировать ссылку для ${title}`);
+    return h('div', { class: 'row' }, h('code', { class: 'url' }, clean(url)), b);
+  };
   const LINKS = { windows: 'для компьютеров с Windows', linux: 'для компьютеров и серверов с Linux' };
   const drawLinks = (link, all) => fill(linkList, SYSTEMS.map(([os, title]) => {
-    if (os === 'android') return h('li', { class: 'muted' }, h('strong', null, title), ': ссылка появится вместе с приложением.');
+    if (os === 'android') {
+      const url = androidUrl(link);
+      return url ? h('li', null, h('p', null, h('strong', null, title), ', приложение для телефона. Работает всегда, выключатель на неё не действует: без строки подключения приложение ни к чему не подключится'), copyRow(url, title))
+        : h('li', { class: 'muted' }, h('strong', null, title), ': ссылка появится вместе с приложением.');
+    }
     const url = typeof link.urls?.[os] === 'string' ? link.urls[os] : '';
     const ready = all.some((t) => t.ready === true && osOf(t.target) === os);
-    const copyUrl = button('Скопировать', () => copy(url));
-    copyUrl.setAttribute('aria-label', `Скопировать ссылку для ${title}`);
     return url && h('li', null, h('p', null, h('strong', null, title), `, ${LINKS[os]}`, !ready && h('span', { class: 'muted' }, '. Не сработает, пока на сервере нет файла для этой системы')),
-      h('div', { class: 'row' }, h('code', { class: 'url' }, clean(url)), copyUrl));
+      copyRow(url, title));
   }));
   const linkRow = h('section', { class: 'card direct', hidden: true }, h('h2', null, 'Ссылки для прямого скачивания'),
     h('p', null, 'Чтобы быстро настроить компьютер, свой или знакомого. Откройте адрес на нём или отправьте в сообщении: сразу скачается файл без кода, вход и пароль не нужны. После запуска компьютер сам появится в «Машинах».'),
@@ -2883,7 +2894,7 @@ function installView({ signal }) {
         h('table', { class: 'setup', role: 'table', 'aria-label': 'Файлы для подключения компьютеров' },
           h('thead', { role: 'rowgroup' }, h('tr', { role: 'row' }, h('th', { scope: 'col', role: 'columnheader' }, 'Система'),
             HEADS.map(([t, hint]) => h('th', { scope: 'col', role: 'columnheader' }, t, ' ', h('span', { class: 'hint' }, hint))))),
-          h('tbody', { role: 'rowgroup' }, SYSTEMS.map((s) => systemRow(s, all, clean(S.installers.min_agent))))),
+          h('tbody', { role: 'rowgroup' }, SYSTEMS.map((s) => systemRow(s, all, clean(S.installers.min_agent), androidUrl(link))))),
         h('div', { class: 'note warn' }, 'Файл без кода подключает к вам любой компьютер, пока вы его не отзовёте. Файл с кодом потерять не страшно.'),
         usable.map(([os, title]) => h('details', { 'data-os': os, open: opened.has(os) }, h('summary', null, `Как запустить на ${title}`), h('div', { class: 'stack' }, HOWTO[os]()))));
     }

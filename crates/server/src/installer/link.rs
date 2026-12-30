@@ -109,6 +109,8 @@ pub fn wait(c: &Connection, invite: i64, at: i64) -> rusqlite::Result<Option<u64
     Ok(first.map(|t| (t + WINDOW_S - at).clamp(1, WINDOW_S) as u64))
 }
 
+const ANDROID: &str = "android";
+
 pub struct Links {
     urls: BTreeMap<&'static str, String>,
     downloads: Arc<Semaphore>,
@@ -124,6 +126,10 @@ impl Links {
                 None => format!("{panel}{}", s.path),
             };
             urls.insert(s.key, url);
+        }
+        // Приложение для Android раздаёт веб-сервер владельца: своего адреса у панели для него нет.
+        if let Some(url) = own.remove(ANDROID) {
+            urls.insert(ANDROID, check_url(url)?);
         }
         if let Some(key) = own.keys().next() {
             return Err(format!("ссылка на установщик: незнакомая система {key}").into());
@@ -381,6 +387,10 @@ mod tests {
         for bad in ["example.com/pc", "javascript:x", "https://", "https://a b"] {
             assert!(Links::new("http://x", own("linux", bad)).is_err(), "{bad}");
         }
+        assert!(!l.urls.contains_key("android"));
+        let l = Links::new("http://x", own("android", "https://example.com/android")).unwrap();
+        assert_eq!(l.urls["android"], "https://example.com/android");
+        assert!(Links::new("http://x", own("android", "javascript:x")).is_err());
         assert!(Links::new("http://x", own("beos", "https://example.com/x")).is_err());
     }
 }

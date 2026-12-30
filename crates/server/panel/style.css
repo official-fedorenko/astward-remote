@@ -44,8 +44,8 @@ button, .btn, input, select, textarea { font: inherit; color: inherit; border: 1
 button, .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 34px; padding: 4px 12px; cursor: pointer; text-decoration: none; }
 button:hover:not(:disabled), .btn:hover { background: var(--tint); }
 button:disabled { opacity: .55; cursor: default; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 86%, var(--ink)); }
+button.primary, .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button.primary:hover:not(:disabled), .btn.primary:hover { background: color-mix(in srgb, var(--accent) 86%, var(--ink)); }
 button.danger { color: var(--bad); border-color: var(--bad); }
 button.danger:hover:not(:disabled) { background: var(--bad-bg); }
 button.solid { background: var(--bad); color: var(--panel); }

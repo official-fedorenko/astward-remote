@@ -216,6 +216,7 @@ Linux: `chmod +x astward-remote-setup && sudo ./astward-remote-setup`.
    ```
 2. В строку `ExecStart` в `/etc/systemd/system/homectl.service` допишите
    `--public-link-windows https://example.com/pc --public-link-linux https://example.com/linux`. Это только то, что показывает панель.
+   Приложение для Android (`tools/android.sh`) раздаёт сам nginx, файлом: `--public-link-android https://example.com/android`.
 3. `sudo nginx -t && sudo systemctl reload nginx`, затем `sudo systemctl daemon-reload && sudo systemctl restart homectl`.
 
 Если панель открыта только через SSH, ссылка снаружи не работает.
