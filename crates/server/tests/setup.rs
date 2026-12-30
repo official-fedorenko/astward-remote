@@ -1031,3 +1031,228 @@ async fn lost_install_is_not_endless() {
     s.api("DELETE", &path, Value::Null).await;
     assert_eq!(left(&s), 0);
 }
+
+async fn put_link(s: &Server, body: Value) -> Response {
+    s.api("PUT", "/installers/link", body).await
+}
+
+/// Как чужой браузер: без cookie и `Origin`.
+async fn get(s: &Server, path: &str) -> Response {
+    http(s.run.panel_addr, "GET", path, &[], "").await
+}
+
+fn token_in(r: &Response) -> String {
+    assert_eq!(r.status, 200, "{}", r.head);
+    setup::decode(&r.raw).unwrap().unwrap().0.t.unwrap()
+}
+
+/// Новая машина приходит с этим токеном.
+async fn join(s: &Server, token: &str) -> Control {
+    let mut agent = s.connect(&generate_keypair().unwrap()).await;
+    hello(&mut agent, "pc", Some(token)).await
+}
+
+#[tokio::test]
+async fn open_link() {
+    let s = with_agent().await;
+    let link = installers(&s).await["link"].clone();
+    let own = |path: &str| format!("{}{path}", s.origin());
+    assert_eq!(
+        link,
+        json!({"enabled": false, "invite": null,
+               "urls": {"windows": own("/get"), "linux": own("/get/linux")}})
+    );
+    for path in ["/get", "/get/linux"] {
+        let r = get(&s, path).await;
+        assert_eq!(r.status, 404);
+        assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
+        assert_eq!(r.header("x-robots-tag"), Some("noindex"));
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        assert!(String::from_utf8_lossy(&r.raw).contains("Ссылка выключена"));
+    }
+    assert_eq!(get(&s, "/get/android").await.status, 404);
+
+    for bad in [
+        json!({}),
+        json!({"enabled": false}),
+        json!({"enabled": true, "revoke": true}),
+        json!({"enabled": true, "days": 1}),
+    ] {
+        assert_eq!(code(&put_link(&s, bad).await), (400, "bad_request"));
+    }
+    // Токену LLM и без входа переключатель закрыт.
+    let (_, key) = s.new_token(&[], &["*"]).await;
+    let on = json!({"enabled": true});
+    let r = s.llm(&key, "PUT", "/installers/link", on.clone()).await;
+    assert_eq!(code(&r), (403, "panel_only"));
+    let path = "/api/v1/installers/link";
+    let origin = s.origin();
+    let headers = [("Origin", origin.as_str())];
+    let r = http(s.run.panel_addr, "PUT", path, &headers, &on.to_string()).await;
+    assert_eq!(r.status, 401);
+    assert_eq!(installers(&s).await["link"]["enabled"], false);
+
+    for _ in 0..2 {
+        assert_eq!(put_link(&s, on.clone()).await.status, 200);
+    }
+    let list = installers(&s).await;
+    let id = list["link"]["invite"].as_i64().unwrap();
+    assert_eq!(list["link"]["enabled"], true);
+    assert_eq!(list["invites"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&list["invites"][0]["id"], &list["invites"][0]["name"]),
+        (&json!(id), &json!("Ссылка"))
+    );
+
+    let before = audit(&s).await.len();
+    let r = get(&s, "/get/linux").await;
+    let token = token_in(&r);
+    assert!(r.raw.starts_with(b"agent"));
+    assert_eq!(r.header("x-robots-tag"), Some("noindex"));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert_eq!(r.header("content-length").unwrap(), r.raw.len().to_string());
+    let name = r.header("content-disposition").unwrap();
+    assert!(name.ends_with("''astward-remote-setup"));
+    assert_eq!(token_in(&get(&s, "/get/linux").await), token);
+    // Сборки для Windows ещё нет, а новая попадает в файл сама.
+    let r = get(&s, "/get").await;
+    assert_eq!(r.status, 404);
+    assert!(String::from_utf8_lossy(&r.raw).contains("Windows"));
+    add_agent(&s, "0.2.1", WINDOWS, b"MZ").await;
+    let r = get(&s, "/get").await;
+    assert!(r.raw.starts_with(b"MZ"));
+    assert!(r
+        .header("content-disposition")
+        .unwrap()
+        .ends_with("''astward-remote-setup.exe"));
+    assert_eq!(token_in(&r), token);
+    // Прибавилась только загрузка сборки: скачивания записей не оставляют.
+    assert_eq!(audit(&s).await.len(), before + 1);
+    assert_eq!(installers(&s).await["invites"].as_array().unwrap().len(), 1);
+
+    // Приглашение из файла настоящее.
+    assert!(matches!(join(&s, &token).await, Control::Welcome(_)));
+    assert_eq!(s.machines().await[0]["invite"], id);
+
+    // Выключение без отзыва: скачанные файлы работают, включение возвращает то же приглашение.
+    let s = s.restart(Limits::default()).await;
+    assert_eq!(token_in(&get(&s, "/get").await), token);
+    let off = |revoke: bool| json!({"enabled": false, "revoke": revoke});
+    assert_eq!(put_link(&s, off(false)).await.status, 200);
+    assert_eq!(get(&s, "/get").await.status, 404);
+    assert!(matches!(join(&s, &token).await, Control::Welcome(_)));
+    put_link(&s, on.clone()).await;
+    assert_eq!(token_in(&get(&s, "/get").await), token);
+
+    // С отзывом: файлы больше никого не подключают, следующее включение даёт новое.
+    assert_eq!(put_link(&s, off(true)).await.status, 200);
+    assert_eq!(get(&s, "/get").await.status, 404);
+    assert_eq!(reject_code(join(&s, &token).await), "bad_token");
+    let list = installers(&s).await;
+    assert_eq!(list["link"]["invite"], Value::Null);
+    assert_eq!(list["invites"][0]["revoked"], true);
+    put_link(&s, on.clone()).await;
+    let second = token_in(&get(&s, "/get").await);
+    assert_ne!(second, token);
+
+    // Отзыв из общего списка выключает ссылку.
+    let id = installers(&s).await["link"]["invite"].as_i64().unwrap();
+    let path = format!("/installers/{id}");
+    assert_eq!(s.api("DELETE", &path, Value::Null).await.status, 200);
+    let link = installers(&s).await["link"].clone();
+    assert_eq!(
+        (&link["enabled"], &link["invite"]),
+        (&json!(false), &Value::Null)
+    );
+    assert_eq!(get(&s, "/get").await.status, 404);
+    assert_eq!(reject_code(join(&s, &second).await), "bad_token");
+
+    // Чужой отзыв ссылку не трогает.
+    put_link(&s, on).await;
+    let (other, _) = invite(&s, "флешка").await;
+    s.api("DELETE", &format!("/installers/{other}"), Value::Null)
+        .await;
+    let third = token_in(&get(&s, "/get").await);
+
+    let log = audit(&s).await;
+    let mut switched: Vec<_> = log
+        .iter()
+        .filter(|(a, _)| a == "installer.link")
+        .map(|(_, e)| e["detail"]["enabled"].as_bool().unwrap())
+        .collect();
+    switched.reverse();
+    assert_eq!(switched, [true, false, true, false, true, false, true]);
+    let seen = json!([
+        log.iter().map(|(_, e)| e).collect::<Vec<_>>(),
+        installers(&s).await
+    ])
+    .to_string();
+    for token in [token, second, third] {
+        assert!(!seen.contains(&token));
+    }
+}
+
+#[tokio::test]
+async fn link_has_hourly_limit() {
+    let s = with_agent().await;
+    put_link(&s, json!({"enabled": true})).await;
+    let id = installers(&s).await["link"]["invite"].as_i64().unwrap();
+    let token = token_in(&get(&s, "/get/linux").await);
+    let answers = futures_util::future::join_all((0..15).map(|i| {
+        let (s, token) = (&s, &token);
+        async move {
+            // С одного адреса столько соединений сразу сервер не держит.
+            let ip = format!("10.0.1.{i}");
+            let mut agent = Agent::connect_from(s, &ip, &generate_keypair().unwrap()).await;
+            hello(&mut agent, "pc", Some(token)).await
+        }
+    }))
+    .await;
+    let mut taken = 0;
+    for msg in answers {
+        match msg {
+            Control::Welcome(_) => taken += 1,
+            Control::Reject(r) => {
+                assert_eq!(r.code, "link_busy");
+                assert!((3500..=3600).contains(&r.retry_after_s), "{r:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((taken, s.machines().await.len()), (10, 10));
+    assert_eq!(installers(&s).await["invites"][0]["used"], 10);
+    // Перезапуск и выключение счёт не обнуляют, обычных файлов предел не касается.
+    let s = s.restart(Limits::default()).await;
+    put_link(&s, json!({"enabled": false, "revoke": false})).await;
+    assert_eq!(reject_code(join(&s, &token).await), "link_busy");
+    let (_, other) = invite(&s, "флешка").await;
+    for _ in 0..11 {
+        assert!(matches!(join(&s, &other).await, Control::Welcome(_)));
+    }
+    // Одна из машин подключилась больше часа назад.
+    s.db()
+        .execute(
+            "UPDATE machines SET created_at = created_at - 3700
+             WHERE id = (SELECT min(id) FROM machines WHERE invite_id = ?)",
+            [id],
+        )
+        .unwrap();
+    assert!(matches!(join(&s, &token).await, Control::Welcome(_)));
+    assert_eq!(reject_code(join(&s, &token).await), "link_busy");
+}
+
+#[tokio::test]
+async fn link_addresses_are_checked_at_start() {
+    let dir = TempDir::new();
+    homectl_server::init(&dir.0, PASSWORD, weak_kdf()).unwrap();
+    let run = |url: &str| {
+        start(Config {
+            panel: "127.0.0.1:0".parse().unwrap(),
+            agents: "127.0.0.1:0".parse().unwrap(),
+            public_links: [("linux".to_owned(), url.to_owned())].into(),
+            ..Config::new(&dir.0)
+        })
+    };
+    assert!(run("example.com/linux").await.is_err());
+    run("https://example.com/linux").await.unwrap().stop().await;
+}

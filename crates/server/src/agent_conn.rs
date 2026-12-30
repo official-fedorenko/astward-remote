@@ -213,18 +213,14 @@ async fn enter(
     update: Option<SignedManifest>,
     temporary: bool,
 ) -> Option<Ready> {
-    let reject = |code: &str, update| {
+    let reject = |code: &str, update, retry_after_s| {
         log!("агент с {ip} отклонён: {code}");
         Control::Reject(Reject {
             code: code.into(),
             server_min: PROTO_MIN,
             server_max: PROTO_MAX,
             update,
-            retry_after_s: if code.starts_with("pair_") {
-                PAIR_RETRY_S
-            } else {
-                RETRY_AFTER_S
-            },
+            retry_after_s,
         })
     };
     let (reply, machine) = match admission {
@@ -236,10 +232,19 @@ async fn enter(
             Some(machine),
         ),
         Admission::Outdated { machine, .. } => (
-            reject("proto_unsupported", update.is_some()),
+            reject("proto_unsupported", update.is_some(), RETRY_AFTER_S),
             update.is_some().then_some(machine),
         ),
-        Admission::Rejected(code) => (reject(code, false), None),
+        Admission::Rejected(code) => {
+            let pause = if code.starts_with("pair_") {
+                PAIR_RETRY_S
+            } else {
+                RETRY_AFTER_S
+            };
+            (reject(code, false, pause), None)
+        }
+        // Незнакомый код прежний установщик показывает и предлагает попробовать ещё раз.
+        Admission::Later { retry_after_s } => (reject("link_busy", false, retry_after_s), None),
         Admission::Pair(_) => return None,
     };
     let wire = seal(&mut session, &reply)?;

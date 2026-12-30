@@ -4,7 +4,9 @@ use crate::{
     api::{detached, parse_id, stored_json, ApiError, IdPath, Json, Parsed},
     auth::Actor,
     db::{self, Audit},
-    enroll, installer, llm, modules, provision, queue, updates,
+    enroll,
+    installer::{self, Invited},
+    llm, modules, provision, queue, updates,
     util::{clean, clip, now, valid_label},
     Shared,
 };
@@ -29,6 +31,10 @@ pub enum Admission {
         invited: bool,
     },
     Rejected(&'static str),
+    /// По ссылке на установщик подключилось слишком много машин.
+    Later {
+        retry_after_s: u64,
+    },
     /// Ключ незнаком, машина просит подключить её кнопкой.
     Pair(Newcomer),
     /// Машина своя, но протокол не подходит.
@@ -152,7 +158,14 @@ pub fn admit(
             };
             let (id, name, invite) = if let Some(name) = enroll::burn(c, &token, at)? {
                 (insert(c, &who, &name, at)?, name, None)
-            } else if let Some(invite) = installer::accept(c, &token)? {
+            } else {
+                let invite = match installer::accept(c, &token, at)? {
+                    Invited::Yes(invite) => invite,
+                    Invited::No => return Ok(Admission::Rejected("bad_token")),
+                    Invited::Later { retry_after_s } => {
+                        return Ok(Admission::Later { retry_after_s });
+                    }
+                };
                 let (id, name) = add(c, &who, &who.hostname, at)?;
                 c.execute(
                     "UPDATE machines SET invite_id = ? WHERE id = ?",
@@ -160,8 +173,6 @@ pub fn admit(
                 )?;
                 invited = true;
                 (id, name, Some(invite))
-            } else {
-                return Ok(Admission::Rejected("bad_token"));
             };
             db::audit(
                 c,
@@ -440,6 +451,7 @@ mod tests {
                 Ok(Admission::Rejected(code)) => code,
                 Ok(Admission::Outdated { .. }) => "outdated",
                 Ok(Admission::Pair(_)) => "pair",
+                Ok(Admission::Later { .. }) => "later",
                 Err(e) => panic!("{e}"),
             };
         assert_eq!(run(1, None, 1), "unknown_device");

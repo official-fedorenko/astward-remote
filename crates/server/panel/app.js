@@ -564,6 +564,15 @@ function button(text, act, cls) {
   return b;
 }
 
+/** Тему помнит theme.js, кнопка называет ту, которую включит. */
+function themeButton() {
+  const b = h('button', { type: 'button', class: 'quiet', onclick: () => window.theme.set(!window.theme.light) });
+  const draw = () => { b.textContent = window.theme.light ? 'Тёмная тема' : 'Светлая тема'; };
+  addEventListener('theme', draw);
+  draw();
+  return b;
+}
+
 const note = (...kids) => h('div', { class: 'note' }, kids);
 const soon = (what) => note(h('strong', null, 'Пока недоступно. '), what);
 
@@ -618,7 +627,7 @@ function signIn(expired) {
     h('p', { class: 'muted' }, again ? 'Сессия закончилась. Войдите снова: открытое и введённое не пропадёт.' : 'Управление своими компьютерами.'),
     // Менеджерам паролей нужно имя, хотя сервер его не спрашивает.
     h('input', { class: 'sr', name: 'username', autocomplete: 'username', value: 'homectl', tabindex: -1, 'aria-hidden': 'true', readonly: true }),
-    field('Пароль', password), field('Код из приложения', totp), error, go));
+    field('Пароль', password), field('Код из приложения', totp), error, go, themeButton()));
     box.addEventListener('cancel', (e) => e.preventDefault());
     // Повторный Esc браузер закрывает уже без спроса.
     box.addEventListener('close', () => { if (box.isConnected) box.showModal(); });
@@ -1242,12 +1251,11 @@ function loadXterm() {
   })().catch((e) => { xterm = null; throw e; }));
 }
 
-const dark = matchMedia('(prefers-color-scheme: dark)');
 function termTheme() {
   const css = getComputedStyle(document.documentElement);
   const v = (n) => css.getPropertyValue(n).trim();
   const base = { background: v('--term'), foreground: v('--ink'), cursor: v('--accent'), cursorAccent: v('--term'), selectionBackground: v('--select') };
-  if (dark.matches) return base;
+  if (!window.theme.light) return base;
   // Палитра xterm рассчитана на тёмный фон: жёлтый и белый на светлом не видны.
   return { ...base, black: '#1d2423', red: '#a8261c', green: '#1f6b34', yellow: '#7a5800', blue: '#1d55a5', magenta: '#85358a', cyan: '#0f6a70', white: '#5a6462',
     brightBlack: '#6a7472', brightRed: '#c13a2e', brightGreen: '#2b7d42', brightYellow: '#8a6500', brightBlue: '#2f68bb', brightMagenta: '#99469e', brightCyan: '#1c7a80', brightWhite: '#3a4442' };
@@ -1284,14 +1292,14 @@ async function richSink(session, box, signal) {
   const watch = new ResizeObserver(refit);
   watch.observe(box);
   refit();
-  const theme = () => { term.options.theme = termTheme(); };
-  dark.addEventListener('change', theme);
+  const repaint = () => { term.options.theme = termTheme(); };
+  addEventListener('theme', repaint);
   const sink = {
     // На запросы терминалу в старом выводе xterm ответил бы снова, и ответ попал бы в командную строку.
     write(d, replay) { if (replay) muted++; term.write(d, () => { if (replay) muted--; }); },
     reset: () => term.reset(), focus: () => term.focus(),
     keys: true, onctrl: null, setCtrl(v) { ctrl = v; this.onctrl?.(v); }, get ctrl() { return ctrl; },
-    dispose() { watch.disconnect(); dark.removeEventListener('change', theme); term.dispose(); },
+    dispose() { watch.disconnect(); removeEventListener('theme', repaint); term.dispose(); },
   };
   return sink;
 }
@@ -1483,8 +1491,9 @@ async function updateAgent(m) {
   if (ok) refresh('machines');
 }
 
+const osOf = (target) => ['android', 'windows', 'linux'].find((os) => target.includes(`-${os}`)) ?? '';
 const platform = (target) => {
-  const os = target.includes('-windows') ? 'Windows' : target.includes('-linux') ? 'Linux' : clean(target);
+  const os = { android: 'Android', windows: 'Windows', linux: 'Linux' }[osOf(target)] ?? clean(target);
   const arch = { x86_64: '64 бит', aarch64: 'ARM64', i686: '32 бит' }[target.split('-')[0]] ?? clean(target.split('-')[0]);
   return `${os}, ${arch}`;
 };
@@ -2212,7 +2221,7 @@ function infoTab({ id, m, signal }) {
     const ok = await confirmBox('Отозвать доступ машины?', [h('p', null, h('strong', null, bdi(machineName(id))), ' отключится и исчезнет из списка. Её ключ отклоняется навсегда: чтобы вернуть компьютер, удалите на нём агента и поставьте заново установщиком или новой строкой подключения.'),
       h('p', null, 'Сам агент на компьютере останется, но связаться с сервером не сможет.'),
       file && h('div', { class: 'note warn' }, h('p', null, 'Этот компьютер подключили файлом без кода. Если компьютер украли или файл мог на нём остаться, отметьте:'), file.el,
-        h('p', { class: 'muted' }, 'Отозванный файл никого больше не подключит, и на флешке тоже. ', more.length > 0 && ['Подключённые им компьютеры останутся: ', names(more), '.'])),
+        h('p', { class: 'muted' }, 'Отозванный файл никого больше не подключит, и на флешке тоже. ', isLink(own) && 'Ссылка для скачивания тоже выключится. ', more.length > 0 && ['Подключённые им компьютеры останутся: ', names(more), '.'])),
       others.length > 0 && h('p', null, own ? 'Есть и другие действующие файлы без кода: ' : 'Есть действующие файлы без кода: ', commas(others.map((x) => bdi(x.name))), '. Если такой файл мог остаться на этом компьютере, отзовите и его в разделе «Установщик».'),
       failed.installers && !absent(failed.installers) && note('Не удалось проверить, есть ли действующие файлы без кода. Посмотрите потом в разделе «Установщик»: таким файлом этот компьютер можно подключить снова.')], 'Отозвать', async () => {
       // Сначала файл: иначе между двумя запросами компьютер успел бы подключиться снова.
@@ -2309,7 +2318,7 @@ const ACTIONS = {
   'machine.update': 'Машина изменена', 'machine.revoke': 'Доступ машины отозван', 'task.create': 'Задача создана', 'task.finish': 'Задача закончена', 'task.send': 'Задача отправлена на машину', 'task.cancel': 'Задача отменена', 'task.input': 'Файл принят сервером', 'module.upload': 'Модуль загружен на сервер',
   'agent.upload': 'Сборка агента загружена на сервер', 'machine.update_offer': 'Обновление агента отправлено', 'machine.update_result': 'Результат обновления агента', 'token.create': 'Токен создан', 'token.delete': 'Токен удалён', 'llm.mode': 'Режим ассистента изменён',
   'llm.stop': 'Стоп: доступ ассистента остановлен', 'llm.decision': 'Ответ на запрос ассистента', 'llm.rule.delete': 'Разрешение «всегда» отозвано', 'llm.grant.delete': 'Разрешение на 15 минут отозвано',
-  'installer.create': 'Создан файл без кода', 'installer.revoke': 'Файл без кода отозван', 'installer.pairing': 'Приём подключений по коду', 'pair.request': 'Компьютер просит подключиться', 'pair.accept': 'Компьютер подключён по коду', 'pair.deny': 'Заявка компьютера отклонена',
+  'installer.create': 'Создан файл без кода', 'installer.revoke': 'Файл без кода отозван', 'installer.pairing': 'Приём подключений по коду', 'installer.link': 'Ссылка на установщик', 'pair.request': 'Компьютер просит подключиться', 'pair.accept': 'Компьютер подключён по коду', 'pair.deny': 'Заявка компьютера отклонена',
   'assistant.create': 'Начато подключение нейросети', 'assistant.file': 'Создан файл для подключения нейросети', 'assistant.claim': 'Нейросеть получила доступ',
   'admin.reset': 'Пароль и код панели сброшены', 'task.refused': 'Задача ассистента отклонена',
   'script.create': 'Сценарий создан', 'script.update': 'Сценарий изменён', 'script.delete': 'Сценарий удалён',
@@ -2322,7 +2331,7 @@ function auditView({ signal }) {
     load: async (before) => arr((await api('GET', `/audit?limit=100${before ? `&before=${before}` : ''}`, null, { signal })).entries).filter(isObj),
     row(e) {
       const detail = isObj(e.detail) && Object.keys(e.detail).length ? e.detail : null;
-      const line = [h('span', { class: 'grow' }, ACTIONS[e.action] ?? clean(e.action), detail?.module && [' ', h('code', null, `${clean(detail.module)}.${clean(detail.action)}`)], e.action === 'machine.update_result' ? [': ', updateText(detail ?? {})] : detail?.state && [' ', badge(detail.state, detail.error)]),
+      const line = [h('span', { class: 'grow' }, ACTIONS[e.action] ?? clean(e.action), detail?.module && [' ', h('code', null, `${clean(detail.module)}.${clean(detail.action)}`)], e.action === 'machine.update_result' ? [': ', updateText(detail ?? {})] : e.action === 'installer.link' ? (detail?.enabled ? ' включена' : ' выключена') : detail?.state && [' ', badge(detail.state, detail.error)]),
         h('span', { class: 'muted wrap' }, [e.machine && machineName(e.machine), ACTORS[e.actor] ?? clean(e.actor), e.ip && clean(e.ip)].filter(Boolean).join(', ')), h('span', { class: 'muted' }, timeEl(e.at))];
       return h('li', null, detail || e.task ? h('details', null, h('summary', { class: 'line' }, line), detail && argList(detail), e.task && h('a', { href: `#/tasks/${Number(e.task)}` }, `Задача ${Number(e.task)}`)) : h('div', { class: 'line' }, line));
     },
@@ -2687,6 +2696,7 @@ function saveAs(blob, name) {
 }
 
 const invites = () => arr(S.installers?.invites).filter(isObj);
+const isLink = (x) => S.installers?.link?.enabled === true && x.id === S.installers.link.invite;
 const invited = (x) => arr(S.machines).filter((m) => m.invite === x.id);
 const commas = (items) => items.map((x, i) => [i > 0 && ', ', x]);
 const names = (machines, href) => commas(machines.map((m) => (href ? h('a', { href: `#/m/${m.id}` }, bdi(m.name)) : bdi(m.name))));
@@ -2779,67 +2789,97 @@ function installView({ signal }) {
     if (document.activeElement === document.body) box.focus();
   } });
   const codes = h('div', { hidden: true }, accepting.el, off);
-  const target = select([], '', { 'aria-label': 'Система' });
-  const system = h('div');
-  const hint = h('div', { class: 'stack' });
-  const label = h('input', { maxlength: 64, autocomplete: 'off', value: 'Флешка' });
-  const isLinux = () => target.value.includes('-linux');
-  const drawHint = () => fill(hint, isLinux()
-    ? [h('p', null, 'На том компьютере откройте терминал в папке с файлом и выполните:'), h('pre', { class: 'out' }, 'chmod +x astward-remote-setup\nsudo ./astward-remote-setup')]
-    : [h('p', null, 'На том компьютере откройте файл двойным щелчком. Windows может спросить дважды:'),
-      h('ol', null, h('li', null, 'Синее окно «Windows защитила ваш компьютер»: «Подробнее», затем «Выполнить в любом случае».'), h('li', null, 'Жёлтое окно «Неизвестный издатель»: «Да».'))]);
-  target.addEventListener('change', drawHint);
-  const get = (spec) => async () => {
-    const r = await request('POST', '/installers/download', { target: target.value, ...spec() }, { signal, timeout: 300000 });
+  const get = async (target, spec) => {
+    const r = await request('POST', '/installers/download', { target, ...spec }, { signal, timeout: 300000 });
     const blob = await r.blob().catch(() => { throw new ApiError(0, 'offline', 'Связь оборвалась, файл не скачан.'); });
-    saveAs(blob, isLinux() ? 'astward-remote-setup' : 'astward-remote-setup.exe');
+    saveAs(blob, osOf(target) === 'windows' ? 'astward-remote-setup.exe' : 'astward-remote-setup');
     toast('Файл скачан. Его можно перенести на флешке.');
   };
-  const open = async () => {
-    if (!label.value.trim()) { label.focus(); throw new Error('Введите название файла.'); }
-    try {
-      await get(() => ({ kind: 'open', name: label.value.trim() }))();
-    } catch (e) {
-      // Приглашение могло появиться, а файл с ним пропасть.
-      if (e.offline) throw new Error('Файл не дошёл. Если он появился в списке ниже, отзовите его и скачайте новый.');
-      throw e;
-    } finally { refresh('installers'); }
+  const open = (target) => {
+    const label = h('input', { maxlength: 64, autocomplete: 'off', value: 'Флешка' });
+    return dialog({ title: `Файл без кода: ${platform(target)}`, body: field('Название', label, 'Чтобы узнать файл в списке действующих.'), ok: 'Скачать', async submit() {
+      if (!label.value.trim()) { label.focus(); throw new Error('Введите название файла.'); }
+      try {
+        await get(target, { kind: 'open', name: label.value.trim() });
+      } catch (e) {
+        // Приглашение могло появиться, а файл с ним пропасть.
+        if (e.offline) throw new Error('Файл не дошёл. Если он появился в списке действующих, отзовите его и скачайте новый.');
+        throw e;
+      } finally { refresh('installers'); }
+    } });
   };
-  const choice = h('div', { class: 'choice' },
-    h('section', { class: 'card' }, h('h2', null, 'С кодом'),
-      h('p', null, 'Запустите файл на компьютере, он покажет код. Сверьте код на этой странице и нажмите «Подключить».'),
-      h('p', { class: 'muted' }, 'Потерять такой файл не страшно: без вашего ответа он никого не подключит.'),
-      h('div', { class: 'row' }, button('Скачать с кодом', get(() => ({ kind: 'code' })), 'primary'))),
-    h('section', { class: 'card' }, h('h2', null, 'Без кода'),
-      h('p', null, 'Запустите файл, и компьютер подключится сразу. Удобно, если компьютеров несколько.'),
-      h('div', { class: 'note warn' }, 'Файл работает, пока вы его не отзовёте: кто его получит, тот подключит к вам свой компьютер. Потеряли, нажмите «Отозвать» в списке ниже, подключённые компьютеры останутся.'),
-      field('Название', label, 'Чтобы узнать файл в списке ниже.'),
-      h('div', { class: 'row' }, button('Скачать без кода', open, 'primary'))));
+  const SYSTEMS = [['windows', 'Windows'], ['linux', 'Linux'], ['android', 'Android']];
+  const HEADS = [['С кодом', 'Покажет код, а вы подтвердите его здесь.'], ['Без кода', 'Подключает сразу, удобно для флешки.'], ['Ссылка', 'Адрес, по которому любой скачает файл без кода.']];
   const packages = () => h('a', { href: '#/packages' }, 'Модули');
+  // Роли заданы явно: на телефоне таблица показана карточками, и без них она перестала бы быть таблицей.
+  const cell = (i, ...kids) => h('td', { role: 'cell', 'data-label': HEADS[i][0] }, h('div', { class: 'row' }, kids));
+  const systemRow = ([os, title], all, min, link) => {
+    const own = all.filter((t) => osOf(t.target) === os);
+    const ready = own.filter((t) => t.ready === true);
+    const row = (hint, cells, cls) => h('tr', { role: 'row', class: cls }, h('th', { scope: 'row', role: 'rowheader' }, title, hint && h('span', { class: 'hint' }, hint)), cells);
+    const wide = (...kids) => h('td', { role: 'cell', colspan: 3 }, kids);
+    if (os === 'android') return row(null, wide('Скоро'), 'soon');
+    if (!own.length) return row(null, wide('Программы для этой системы на сервере ещё нет. Загрузите сборку агента в разделе «', packages(), '».'));
+    if (!ready.length) return row(clean(own[0].version), wide(`Программа на сервере слишком старая, нужна ${min} или новее. Загрузите новую в разделе «`, packages(), '».'));
+    const load = (kind, act) => ready.map((t) => {
+      const b = button(ready.length > 1 ? `Скачать, ${platform(t.target).split(', ')[1]}` : 'Скачать', () => act(t.target), 'primary');
+      b.setAttribute('aria-label', `${b.textContent}: ${platform(t.target)}, ${kind}`);
+      return b;
+    });
+    const url = typeof link.urls?.[os] === 'string' ? link.urls[os] : '';
+    const copyUrl = button('Скопировать', () => copy(url));
+    copyUrl.setAttribute('aria-label', `Скопировать ссылку для ${title}`);
+    return row(clean(ready[0].version), [cell(0, load('с кодом', (t) => get(t, { kind: 'code' }))), cell(1, load('без кода', open)),
+      cell(2, link.enabled === true && url ? [h('code', { class: 'url' }, clean(url)), copyUrl] : h('span', { class: 'muted' }, 'Выключена'))]);
+  };
+  const HOWTO = {
+    windows: () => [h('p', null, 'Откройте файл двойным щелчком. Windows может спросить дважды:'),
+      h('ol', null, h('li', null, 'Синее окно «Windows защитила ваш компьютер»: «Подробнее», затем «Выполнить в любом случае».'), h('li', null, 'Жёлтое окно «Неизвестный издатель»: «Да».'))],
+    linux: () => [h('p', null, 'Откройте терминал в папке с файлом и выполните:'), h('pre', { class: 'out' }, 'chmod +x astward-remote-setup\nsudo ./astward-remote-setup')],
+  };
+  const setLink = async (enabled) => {
+    if (enabled) {
+      await api('PUT', '/installers/link', { enabled });
+      toast('Ссылка включена');
+    } else {
+      const old = check('Отозвать и уже скачанные по ней файлы');
+      const ok = await dialog({ title: 'Выключить ссылку?', ok: 'Выключить', submit: () => api('PUT', '/installers/link', { enabled, revoke: old.box.checked }),
+        body: [h('p', null, 'По ссылке больше ничего не скачать. Подключённые компьютеры останутся.'), old.el, h('p', { class: 'hint' }, 'Без этой отметки скачанные файлы продолжат подключать новые компьютеры.')] });
+      if (!ok) return;
+      toast('Ссылка выключена');
+    }
+    await refresh('installers');
+  };
+  const linkText = h('p', { role: 'status' });
+  const linkButton = button('', async () => {
+    try { await setLink(S.installers?.link?.enabled !== true); } finally { setTimeout(() => { if (document.activeElement === document.body) linkButton.focus(); }); }
+  });
+  const linkRow = h('div', { class: 'switch', hidden: true }, linkText, linkButton);
   let mark = '';
   let filesMark = '';
   const draw = () => {
     const wait = stateOf('installers', 'Установщик появится, когда сервер обновится.');
-    if (wait) { mark = filesMark = ''; codes.hidden = true; fill(files); return void fill(body, wait); }
+    if (wait) { mark = filesMark = ''; codes.hidden = linkRow.hidden = true; fill(files); return void fill(body, wait); }
     const all = arr(S.installers.targets).filter((t) => isObj(t) && typeof t.target === 'string');
-    const ready = all.filter((t) => t.ready === true);
-    const old = all.filter((t) => t.ready !== true);
-    const next = JSON.stringify([all, S.installers.min_agent, S.installers.warning]);
-    // Выбор и набранное не должны сбрасываться при каждом обновлении.
+    const link = isObj(S.installers.link) ? S.installers.link : {};
+    const next = JSON.stringify([all, S.installers.min_agent, S.installers.warning, link]);
+    // Без перемен не трогаем: иначе кнопка теряла бы фокус, а подсказка закрывалась сама.
     if (next !== mark) {
       mark = next;
-      const min = clean(S.installers.min_agent);
-      const was = target.value;
-      ready.sort((a, b) => Number(b.target.includes('-windows')) - Number(a.target.includes('-windows')));
-      target.replaceChildren(...ready.map((t) => h('option', { value: t.target }, platform(t.target))));
-      if (ready.some((t) => t.target === was)) target.value = was;
-      fill(system, ready.length > 1 ? field('Система на том компьютере', target) : ready.length === 1 && h('p', null, 'Для системы: ', platform(ready[0].target)));
-      const stale = old.length > 0 && h('div', { class: 'note' }, `Программа на сервере слишком старая (${old.map((t) => `${platform(t.target)}: ${clean(t.version)}`).join('; ')}), нужна ${min} или новее. Загрузите новую в разделе «`, packages(), '».');
-      const warning = S.installers.warning && h('div', { class: 'note warn' }, h('strong', null, 'Внимание: '), clean(S.installers.warning));
-      fill(body, warning, stale, !all.length && h('div', { class: 'note' }, h('p', null, 'На сервере ещё нет программы, из которой делается установщик. Загрузите сборку агента в разделе «', packages(), '».')),
-        ready.length > 0 && [h('div', { class: 'narrow' }, system), choice, hint, h('p', { class: 'muted' }, 'Модули на новый компьютер ставятся сами.')]);
-      drawHint();
+      const opened = new Set([...body.querySelectorAll('details[open]')].map((d) => d.dataset.os));
+      const usable = SYSTEMS.filter(([os]) => HOWTO[os] && all.some((t) => t.ready === true && osOf(t.target) === os));
+      fill(body, S.installers.warning && h('div', { class: 'note warn' }, h('strong', null, 'Внимание: '), clean(S.installers.warning)),
+        h('table', { class: 'setup', role: 'table', 'aria-label': 'Файлы для подключения компьютеров' },
+          h('thead', { role: 'rowgroup' }, h('tr', { role: 'row' }, h('th', { scope: 'col', role: 'columnheader' }, 'Система'),
+            HEADS.map(([t, hint]) => h('th', { scope: 'col', role: 'columnheader' }, t, ' ', h('span', { class: 'hint' }, hint))))),
+          h('tbody', { role: 'rowgroup' }, SYSTEMS.map((s) => systemRow(s, all, clean(S.installers.min_agent), link)))),
+        h('div', { class: 'note warn' }, 'Файл без кода подключает к вам любой компьютер, пока вы его не отзовёте. Файл с кодом потерять не страшно.'),
+        usable.map(([os, title]) => h('details', { 'data-os': os, open: opened.has(os) }, h('summary', null, `Как запустить на ${title}`), h('div', { class: 'stack' }, HOWTO[os]()))));
     }
+    linkRow.hidden = typeof link.enabled !== 'boolean';
+    const about = link.enabled ? 'Ссылка включена. Адрес открыт всем, пароля нет. Не больше 10 новых компьютеров в час.' : 'Ссылка выключена. Если включить, адрес будет открыт всем, без пароля.';
+    if (linkText.textContent !== about) linkText.textContent = about;
+    linkButton.textContent = link.enabled ? 'Выключить ссылку' : 'Включить ссылку';
     codes.hidden = typeof S.installers.pairing !== 'boolean';
     if (!accepting.box.disabled) {
       accepting.box.checked = S.installers.pairing === true;
@@ -2858,7 +2898,7 @@ function installView({ signal }) {
     const row = (x) => {
       const now = invited(x);
       return h('li', null, h('div', { class: 'row' },
-        h('span', { class: 'grow' }, h('strong', null, bdi(x.name)), h('span', { class: 'muted' }, ` ${platform(String(x.target))}. Создан `, timeEl(x.created_at), `, подключений: ${Number(x.used)}`)),
+        h('span', { class: 'grow' }, h('strong', null, bdi(x.name)), h('span', { class: 'muted' }, `${x.target === 'any' ? '' : ` ${platform(String(x.target))}.`} Создан `, timeEl(x.created_at), `, подключений: ${Number(x.used)}`)),
         !x.revoked && button('Отозвать', () => revokeFile(x), 'danger')),
       now.length > 0 && h('p', null, 'Компьютеры: ', names(now, true)));
     };
@@ -2870,7 +2910,7 @@ function installView({ signal }) {
   const revokeFile = async (x) => {
     await refresh('machines');
     const now = invited(x);
-    const ok = await confirmBox('Отозвать файл?', [h('p', null, 'Файл «', bdi(x.name), '» больше никого не подключит, вернуть его нельзя.'),
+    const ok = await confirmBox('Отозвать файл?', [h('p', null, 'Файл «', bdi(x.name), '» больше никого не подключит, вернуть его нельзя.'), isLink(x) && h('p', null, 'Ссылка для скачивания тоже выключится.'),
       now.length > 0 ? [h('p', null, 'Этим файлом подключены и останутся подключёнными:'), h('ul', null, now.map((m) => h('li', null, bdi(m.name)))), h('p', null, 'Незнакомый компьютер отключите на его странице: «Сведения», затем «Отозвать доступ».')]
         : h('p', null, 'Компьютеров, подключённых этим файлом, сейчас в списке нет.')], 'Отозвать', () => revokeInvite(x.id));
     if (ok) { toast('Файл отозван'); refresh('installers'); }
@@ -2879,8 +2919,8 @@ function installView({ signal }) {
   on('installers', draw, signal);
   refresh('installers');
   draw();
-  return { title: 'Установщик', el: [h('h1', { tabindex: -1 }, 'Установщик'), pairingCards(signal),
-    h('p', null, 'Один файл, чтобы подключить другой компьютер. Скачайте, перенесите на флешке и запустите.'), codes, body, files] };
+  return { title: 'Установщик', el: [h('h1', { tabindex: -1 }, 'Установщик'),
+    h('p', null, 'Один файл, чтобы подключить другой компьютер. Скачайте, перенесите на флешке и запустите. Модули поставятся сами.'), body, linkRow, pairingCards(signal), codes, files] };
 }
 
 // ---------- Каркас и переходы ----------
@@ -2930,7 +2970,7 @@ function phoneMenu(item) {
     // Снизу вверх: самые нужные разделы у большого пальца.
     h('nav', { 'aria-label': 'Разделы' }, NAV.map(([k, t]) => item(k, t)).reverse()));
   const shut = h('button', { type: 'button', class: 'fab shut', 'aria-label': 'Закрыть меню', onclick: () => box.close() });
-  const box = h('dialog', { class: 'menu', id: 'menu', 'aria-label': 'Меню' }, list, h('div', { class: 'menu-end' }, button('Выйти', signOut, 'quiet'), shut));
+  const box = h('dialog', { class: 'menu', id: 'menu', 'aria-label': 'Меню' }, list, h('div', { class: 'menu-end' }, button('Выйти', signOut, 'quiet'), themeButton(), shut));
   const open = h('button', { type: 'button', class: 'fab', 'aria-haspopup': 'dialog', 'aria-controls': 'menu', 'aria-expanded': 'false', onclick() {
     if (box.open) return;
     history.pushState(null, '');
@@ -3004,7 +3044,7 @@ let current = null;
 function shell() {
   const item = (k, t, cls) => { const a = h('a', { href: `#/${k}`, class: cls }, t, counter()); links.push([k, a]); return a; };
   fill(document.getElementById('app'), h('a', { class: 'skip', href: '#main', onclick(e) { e.preventDefault(); main.querySelector('h1')?.focus(); } }, 'К содержимому'),
-    h('aside', null, h('strong', { class: 'brand' }, 'Astward Remote'), h('nav', { 'aria-label': 'Разделы' }, NAV.map(([k, t]) => item(k, t))), computers(30), h('div', { class: 'row' }, button('Выйти', signOut, 'quiet'))),
+    h('aside', null, h('strong', { class: 'brand' }, 'Astward Remote'), h('nav', { 'aria-label': 'Разделы' }, NAV.map(([k, t]) => item(k, t))), computers(30), h('div', { class: 'row' }, button('Выйти', signOut, 'quiet'), themeButton())),
     h('div', { class: 'page' }, banner, main, strip),
     phoneMenu(item));
   watchKeyboard();

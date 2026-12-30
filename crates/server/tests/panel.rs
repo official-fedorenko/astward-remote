@@ -353,6 +353,7 @@ async fn panel_files() {
     for (path, kind) in [
         ("/", "text/html; charset=utf-8"),
         ("/assets/app.js", "text/javascript; charset=utf-8"),
+        ("/assets/theme.js", "text/javascript; charset=utf-8"),
         ("/assets/vendor/xterm.css", "text/css; charset=utf-8"),
         ("/assets/icon.svg", "image/svg+xml"),
         ("/assets/manifest.webmanifest", "application/manifest+json"),

@@ -10,6 +10,9 @@ use crate::{
     util::{now, random_token, sha256, valid_label},
     App, Shared,
 };
+
+pub mod link;
+
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -22,6 +25,7 @@ use homectl_proto::setup::{self, Endpoint, Setup};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::json;
+use tokio::fs::File;
 
 /// Раньше программа не умела читать настройки из своего хвоста.
 const MIN_AGENT: &str = "0.2.0";
@@ -61,17 +65,51 @@ async fn build(
     target: String,
     invite: Option<String>,
 ) -> Result<Response, ApiError> {
+    let (m, file) = open_build(app, target.clone()).await?;
+    let token = invite
+        .is_some()
+        .then(random_token)
+        .transpose()
+        .map_err(|_| ApiError::internal())?;
+    let hash = token.as_ref().map(|t| sha256(t.as_bytes()));
+    let response = setup_file(app, &m, file, token)?;
+    // Приглашение появляется последним: при отказе выше владельцу нечего отзывать.
+    if let (Some(name), Some(hash)) = (invite, hash) {
+        app.db
+            .call(move |c| {
+                let id = add_invite(c, &hash, &name, &target)?;
+                let audit = Audit {
+                    detail: json!({"id": id, "name": name, "target": target}),
+                    ..actor.audit("installer.create")
+                };
+                db::audit(c, now(), audit)
+            })
+            .await?;
+        app.events.installer();
+    }
+    Ok(response)
+}
+
+fn add_invite(c: &Connection, hash: &[u8], name: &str, target: &str) -> rusqlite::Result<i64> {
+    c.execute(
+        "INSERT INTO invites (hash, name, target, created_at) VALUES (?, ?, ?, ?)",
+        params![hash, name, target, now()],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+/// Самая новая годная сборка и её открытый файл.
+async fn open_build(app: &App, target: String) -> Result<(Manifest, File), ApiError> {
     let conflict = |code, text: &str| ApiError::new(StatusCode::CONFLICT, code, text);
-    let url = app
-        .node_url
-        .as_ref()
-        .ok_or_else(|| conflict("no_node_url", NO_URL))?;
+    if app.node_url.is_none() {
+        return Err(conflict("no_node_url", NO_URL));
+    }
     // До открытия файла уборка не должна счесть его лишним.
-    let keeping = app.packages.read().await;
-    let (key, wanted) = (app.sign_key, target.clone());
+    let _keeping = app.packages.read().await;
+    let key = app.sign_key;
     let found = app
         .db
-        .call(move |c| updates::latest(c, key, &wanted))
+        .call(move |c| updates::latest(c, key, &target))
         .await?;
     let (m, _) = found.ok_or_else(|| {
         ApiError::new(
@@ -90,42 +128,26 @@ async fn build(
         ));
     }
     let file = artifacts::open_exact(&app.storage.package(&m.sha256), m.size).await?;
-    drop(keeping);
+    Ok((m, file))
+}
 
-    let token = invite
-        .is_some()
-        .then(random_token)
-        .transpose()
-        .map_err(|_| ApiError::internal())?;
-    let hash = token.as_ref().map(|t| sha256(t.as_bytes()));
+/// Ответ: программа, а за ней адрес сервера и приглашение.
+fn setup_file(
+    app: &App,
+    m: &Manifest,
+    file: File,
+    token: Option<String>,
+) -> Result<Response, ApiError> {
+    let url = app.node_url.clone().ok_or_else(ApiError::internal)?;
     let tail = setup::encode(&Setup {
         e: vec![Endpoint {
-            u: url.clone(),
+            u: url,
             k: STANDARD.encode(app.key.public),
             p: 10,
         }],
         t: token,
     })
     .ok_or_else(ApiError::internal)?;
-    // Приглашение появляется последним: при отказе выше владельцу нечего отзывать.
-    if let (Some(name), Some(hash)) = (invite, hash) {
-        app.db
-            .call(move |c| {
-                let at = now();
-                c.execute(
-                    "INSERT INTO invites (hash, name, target, created_at) VALUES (?, ?, ?, ?)",
-                    params![hash, name, target, at],
-                )?;
-                let id = c.last_insert_rowid();
-                let audit = Audit {
-                    detail: json!({"id": id, "name": name, "target": target}),
-                    ..actor.audit("installer.create")
-                };
-                db::audit(c, at, audit)
-            })
-            .await?;
-        app.events.installer();
-    }
     let name = if m.target.contains("windows") {
         "astward-remote-setup.exe"
     } else {
@@ -134,20 +156,40 @@ async fn build(
     artifacts::attachment(file, tail, m.size, name)
 }
 
-/// Засчитывает машину приглашению. `None`: приглашения нет или оно отозвано. Вызывать только
-/// для нового ключа и в одной транзакции с его записью.
-pub fn accept(c: &Connection, token: &str) -> rusqlite::Result<Option<i64>> {
-    c.query_row(
-        "UPDATE invites SET used = used + 1 WHERE hash = ? AND revoked_at IS NULL RETURNING id",
-        [sha256(token.as_bytes())],
-        |r| r.get(0),
-    )
-    .optional()
+pub enum Invited {
+    /// Номер приглашения.
+    Yes(i64),
+    /// Приглашения нет или оно отозвано.
+    No,
+    /// По открытой ссылке уже подключилось слишком много машин.
+    Later { retry_after_s: u64 },
+}
+
+/// Засчитывает машину приглашению. Вызывать только для нового ключа и в одной транзакции
+/// с записью машины и её `invite_id`: по ним считается предел ссылки.
+pub fn accept(c: &Connection, token: &str, at: i64) -> rusqlite::Result<Invited> {
+    let id: Option<i64> = c
+        .query_row(
+            "SELECT id FROM invites WHERE hash = ? AND revoked_at IS NULL",
+            [sha256(token.as_bytes())],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else {
+        return Ok(Invited::No);
+    };
+    if link::load(c)?.is_some_and(|l| l.invite == id) {
+        if let Some(retry_after_s) = link::wait(c, id, at)? {
+            return Ok(Invited::Later { retry_after_s });
+        }
+    }
+    c.execute("UPDATE invites SET used = used + 1 WHERE id = ?", [id])?;
+    Ok(Invited::Yes(id))
 }
 
 pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
     let key = app.sign_key;
-    let (targets, invites, pairing) = app
+    let (targets, invites, pairing, link) = app
         .db
         .call(move |c| {
             let targets: Vec<_> = updates::newest(c, key)?
@@ -170,7 +212,7 @@ pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
                     }))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((targets, invites, pairing(c)?))
+            Ok((targets, invites, pairing(c)?, link::load(c)?))
         })
         .await?;
     let warning = match &app.node_url {
@@ -181,7 +223,7 @@ pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
     Ok(Json(
         StatusCode::OK,
         json!({"min_agent": MIN_AGENT, "pairing": pairing, "warning": warning, "targets": targets,
-               "invites": invites}),
+               "invites": invites, "link": link::shown(&app, link.as_ref())}),
     ))
 }
 
@@ -244,6 +286,26 @@ pub async fn set_pairing(
     .await
 }
 
+/// `false`: такого приглашения нет или оно уже отозвано.
+fn revoke_in(c: &Connection, actor: &Actor, id: i64) -> rusqlite::Result<bool> {
+    let name: Option<String> = c
+        .query_row(
+            "UPDATE invites SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING name",
+            [now(), id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(name) = name else {
+        return Ok(false);
+    };
+    let audit = Audit {
+        detail: json!({"id": id, "name": name}),
+        ..actor.audit("installer.revoke")
+    };
+    db::audit(c, now(), audit)?;
+    Ok(true)
+}
+
 /// Повторный отзыв тоже успешен, но в журнал не пишется.
 pub async fn revoke(
     State(app): State<Shared>,
@@ -255,27 +317,14 @@ pub async fn revoke(
         let found = app
             .db
             .call(move |c| {
-                let name: Option<String> = c
-                    .query_row(
-                        "UPDATE invites SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL
-                         RETURNING name",
-                        [now(), id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let Some(name) = name else {
-                    return c.query_row(
-                        "SELECT EXISTS (SELECT 1 FROM invites WHERE id = ?)",
-                        [id],
-                        |r| r.get(0),
-                    );
-                };
-                let audit = Audit {
-                    detail: json!({"id": id, "name": name}),
-                    ..actor.audit("installer.revoke")
-                };
-                db::audit(c, now(), audit)?;
-                Ok(true)
+                if revoke_in(c, &actor, id)? {
+                    return link::revoked(c, &actor, id).map(|()| true);
+                }
+                c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM invites WHERE id = ?)",
+                    [id],
+                    |r| r.get(0),
+                )
             })
             .await?;
         if !found {
