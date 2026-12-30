@@ -208,7 +208,11 @@ impl Screen<'_> {
     fn wait(&mut self, what: &str) {
         let mut tail = Vec::new();
         while !self.text.contains(what) {
-            match self.p.recv() {
+            match self
+                .p
+                .try_recv()
+                .unwrap_or_else(|| panic!("тишина, ждали {what:?}, было {:?}", self.text))
+            {
                 Msg::Data(1, 1, b) => {
                     self.p.credit(1, 1, b.len() as u64);
                     tail.extend(b);
@@ -309,6 +313,23 @@ fn capital_letters_and_ctrl_c_reach_the_shell() {
     t.enter(&joined("пре", "рвано"));
     t.wait("прервано");
     assert!(began.elapsed() < Duration::from_secs(10));
+}
+
+/// При русской раскладке PSReadLine 2.0.0 печатал букву «с». Проверяет это только компьютер, где
+/// русская раскладка у новых программ первая.
+#[test]
+fn ctrl_c_drops_the_typed_line() {
+    let (_s, dir, _a, mut p) = setup();
+    let mut t = Screen::open(&mut p, &dir);
+    t.enter(&joined("гот", "ово"));
+    t.wait("готово");
+    t.p.data(1, b"#typed");
+    t.wait("#typed");
+    t.p.data(1, b"\x03");
+    // Новое приглашение; сразу после Ctrl+C Windows может выбросить набранное.
+    std::thread::sleep(Duration::from_millis(700));
+    t.enter(&joined("пре", "рвано"));
+    t.wait("прервано");
 }
 
 /// Запускает в терминале долгую фоновую программу и узнаёт её pid.

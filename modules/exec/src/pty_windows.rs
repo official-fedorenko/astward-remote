@@ -33,9 +33,16 @@ use windows_sys::Win32::{
 };
 
 /// PSReadLine 2.0.0 через ConPTY иногда теряет заглавные русские буквы, пока им явно не назначен
-/// обычный ввод. Выполняется после профиля пользователя, до первого приглашения.
-const PREPARE: &str = "if(Get-Module PSReadLine){@(0x401)+(0x410..0x42F)|\
-    %{Set-PSReadLineKeyHandler -Chord ([string][char]$_) -Function SelfInsert}}";
+/// обычный ввод. А Ctrl с буквой он при русской раскладке понимает как Ctrl с русской буквой той же
+/// клавиши: Ctrl+C вместо отмены строки печатал «с». Русским сочетаниям назначается то же, что
+/// английским. Выполняется после профиля пользователя, до первого приглашения.
+const PREPARE: &str = "if(Get-Module PSReadLine){&{@(0x401)+(0x410..0x42F)|\
+    %{Set-PSReadLineKeyHandler -Chord ([string][char]$_) -Function SelfInsert};\
+    $h=@{};Get-PSReadLineKeyHandler -Bound|%{$h[$_.Key]=$_.Function};\
+    $e='qwertyuiopasdfghjklzxcvbnm';$r='йцукенгшщзфывапролдячсмить';\
+    0..25|%{$f=$h['Ctrl+'+$e[$_]];if($f){\
+    try{Set-PSReadLineKeyHandler -Chord ('Ctrl+'+$r[$_]) -Function $f -EA Stop}catch{}}};\
+    $Error.Clear()}}";
 
 pub struct Pty(Mutex<Option<HPCON>>);
 
