@@ -5,7 +5,7 @@ use crate::{
     link::{Link, Message},
     log,
     modules::{After, Registry},
-    runner::Stopper,
+    runner::{Nudge, Stopper},
     transfer::{Ask, Part, Transfers},
     update::{rules, Report, Updater},
 };
@@ -116,6 +116,8 @@ pub struct Work<'a> {
     pub updater: Option<&'a Arc<Updater>>,
     pub idle_limit: Duration,
     pub on_link: Option<fn(&str)>,
+    pub nudge: &'a Nudge,
+    pub probe_limit: Duration,
     /// `false`: протокол не подошёл, сервер ждёт только обновления.
     pub full: bool,
 }
@@ -127,6 +129,8 @@ struct Run<'a> {
     /// Отправленные итоги обновления и ping, ответ на который их подтвердит.
     reported: Vec<Report>,
     confirm: Option<u64>,
+    /// Проверка после смены сети: ping отправлен, до этого срока сервер должен подать голос.
+    probe: Option<Instant>,
     work: Work<'a>,
     tasks: HashMap<u64, Active>,
     incoming: HashMap<u64, Incoming>,
@@ -141,6 +145,7 @@ pub fn run(link: Link, work: Work<'_>, stop: &Stopper) -> io::Result<()> {
         seq: 0,
         reported: Vec::new(),
         confirm: None,
+        probe: None,
         work,
         tasks: HashMap::new(),
         incoming: HashMap::new(),
@@ -163,6 +168,7 @@ impl Run<'_> {
         };
         let mut ping_at = Instant::now() + heartbeat();
         let mut leave_at = None;
+        let mut is_nudged = false;
         let mut quiet_since = Instant::now();
         while !stop.is_set() {
             let mut busy = false;
@@ -188,6 +194,8 @@ impl Run<'_> {
             } else if now >= quiet_since + rules().linger {
                 return Ok(());
             }
+            // Срок уже начатой проверки не сдвигается: иначе скачущая сеть продлевала бы его.
+            is_nudged |= self.work.nudge.take() && self.probe.is_none();
             if now >= ping_at || self.confirm.is_some_and(|c| c > self.seq) {
                 self.seq += 1;
                 self.link.control(&Control::Ping(Seq { seq: self.seq }))?;
@@ -204,13 +212,16 @@ impl Run<'_> {
                 return Ok(());
             }
             let mut wake_at = ping_at.min(dead_at).min(leave_at.unwrap_or(dead_at));
+            if let Some(t) = self.probe {
+                wake_at = wake_at.min(t);
+            }
             for t in self.tasks.values() {
                 wake_at = t
                     .next_deadline(self.work.idle_limit)
                     .map_or(wake_at, |d| wake_at.min(d));
             }
             let mut wait = wake_at.saturating_duration_since(now);
-            if busy {
+            if busy || is_nudged {
                 wait = Duration::ZERO;
             } else if !self.tasks.is_empty() {
                 // Страховка на случай потерянного сигнала Notifier.
@@ -221,11 +232,26 @@ impl Run<'_> {
             }
             if let Some(plain) = self.link.recv(wait)? {
                 last_rx = Instant::now();
+                // Любой кадр: ответ на ping может стоять в очереди за данными медленной связи.
+                self.probe = None;
                 match self.link.parse(&plain)? {
                     Some(Message::Control(c)) => self.control(c)?,
                     Some(Message::Data { id, stream, bytes }) => self.input(id, stream, bytes)?,
                     None => {}
                 }
+            } else if self.probe.is_some_and(|t| Instant::now() >= t) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "после смены сети сервер не ответил",
+                ));
+            } else if is_nudged {
+                // Только теперь: кадры, пришедшие до смены сети, прочитаны и за ответ не сойдут.
+                is_nudged = false;
+                self.seq += 1;
+                self.link.control(&Control::Ping(Seq { seq: self.seq }))?;
+                let now = Instant::now();
+                ping_at = now + heartbeat();
+                self.probe = Some(now + self.work.probe_limit);
             }
         }
         Ok(())

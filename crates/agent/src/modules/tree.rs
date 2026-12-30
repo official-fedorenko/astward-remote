@@ -1,9 +1,29 @@
 //! Дерево процессов модуля: Job Object на Windows, группа процессов на Linux.
 
 use super::launch::Child;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 use homectl_module_sdk::session;
 use std::io;
+
+/// На Android внешние модули не запускаются, и терминалов за ними нет.
+#[cfg(target_os = "android")]
+mod session {
+    pub struct Session;
+
+    impl Session {
+        pub fn opened_by(_: i32, _: i32) -> Option<Self> {
+            None
+        }
+
+        pub fn destroy(&self) {}
+    }
+
+    pub fn terminals_of(_: i32) -> Vec<i32> {
+        Vec::new()
+    }
+
+    pub fn destroy(_: i32) {}
+}
 
 #[cfg(windows)]
 pub struct Tree(std::os::windows::io::OwnedHandle);

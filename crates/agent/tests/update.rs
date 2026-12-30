@@ -703,12 +703,13 @@ fn called_off_uninstall_after_update_starts_the_new_program_once() {
 fn outdated_agent_gets_only_the_update() {
     let mut h = Host::new(json!({"linger": 3000}));
     h.dir.install("test", &built("examples/testmod"), &["echo"]);
+    // До соединения: агент ждёт предложения всего 3 с, а подготовка файла бывает долгой.
+    let bytes = new_version(json!({}));
     h.start();
     let (mut p, _) = h.accept(OLD);
     p.reject_with("proto_unsupported", 3600, true);
     p.start(1, "test", "echo", Value::Null, None);
     p.assert_silent(Duration::from_millis(500));
-    let bytes = new_version(json!({}));
     p.send(Control::UpdateOffer(offer(NEW, &bytes)));
     p.serve(&bytes);
     assert_closed(p);

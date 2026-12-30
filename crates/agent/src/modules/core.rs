@@ -4,6 +4,7 @@ use super::{fail, spawn, store, wol, After, Shared};
 use crate::{
     endpoint::{self, Endpoint},
     log,
+    net::Notifier,
 };
 use homectl_proto::{Module, ModuleEvent, Task, TaskError, TaskHandle};
 use serde_json::Value;
@@ -69,6 +70,9 @@ impl Module for Core {
         out: SyncSender<ModuleEvent>,
     ) -> Result<Box<dyn TaskHandle>, TaskError> {
         let action: Action = match task.action.as_str() {
+            "module_install" | "module_remove" | "uninstall" if self.0.builtin.is_some() => {
+                embedded
+            }
             "module_install" => store::install,
             "module_remove" => store::remove,
             "wol" => wol::wake,
@@ -81,17 +85,35 @@ impl Module for Core {
         };
         let args: Value = serde_json::from_str(&task.args_json)
             .map_err(|_| fail("bad_args", "args не разобраны"))?;
-        let cancelled = Cancelled::default();
-        let (shared, flag, id) = (self.0.clone(), cancelled.clone(), task.id);
-        spawn("core", move || {
-            let result = action(&shared, &args, &flag);
-            let result = result.map(|v| (0, (!v.is_null()).then(|| v.to_string())));
-            let _ = out.send(ModuleEvent::Done { id, result });
-            shared.notifier.wake();
-        })
-        .map_err(|e| fail("internal", e.to_string()))?;
-        Ok(Box::new(Handle(cancelled)))
+        let shared = self.0.clone();
+        let run = move |flag: &Cancelled| action(&shared, &args, flag);
+        in_thread("core", task.id, out, self.0.notifier.clone(), run)
     }
+}
+
+/// Действие без входа и вывода, только с результатом.
+pub fn in_thread(
+    name: &str,
+    id: u64,
+    out: SyncSender<ModuleEvent>,
+    notifier: Arc<Notifier>,
+    run: impl FnOnce(&Cancelled) -> Result<Value, TaskError> + Send + 'static,
+) -> Result<Box<dyn TaskHandle>, TaskError> {
+    let cancelled = Cancelled::default();
+    let flag = cancelled.clone();
+    spawn(name, move || {
+        let result = run(&flag).map(|v| (0, (!v.is_null()).then(|| v.to_string())));
+        let _ = out.send(ModuleEvent::Done { id, result });
+        notifier.wake();
+    })
+    .map_err(|e| fail("internal", e.to_string()))?;
+    Ok(Box::new(Handle(cancelled)))
+}
+
+fn embedded(_: &Shared, _: &Value, _: &Cancelled) -> Result<Value, TaskError> {
+    let text = "модули телефона встроены в приложение и обновляются вместе с ним; \
+                удалить приложение можно только на самом телефоне";
+    Err(fail("denied_by_local_policy", text))
 }
 
 fn uninstall(s: &Shared, _: &Value, _: &Cancelled) -> Result<Value, TaskError> {

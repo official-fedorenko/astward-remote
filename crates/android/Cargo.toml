@@ -1,0 +1,31 @@
+[package]
+name = "homectl-android"
+version = "0.1.0"
+edition = "2021"
+description = "Astward Remote: агент внутри приложения Android"
+
+[lib]
+name = "homectl_android"
+# На musl cargo сам отбрасывает cdylib; rlib нужен тестам.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+homectl-agent = { path = "../agent" }
+homectl-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# Сервер в процессе теста и его же помощники (`crates/server/tests/common`).
+[dev-dependencies]
+homectl-server = { path = "../server" }
+homectl-manifest = { workspace = true, features = ["sign"] }
+homectl-noise.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio-tungstenite = "0.28"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+hmac = "0.12"
+sha1 = "0.10"

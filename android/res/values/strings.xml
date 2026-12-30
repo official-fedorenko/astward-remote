@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Astward Remote</string>
+
+    <string name="connect_title">Подключить телефон</string>
+    <string name="connect_help">В панели нажмите «Добавить машину», скопируйте строку подключения и вставьте её сюда. Строка действует 15 минут.</string>
+    <string name="connect_hint">hc1.…</string>
+    <string name="connect">Подключить</string>
+    <string name="connect_again">Подключить заново</string>
+    <string name="connecting">Подключаю…</string>
+    <string name="connect_empty">Вставьте строку подключения</string>
+
+    <string name="start">Запустить</string>
+    <string name="stop">Остановить</string>
+    <string name="start_failed">Android не дал запустить службу. Откройте приложение и попробуйте ещё раз.</string>
+
+    <string name="state_loading">Загрузка…</string>
+    <string name="state_none">Телефон не подключён</string>
+    <string name="state_stopped">Остановлено</string>
+    <string name="state_stopped_help">Само не запустится, пока вы не нажмёте «Запустить».</string>
+    <string name="state_online">На связи</string>
+    <string name="state_connecting">Подключаюсь…</string>
+    <string name="state_offline">Нет связи</string>
+    <string name="state_rejected">Сервер отказал</string>
+    <string name="state_failed">Не работает</string>
+    <string name="state_rejected_help">Получите в панели новую строку и нажмите «Подключить заново».</string>
+    <string name="since">с %1$s</string>
+
+    <string name="night_title">Чтобы связь держалась ночью</string>
+    <string name="night_help">Телефон закрывает программы, чтобы беречь заряд. Разрешите этой работать всегда.</string>
+    <string name="night_risk">Сейчас ограничения батареи включены: ночь приложение может не пережить, и само оно тогда не поднимется. Нажмите «Батарея без ограничений».</string>
+    <string name="night_xiaomi">На Xiaomi включите ещё и «Автозапуск»: без него система не даст приложению запуститься снова.</string>
+    <string name="battery">Батарея без ограничений</string>
+    <string name="autostart">Автозапуск</string>
+    <string name="notifications">Включить уведомление</string>
+    <string name="battery_hint">Откройте «Батарея» и выберите «Без ограничений»</string>
+    <string name="autostart_hint">Включите «Автозапуск» для Astward Remote</string>
+    <string name="no_settings">На этом телефоне такого экрана настроек нет</string>
+
+    <string name="report_title">Отчёт за сутки</string>
+    <string name="report_empty">Здесь появится, сколько времени телефон был на связи.</string>
+    <string name="report_from">Начиная с %1$s</string>
+    <string name="report_online">На связи %1$s %% времени</string>
+    <string name="report_breaks">Обрывов: %1$d, самый долгий %2$s</string>
+    <string name="report_no_breaks">Обрывов не было</string>
+    <string name="report_restarts">Система закрывала приложение: %1$d</string>
+    <string name="report_no_restarts">Система приложение не закрывала</string>
+    <string name="report_gaps">Телефон усыплял приложение: %1$d, всего %2$s</string>
+    <string name="report_battery">Заряд: %1$d %% → %2$d %%</string>
+    <string name="events_title">Последние события</string>
+
+    <string name="event_start">Запуск</string>
+    <string name="event_reboot">Запуск после перезагрузки телефона</string>
+    <string name="event_stop">Остановлено владельцем</string>
+    <string name="event_online">Связь есть</string>
+    <string name="event_offline">Связи нет: %1$s</string>
+    <string name="event_battery">Заряд %1$d %%</string>
+    <string name="event_battery_charging">Заряд %1$d %%, заряжается</string>
+    <string name="event_gap">Приложение спало %1$s</string>
+
+    <string name="seconds">%1$d с</string>
+    <string name="minutes">%1$d мин</string>
+    <string name="hours">%1$d ч %2$d мин</string>
+
+    <string name="channel">Связь с сервером</string>
+</resources>

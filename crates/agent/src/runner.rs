@@ -1,6 +1,7 @@
 //! Внешний цикл: выбор адреса, регистрация, переподключение.
 
 use crate::{
+    embed::{Embedded, Host},
     endpoint::{self, Endpoint},
     link::{Greeting, Link},
     log,
@@ -33,6 +34,10 @@ const TRIAL: Duration = Duration::from_secs(120);
 const HOUR: Duration = Duration::from_secs(3600);
 /// Соединение короче этого не сбрасывает паузу: сервер может рвать сразу после `welcome`.
 const STABLE: Duration = Duration::from_secs(10);
+/// Сколько ждать ответа сервера на ping после смены сети.
+const PROBE: Duration = Duration::from_secs(10);
+
+pub type OnStatus = Box<dyn Fn(&Status) + Send>;
 
 pub struct Agent {
     data: Data,
@@ -43,6 +48,9 @@ pub struct Agent {
     transfers: Arc<Transfers>,
     stop: Stopper,
     updater: Option<Arc<Updater>>,
+    nudge: Nudge,
+    /// Есть у агента внутри другой программы.
+    host: Option<Host>,
     last_state: String,
     /// Новые адреса на испытании до этого срока.
     trial: Option<Instant>,
@@ -53,6 +61,9 @@ pub struct Agent {
     pub trial_limit: Duration,
     /// `online`, `pong`, `offline`: о чём испытуемый сообщает прежней программе.
     pub on_link: Option<fn(&str)>,
+    /// Каждое изменение состояния связи, то же, что пишется в `status.json`.
+    pub on_status: Option<OnStatus>,
+    pub probe_limit: Duration,
 }
 
 /// Почему агент закончил работу.
@@ -83,6 +94,23 @@ impl Stopper {
     }
 }
 
+/// Сообщает агенту, что сеть сменилась или машина проснулась.
+#[derive(Clone)]
+pub struct Nudge(Arc<AtomicBool>, Arc<Notifier>);
+
+impl Nudge {
+    /// Пауза переподключения обрывается, а живое соединение проверяется сразу: о смерти
+    /// старого после смены сети иначе стало бы известно только через 70 с.
+    pub fn network_changed(&self) {
+        self.0.store(true, Ordering::Release);
+        self.1.wake();
+    }
+
+    pub(crate) fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+}
+
 enum Attempt {
     /// Соединение работало столько времени.
     Closed(Duration, io::Error),
@@ -96,13 +124,24 @@ impl Agent {
     }
 
     pub fn with_stopper(data: Data, stop: Stopper) -> io::Result<Self> {
+        Self::build(data, stop, None)
+    }
+
+    /// Агент внутри другой программы: внешние модули не запускаются и не ставятся.
+    pub fn embedded(data: Data, stop: Stopper, app: Embedded) -> io::Result<Self> {
+        Self::build(data, stop, Some(app))
+    }
+
+    fn build(data: Data, stop: Stopper, app: Option<Embedded>) -> io::Result<Self> {
         let mut config = data.config()?;
         endpoint::check(&config.endpoints)?;
         config.endpoints.sort_by_key(|e| e.priority);
         let key = data.key()?;
         let notifier = stop.1.clone();
         let transfers = Arc::new(Transfers::new(notifier.clone()));
-        let registry = Registry::load(&data, &config, &notifier, &transfers);
+        let (host, builtin) = app.map(|a| (a.host, a.modules)).unzip();
+        let registry = Registry::load(&data, &config, &notifier, &transfers, builtin);
+        let nudge = Nudge(Arc::default(), notifier.clone());
         Ok(Self {
             data,
             config,
@@ -112,12 +151,16 @@ impl Agent {
             transfers,
             stop,
             updater: None,
+            nudge,
+            host,
             last_state: String::new(),
             trial: None,
             backoff_min: Duration::from_secs(1),
             idle_limit: Duration::from_secs(30 * 60),
             trial_limit: TRIAL,
             on_link: None,
+            on_status: None,
+            probe_limit: PROBE,
         })
     }
 
@@ -132,6 +175,10 @@ impl Agent {
 
     pub fn stopper(&self) -> Stopper {
         self.stop.clone()
+    }
+
+    pub fn nudge(&self) -> Nudge {
+        self.nudge.clone()
     }
 
     pub fn leaver(&self) -> Leaver {
@@ -184,6 +231,8 @@ impl Agent {
                 Some(Attempt::Rejected(r)) => reject_pause(&r),
                 _ => None,
             };
+            // О сроке просил сервер: смена сети его не отменяет.
+            let may_hurry = pause.is_none();
             let pause = pause.unwrap_or_else(|| {
                 let p = random_up_to(backoff);
                 backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -192,7 +241,9 @@ impl Agent {
             let left = self
                 .trial
                 .map(|t| t.saturating_duration_since(Instant::now()));
-            self.sleep(left.map_or(pause, |l| pause.min(l)));
+            if self.sleep(left.map_or(pause, |l| pause.min(l)), may_hurry) {
+                backoff = self.backoff_min;
+            }
         }
     }
 
@@ -233,15 +284,20 @@ impl Agent {
         self.reload();
     }
 
-    fn sleep(&self, pause: Duration) {
+    /// `true`: паузу оборвала смена сети.
+    fn sleep(&self, pause: Duration, may_hurry: bool) -> bool {
         let until = Instant::now() + pause;
         while !self.stopped() && self.registry.after().is_none() {
+            if may_hurry && self.nudge.take() {
+                return true;
+            }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return;
+                break;
             }
             self.notifier.sleep(left);
         }
+        false
     }
 
     /// Адреса по приоритету до первого ответившего. Все они ведут к одному серверу,
@@ -351,6 +407,8 @@ impl Agent {
             updater: self.updater.as_ref(),
             idle_limit: self.idle_limit,
             on_link: self.on_link,
+            nudge: &self.nudge,
+            probe_limit: self.probe_limit,
             full,
         };
         session::run(link, work, &self.stop)
@@ -363,12 +421,19 @@ impl Agent {
     }
 
     fn hello(&self) -> Hello {
+        let config = self.data.config_sha256();
+        let base = match &self.host {
+            Some(h) => h.hello(config),
+            None => Hello {
+                meta: sysinfo::meta(config),
+                ..hello()
+            },
+        };
         Hello {
             user_session: self.registry.has_user(),
             modules: self.registry.infos(),
-            meta: sysinfo::meta(self.data.config_sha256()),
             enroll_token: self.config.enroll_token.clone(),
-            ..hello()
+            ..base
         }
     }
 
@@ -386,23 +451,38 @@ impl Agent {
         if let Err(e) = self.data.save_status(&s) {
             log!("status.json не записан: {e}");
         }
+        if let Some(f) = &self.on_status {
+            f(&s);
+        }
     }
 }
 
 /// Сведения о машине, для которых установка не нужна.
 pub(crate) fn hello() -> Hello {
     Hello {
-        proto_min: PROTO_MIN,
-        proto_max: PROTO_MAX,
         agent_version: update::rules().version.clone(),
         hostname: sysinfo::hostname(),
         os: std::env::consts::OS.into(),
+        net: sysinfo::net(),
+        meta: sysinfo::meta(String::new()),
+        ..common_hello()
+    }
+}
+
+/// Без того, что агент внутри приложения узнаёт иначе.
+pub(crate) fn common_hello() -> Hello {
+    Hello {
+        proto_min: PROTO_MIN,
+        proto_max: PROTO_MAX,
+        agent_version: String::new(),
+        hostname: String::new(),
+        os: String::new(),
         arch: std::env::consts::ARCH.into(),
         privileged: sysinfo::privileged(),
         user_session: false,
-        net: sysinfo::net(),
+        net: Vec::new(),
         modules: Vec::new(),
-        meta: sysinfo::meta(String::new()),
+        meta: Default::default(),
         enroll_token: None,
         pair: false,
         temporary: false,

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Рисунок из crates/server/panel/icon.svg, уменьшен до безопасного круга значка. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.17"
+        android:scaleY="0.17"
+        android:translateX="10.48"
+        android:translateY="9.46">
+        <path
+            android:pathData="M112,140h288v184H112z"
+            android:strokeWidth="28"
+            android:strokeColor="#f2f6f5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M200,384h112"
+            android:strokeWidth="28"
+            android:strokeColor="#f2f6f5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M256,324v60"
+            android:strokeWidth="28"
+            android:strokeColor="#f2f6f5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M176,200l36,32 -36,32"
+            android:strokeWidth="28"
+            android:strokeColor="#f2f6f5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M244,268h68"
+            android:strokeWidth="28"
+            android:strokeColor="#f2f6f5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+    </group>
+</vector>

@@ -18,7 +18,7 @@ use std::{
     sync::Mutex,
 };
 
-const KEY: &str = "agent.key";
+pub const KEY: &str = "agent.key";
 const CONFIG: &str = "config.json";
 const STATUS: &str = "status.json";
 const LOCK: &str = "agent.lock";
@@ -155,7 +155,7 @@ impl Data {
             .truncate(false)
             .write(true)
             .open(self.dir.join(LOCK))?;
-        match f.try_lock() {
+        match lock::try_lock(&f) {
             Ok(()) => Ok(Some(f)),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(e)) => Err(e),
@@ -165,7 +165,7 @@ impl Data {
     /// Как `lock`, но ничего не создаёт.
     pub fn is_running(&self) -> io::Result<bool> {
         match File::open(self.dir.join(LOCK)) {
-            Ok(f) => match f.try_lock_shared() {
+            Ok(f) => match lock::try_lock_shared(&f) {
                 Ok(()) => Ok(false),
                 Err(fs::TryLockError::WouldBlock) => Ok(true),
                 Err(fs::TryLockError::Error(e)) => Err(e),
@@ -321,6 +321,48 @@ impl Data {
 
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         write_file(&self.dir, name, bytes, true)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+mod lock {
+    use std::fs::{File, TryLockError};
+
+    pub fn try_lock(f: &File) -> Result<(), TryLockError> {
+        f.try_lock()
+    }
+
+    pub fn try_lock_shared(f: &File) -> Result<(), TryLockError> {
+        f.try_lock_shared()
+    }
+}
+
+/// В std блокировка для Android может оказаться `Unsupported`, а `flock` там есть.
+#[cfg(target_os = "android")]
+mod lock {
+    use std::{
+        fs::{File, TryLockError},
+        io,
+        os::fd::AsRawFd,
+    };
+
+    fn flock(f: &File, how: libc::c_int) -> Result<(), TryLockError> {
+        // SAFETY: дескриптор живёт весь вызов.
+        if unsafe { libc::flock(f.as_raw_fd(), how | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        Err(match io::Error::last_os_error() {
+            e if e.kind() == io::ErrorKind::WouldBlock => TryLockError::WouldBlock,
+            e => TryLockError::Error(e),
+        })
+    }
+
+    pub fn try_lock(f: &File) -> Result<(), TryLockError> {
+        flock(f, libc::LOCK_EX)
+    }
+
+    pub fn try_lock_shared(f: &File) -> Result<(), TryLockError> {
+        flock(f, libc::LOCK_SH)
     }
 }
 

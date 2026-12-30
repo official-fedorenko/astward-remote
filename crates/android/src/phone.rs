@@ -1,0 +1,476 @@
+//! Агент внутри приложения: запуск, остановка, модуль `phone` и состояние для экрана.
+
+use crate::report::{summary, Event, Report, Summary, What};
+use homectl_agent::{
+    embed::{Builtin, Embedded, Host},
+    endpoint, log,
+    runner::{Agent, Nudge, Stopper},
+    state::{write_file, Data, Status, KEY},
+    sysinfo::boottime,
+};
+use homectl_proto::TaskError;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::{Builder, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub const MODULE: &str = "phone";
+/// Агент не смог даже начать работу.
+const FAILED: &str = "failed";
+/// Раз в столько поток отмечается живым и ищет провалы.
+const TICK: Duration = Duration::from_secs(60);
+const BATTERY_EVERY: Duration = Duration::from_secs(15 * 60);
+/// Сколько ждать остановки: дольше приложение владельца не задерживает.
+const STOP: Duration = Duration::from_secs(2);
+/// Новой строке нужен закончившийся агент: прежний мог бы стереть её токен. Дольше всего
+/// он занят попыткой соединения.
+const HALT: Duration = Duration::from_secs(15);
+/// Событий для экрана приложения.
+const LAST_EVENTS: usize = 50;
+/// Весь `result` задачи не больше 32 КиБ.
+const MAX_EVENTS_JSON: usize = 24 * 1024;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now() -> u64 {
+    let d = SystemTime::now().duration_since(UNIX_EPOCH);
+    d.map_or(0, |d| d.as_secs())
+}
+
+/// О телефоне и приложении; сообщает Java при запуске.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Info {
+    /// Имя машины в панели.
+    pub name: String,
+    /// Версия Android.
+    pub android: String,
+    /// Версия приложения.
+    pub app: String,
+    /// Манифест модуля `phone` из APK, байт в байт.
+    pub manifest: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Facts {
+    /// Проценты.
+    pub battery: Option<u8>,
+    /// Градусы Цельсия.
+    pub temperature: Option<f64>,
+    pub charging: Option<bool>,
+    /// `wifi`, `cell`, `ethernet`, `other`, `none`.
+    pub network: Option<String>,
+}
+
+#[derive(Default)]
+struct Told {
+    facts: Facts,
+    /// `boottime` последних сведений и последней записи заряда.
+    at: Option<Duration>,
+    logged: Option<Duration>,
+}
+
+struct Shared {
+    report: Mutex<Report>,
+    link: Mutex<Status>,
+    told: Mutex<Told>,
+    nudge: Mutex<Option<Nudge>>,
+}
+
+/// Остановлен ли поток наблюдения.
+#[derive(Default)]
+struct Bell(Mutex<bool>, Condvar);
+
+struct Worker {
+    stopper: Stopper,
+    bell: Arc<Bell>,
+    thread: JoinHandle<()>,
+}
+
+pub struct App {
+    dir: PathBuf,
+    shared: Arc<Shared>,
+    worker: Mutex<Option<Worker>>,
+}
+
+/// Сколько процессу не давали работать, если это заметно: ждал он минуту.
+fn gap(before: Duration, after: Duration) -> Option<Duration> {
+    let passed = after.saturating_sub(before);
+    (passed > TICK * 2).then(|| passed - TICK)
+}
+
+impl App {
+    /// `files`: закрытый каталог приложения. Его самого Android открывает группе, поэтому
+    /// агенту нужен свой, внутри.
+    pub fn open(files: &Path) -> io::Result<Self> {
+        let dir = files.join("agent");
+        Data::open(dir.clone())?;
+        let shared = Shared {
+            report: Mutex::new(Report::open(&dir)),
+            link: Mutex::default(),
+            told: Mutex::default(),
+            nudge: Mutex::default(),
+        };
+        Ok(Self {
+            dir,
+            shared: Arc::new(shared),
+            worker: Mutex::default(),
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn is_paired(&self) -> bool {
+        let config = Data::peek(&self.dir, &self.dir).config();
+        config.is_ok_and(|c| !c.endpoints.is_empty())
+    }
+
+    /// Повторный вызов ничего не меняет.
+    pub fn start(&self, info: Info) -> io::Result<()> {
+        self.start_with(info, |_| {})
+    }
+
+    pub fn start_with(
+        &self,
+        info: Info,
+        tune: impl FnOnce(&mut Agent) + Send + 'static,
+    ) -> io::Result<()> {
+        if !self.is_paired() {
+            return Err(io::Error::other("телефон ещё не подключён"));
+        }
+        let mut worker = lock(&self.worker);
+        if let Some(w) = &*worker {
+            if !w.stopper.is_set() && !w.thread.is_finished() {
+                return Ok(());
+            }
+        }
+        // Прежний ещё может закрывать соединение: новый начнёт после него.
+        let previous = worker.take().map(|w| w.thread);
+        let stopper = Stopper::new()?;
+        let bell = Arc::<Bell>::default();
+        // Приложение повторяет неудачный запуск каждую минуту, а запуск был один.
+        let has_failed = lock(&self.shared.link).state == FAILED;
+        let mut report = lock(&self.shared.report);
+        if !(has_failed && report.is_started()) {
+            report.start(now(), boottime().as_secs());
+        }
+        drop(report);
+        let (dir, shared) = (self.dir.clone(), self.shared.clone());
+        let (stop, ring) = (stopper.clone(), bell.clone());
+        let thread = Builder::new().name("agent".into()).spawn(move || {
+            if let Some(p) = previous {
+                let _ = p.join();
+            }
+            if let Err(e) = work(&dir, info, &shared, stop, ring, tune) {
+                log!("агент не запущен: {e}");
+                *lock(&shared.link) = Status {
+                    state: FAILED.into(),
+                    detail: e.to_string(),
+                    since: now(),
+                    ..Status::default()
+                };
+            }
+        })?;
+        *worker = Some(Worker {
+            stopper,
+            bell,
+            thread,
+        });
+        Ok(())
+    }
+
+    /// Новая строка подключения это новая регистрация, как `-install --connect`.
+    pub fn connect(&self, info: Info, text: &str) -> io::Result<()> {
+        // До остановки: из-за опечатки работающий агент прерываться не должен.
+        endpoint::parse_connect(text)?;
+        let was_running = self.is_running();
+        let result = if self.halt(HALT) {
+            self.register(text)
+        } else {
+            let text = "прежнее соединение ещё закрывается, попробуйте через минуту";
+            Err(io::Error::other(text))
+        };
+        // Новая строка не подошла: прежнее подключение должно работать дальше.
+        if result.is_ok() || was_running {
+            let started = self.start(info);
+            return result.and(started);
+        }
+        result
+    }
+
+    /// При неудаче остаются прежние ключ и адреса.
+    fn register(&self, text: &str) -> io::Result<()> {
+        let data = Data::open(self.dir.clone())?;
+        let key = std::fs::read(self.dir.join(KEY)).ok();
+        data.register(text).map(drop).inspect_err(|_| {
+            // Ключ записывается раньше адресов и мог уже смениться.
+            if let Some(Err(e)) = key.map(|k| write_file(&self.dir, KEY, &k, true)) {
+                log!("прежний ключ не возвращён: {e}");
+            }
+        })
+    }
+
+    fn is_running(&self) -> bool {
+        let worker = lock(&self.worker);
+        let runs = |w: &Worker| !w.stopper.is_set() && !w.thread.is_finished();
+        worker.as_ref().is_some_and(runs)
+    }
+
+    pub fn stop(&self) {
+        self.halt(STOP);
+    }
+
+    /// `false`: не успел, закончит сам.
+    fn halt(&self, limit: Duration) -> bool {
+        lock(&self.shared.report).stop(now());
+        let worker = lock(&self.worker);
+        let Some(w) = &*worker else {
+            return true;
+        };
+        w.stopper.stop();
+        *lock(&w.bell.0) = true;
+        w.bell.1.notify_all();
+        let until = Instant::now() + limit;
+        while !w.thread.is_finished() {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    pub fn facts(&self, facts: Facts) {
+        let at = boottime();
+        let mut told = lock(&self.shared.told);
+        let is_due = told
+            .logged
+            .is_none_or(|t| at.saturating_sub(t) >= BATTERY_EVERY);
+        if let (Some(pct), true) = (facts.battery, is_due) {
+            told.logged = Some(at);
+            let what = What::Battery {
+                pct,
+                charging: facts.charging.unwrap_or(false),
+                temp: facts.temperature,
+            };
+            lock(&self.shared.report).add(now(), what);
+        }
+        told.facts = facts;
+        told.at = Some(at);
+    }
+
+    pub fn network(&self) {
+        self.shared.nudge();
+    }
+
+    pub fn state(&self) -> Value {
+        let is_running = self.is_running();
+        let link = lock(&self.shared.link).clone();
+        let report = lock(&self.shared.report);
+        let events = report.events();
+        json!({
+            "paired": self.is_paired(),
+            "running": is_running,
+            "link": {"state": link.state, "detail": link.detail, "since": link.since},
+            "summary": summarize(&report, is_running),
+            "events": events[events.len().saturating_sub(LAST_EVENTS)..],
+        })
+    }
+}
+
+fn summarize(report: &Report, is_running: bool) -> Summary {
+    let now = now();
+    let alive = if is_running { now } else { report.last_alive() };
+    summary(report.events(), now, alive)
+}
+
+impl Shared {
+    fn nudge(&self) {
+        if let Some(n) = &*lock(&self.nudge) {
+            n.network_changed();
+        }
+    }
+
+    /// В отчёт попадают только перемены: неудачные попытки идут одна за другой.
+    fn linked(&self, s: &Status) {
+        let before = std::mem::replace(&mut *lock(&self.link), s.clone()).state;
+        let what = match s.state.as_str() {
+            state if state == before => return,
+            "online" => What::Online,
+            "offline" => What::Offline {
+                why: log::clean(&s.detail, 200),
+            },
+            "rejected" => What::Offline {
+                why: log::clean(&format!("сервер отказал: {}", s.detail), 200),
+            },
+            _ => return,
+        };
+        let mut report = lock(&self.report);
+        // Соединение закрылось, потому что владелец остановил приложение.
+        if report.is_started() {
+            report.add(now(), what);
+        }
+    }
+
+    fn watch(&self, bell: &Bell) {
+        let mut before = boottime();
+        lock(&self.report).alive(now());
+        let mut stopped = lock(&bell.0);
+        while !*stopped {
+            let waited = bell.1.wait_timeout(stopped, TICK);
+            stopped = waited.unwrap_or_else(|e| e.into_inner()).0;
+            if *stopped {
+                return;
+            }
+            let after = boottime();
+            let report = &mut *lock(&self.report);
+            if let Some(g) = gap(before, after) {
+                report.add(now(), What::Gap { s: g.as_secs() });
+                // Соединение за это время могло умереть.
+                self.nudge();
+            }
+            report.alive(now());
+            before = after;
+        }
+    }
+
+    fn status(&self, info: &Info) -> Value {
+        let told = lock(&self.told);
+        let f = &told.facts;
+        json!({
+            "battery": f.battery,
+            "temperature": f.temperature,
+            "charging": f.charging,
+            "network": f.network,
+            // Сколько секунд назад телефон это сообщил.
+            "age_s": told.at.map(|t| boottime().saturating_sub(t).as_secs()),
+            "model": info.name,
+            "android": info.android,
+            "app": info.app,
+            "uptime_s": boottime().as_secs(),
+        })
+    }
+
+    /// Сводка и последние события, сколько поместится в ответ.
+    fn report(&self) -> Value {
+        let report = lock(&self.report);
+        let mut size = 0;
+        let fits = |e: &&Event| {
+            size += serde_json::to_vec(e).map_or(MAX_EVENTS_JSON, |v| v.len() + 1);
+            size <= MAX_EVENTS_JSON
+        };
+        let mut events: Vec<&Event> = report.events().iter().rev().take_while(fits).collect();
+        events.reverse();
+        json!({"summary": summarize(&report, true), "events": events})
+    }
+}
+
+fn work(
+    dir: &Path,
+    info: Info,
+    shared: &Arc<Shared>,
+    stopper: Stopper,
+    bell: Arc<Bell>,
+    tune: impl FnOnce(&mut Agent),
+) -> io::Result<()> {
+    let data = Data::open(dir.into())?;
+    let Some(_lock) = data.lock()? else {
+        return Err(io::Error::other("агент уже запущен другим процессом"));
+    };
+    let mut modules = Vec::new();
+    match module(&info, shared) {
+        Ok(m) => modules.push(m),
+        // Без модуля телефон всё равно виден в панели.
+        Err(e) => log!("модуль {MODULE} пропущен: {e}"),
+    }
+    let app = Embedded {
+        host: host(&info),
+        modules,
+    };
+    let mut agent = Agent::embedded(data, stopper, app)?;
+    *lock(&shared.link) = Status::default();
+    let to = shared.clone();
+    agent.on_status = Some(Box::new(move |s| to.linked(s)));
+    *lock(&shared.nudge) = Some(agent.nudge());
+    tune(&mut agent);
+    let (watcher, ring) = (shared.clone(), bell.clone());
+    let watch = Builder::new().name("report".into());
+    let watch = watch.spawn(move || watcher.watch(&ring))?;
+    let exit = agent.run();
+    log!("агент закончил работу: {exit:?}");
+    *lock(&bell.0) = true;
+    bell.1.notify_all();
+    let _ = watch.join();
+    *lock(&shared.nudge) = None;
+    Ok(())
+}
+
+fn host(info: &Info) -> Host {
+    let clean = |t: &str| log::clean(t.trim(), 64);
+    let or = |t: String, other: &str| if t.is_empty() { other.into() } else { t };
+    let meta = [("android", &info.android), ("app_version", &info.app)];
+    Host {
+        hostname: or(clean(&info.name), "Android"),
+        os: "android".into(),
+        version: or(clean(&info.app), homectl_agent::VERSION),
+        meta: meta
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), clean(v)))
+            .filter(|(_, v)| !v.is_empty())
+            .collect(),
+    }
+}
+
+fn module(info: &Info, shared: &Arc<Shared>) -> io::Result<Builtin> {
+    let (about, shared) = (info.clone(), shared.clone());
+    let run = move |action: &str, _: &Value| match action {
+        "status" => Ok(shared.status(&about)),
+        "report" => Ok(shared.report()),
+        other => Err(TaskError {
+            code: "unknown_action".into(),
+            message: log::clean(other, 64),
+        }),
+    };
+    let signature = Some(info.signature.as_str());
+    Builtin::new(MODULE, &info.manifest, signature, Arc::new(run))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gap_needs_two_minutes() {
+        let s = Duration::from_secs;
+        assert_eq!(gap(s(100), s(160)), None);
+        assert_eq!(gap(s(100), s(220)), None);
+        assert_eq!(gap(s(100), s(400)), Some(s(240)));
+        assert_eq!(gap(s(100), s(0)), None);
+    }
+
+    #[test]
+    fn host_survives_empty_and_dirty_info() {
+        let h = host(&Info::default());
+        assert_eq!((h.hostname.as_str(), h.os.as_str()), ("Android", "android"));
+        assert_eq!(h.version, homectl_agent::VERSION);
+        assert!(h.meta.is_empty());
+        let h = host(&Info {
+            name: format!("a\nb{}", "я".repeat(500)),
+            android: "15".into(),
+            ..Info::default()
+        });
+        assert!(h.hostname.starts_with("a b") && h.hostname.chars().count() == 64);
+        assert_eq!(h.meta["android"], "15");
+    }
+}

@@ -2,7 +2,7 @@
 
 mod core;
 mod external;
-mod installed;
+pub(crate) mod installed;
 mod launch;
 mod pipe;
 mod store;
@@ -11,12 +11,13 @@ mod user;
 mod wol;
 
 use crate::{
+    embed::Builtin,
     log,
     net::Notifier,
     state::{Config, Data},
     transfer::Transfers,
 };
-use homectl_proto::{msg::ModuleInfo, Module, ModuleEvent, Task, TaskError, TaskHandle};
+use homectl_proto::{msg::ModuleInfo, Module, ModuleEvent, RunAs, Task, TaskError, TaskHandle};
 use installed::Installed;
 use std::{
     collections::BTreeMap,
@@ -102,6 +103,8 @@ struct Shared {
     transfers: Arc<Transfers>,
     installed: RwLock<BTreeMap<String, Arc<Installed>>>,
     ending: Arc<external::Ending>,
+    /// Есть у агента внутри приложения: каталога модулей у него нет.
+    builtin: Option<Vec<Builtin>>,
 }
 
 impl Shared {
@@ -150,7 +153,9 @@ impl Registry {
         config: &Config,
         notifier: &Arc<Notifier>,
         transfers: &Arc<Transfers>,
+        builtin: Option<Vec<Builtin>>,
     ) -> Self {
+        let is_embedded = builtin.is_some();
         let shared = Arc::new(Shared {
             dir: data.modules(),
             data: data.clone(),
@@ -164,9 +169,15 @@ impl Registry {
             transfers: transfers.clone(),
             installed: RwLock::default(),
             ending: Arc::default(),
+            builtin,
         });
-        store::recover(&shared.dir);
-        for name in installed::names(&shared.dir) {
+        let names = if is_embedded {
+            Vec::new()
+        } else {
+            store::recover(&shared.dir);
+            installed::names(&shared.dir)
+        };
+        for name in names {
             match Installed::open(&shared.dir.join(&name), &name) {
                 Ok(m) => shared.set(&name, Some(m)),
                 Err(e) => log!("модуль {name} пропущен: {e}"),
@@ -211,10 +222,24 @@ impl Registry {
             signed: m.signed,
             disabled: self.shared.is_disabled(name),
         };
-        self.shared.installed().iter().map(info).collect()
+        let builtin = self.builtin().iter();
+        let builtin = builtin.map(|b| b.info(self.shared.is_disabled(&b.manifest.name)));
+        let installed = self.shared.installed();
+        builtin.chain(installed.iter().map(info)).collect()
+    }
+
+    fn builtin(&self) -> &[Builtin] {
+        self.shared.builtin.as_deref().unwrap_or_default()
+    }
+
+    fn find_builtin(&self, name: &str) -> Option<&Builtin> {
+        self.builtin().iter().find(|b| b.manifest.name == name)
     }
 
     pub fn manifest(&self, name: &str) -> Option<(String, Option<String>)> {
+        if let Some(b) = self.find_builtin(name) {
+            return Some((b.text.clone(), b.signature.clone()));
+        }
         let installed = self.shared.installed();
         let m = installed.get(name)?;
         Some((m.text.clone(), m.signature.clone()))
@@ -239,6 +264,9 @@ impl Registry {
         if module == self.core.name() {
             return self.core.start(task, out);
         }
+        if let Some(b) = self.find_builtin(module) {
+            return start_builtin(b, task, out, s.notifier.clone());
+        }
         let found = s.installed().get(module).cloned();
         let Some(m) = found else {
             return Err(fail("unknown_module", log::clean(module, 64)));
@@ -252,4 +280,24 @@ impl Registry {
     pub fn finish(&self) {
         self.shared.ending.wait();
     }
+}
+
+fn start_builtin(
+    b: &Builtin,
+    task: Task,
+    out: SyncSender<ModuleEvent>,
+    notifier: Arc<Notifier>,
+) -> Result<Box<dyn TaskHandle>, TaskError> {
+    if b.manifest.action(&task.action).is_none() {
+        return Err(fail("unknown_action", log::clean(&task.action, 64)));
+    }
+    if matches!(task.run_as, RunAs::System) && !crate::sysinfo::privileged() {
+        return Err(fail("no_privilege", "агент запущен без прав"));
+    }
+    let args =
+        serde_json::from_str(&task.args_json).map_err(|_| fail("bad_args", "args не разобраны"))?;
+    let run = b.run.clone();
+    core::in_thread("module", task.id, out, notifier, move |_| {
+        run(&task.action, &args)
+    })
 }

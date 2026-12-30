@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod cli;
+pub mod embed;
 pub mod endpoint;
 pub mod installer;
 pub mod link;

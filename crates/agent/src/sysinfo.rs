@@ -1,7 +1,7 @@
 //! Сведения о машине для `hello`.
 
 use homectl_proto::msg::NetIf;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 const MAX_NET: usize = 32;
 
@@ -42,6 +42,26 @@ fn uptime_s() -> u64 {
         .ok()
         .and_then(|s| s.split('.').next()?.parse().ok())
         .unwrap_or(0)
+}
+
+/// Время с включения вместе со сном. `Instant` на Linux и Android сна не считает.
+#[cfg(unix)]
+pub fn boottime() -> Duration {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: указатель живёт весь вызов; при отказе остаются нули.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+#[cfg(windows)]
+pub fn boottime() -> Duration {
+    // SAFETY: без аргументов.
+    Duration::from_millis(unsafe {
+        windows_sys::Win32::System::SystemInformation::GetTickCount64()
+    })
 }
 
 #[cfg(unix)]
