@@ -1,7 +1,7 @@
 //! Открытая ссылка: установщик «без кода» скачивается без входа. У ссылки одно приглашение,
 //! его создаёт включение, а не скачивание.
 
-use super::{add_invite, open_build, revoke_in, setup_file, NO_URL};
+use super::{add_invite, android, revoke_in, Program, NO_URL};
 use crate::{
     api::{detached, ApiError, Json, Parsed},
     auth::Actor,
@@ -45,7 +45,7 @@ struct System {
 }
 
 /// Новая система это строка здесь и параметр `--public-link-…` в `main.rs`.
-const SYSTEMS: [System; 2] = [
+const SYSTEMS: [System; 3] = [
     System {
         key: "windows",
         name: "Windows",
@@ -58,7 +58,17 @@ const SYSTEMS: [System; 2] = [
         path: "/get/linux",
         target: "x86_64-unknown-linux-musl",
     },
+    System {
+        key: ANDROID,
+        name: "Android",
+        path: "/get/android",
+        target: android::TARGET,
+    },
 ];
+
+const ANDROID: &str = "android";
+/// Приложение «с кодом»: приглашения в нём нет, поэтому выключатель его не касается.
+const ANDROID_CODE: &str = "/get/android/code";
 
 /// Запись в `settings`. Токен лежит открыто: он и так в файле, который отдают всем.
 /// Без `Debug`, чтобы не попал в журнал.
@@ -109,9 +119,8 @@ pub fn wait(c: &Connection, invite: i64, at: i64) -> rusqlite::Result<Option<u64
     Ok(first.map(|t| (t + WINDOW_S - at).clamp(1, WINDOW_S) as u64))
 }
 
-const ANDROID: &str = "android";
-
 pub struct Links {
+    panel: String,
     urls: BTreeMap<&'static str, String>,
     downloads: Arc<Semaphore>,
 }
@@ -127,14 +136,11 @@ impl Links {
             };
             urls.insert(s.key, url);
         }
-        // Приложение для Android раздаёт веб-сервер владельца: своего адреса у панели для него нет.
-        if let Some(url) = own.remove(ANDROID) {
-            urls.insert(ANDROID, check_url(url)?);
-        }
         if let Some(key) = own.keys().next() {
             return Err(format!("ссылка на установщик: незнакомая система {key}").into());
         }
         Ok(Self {
+            panel: panel.into(),
             urls,
             downloads: Arc::new(Semaphore::new(MAX_DOWNLOADS)),
         })
@@ -157,6 +163,7 @@ pub fn shown(app: &App, link: Option<&Link>) -> Value {
     json!({
         "enabled": link.is_some_and(|l| l.on),
         "urls": app.links.urls,
+        "android_code": format!("{}{ANDROID_CODE}", app.links.panel),
         "invite": link.map(|l| l.invite),
     })
 }
@@ -256,9 +263,9 @@ fn record(c: &Connection, actor: &Actor, enabled: bool, invite: i64) -> rusqlite
 
 /// Маршруты без входа.
 pub fn routes() -> Router<Shared> {
-    SYSTEMS.iter().fold(Router::new(), |router, system| {
+    let route = |router: Router<Shared>, path: &str, system: &'static System, open: bool| {
         let handler = move |State(app): State<Shared>| async move {
-            let mut response = match download(&app, system).await {
+            let mut response = match download(&app, system, open).await {
                 Ok(response) => response,
                 Err(e) => e.page(system),
             };
@@ -268,7 +275,14 @@ pub fn routes() -> Router<Shared> {
             );
             response
         };
-        router.route(system.path, get(handler))
+        router.route(path, get(handler))
+    };
+    SYSTEMS.iter().fold(Router::new(), |router, s| {
+        let router = route(router, s.path, s, true);
+        if s.key != ANDROID {
+            return router;
+        }
+        route(router, ANDROID_CODE, s, false)
     })
 }
 
@@ -285,13 +299,22 @@ impl<E: Into<ApiError>> From<E> for Refusal {
 }
 
 /// Ничего не записывает: адрес открыт всем, в том числе роботам.
-async fn download(app: &App, system: &System) -> Result<Response, Refusal> {
-    let link = app.db.call(|c| load(c)).await?;
-    let link = link.filter(|l| l.on).ok_or(Refusal::Off)?;
+/// `open`: с приглашением, пока ссылки включены.
+async fn download(app: &App, system: &System, open: bool) -> Result<Response, Refusal> {
+    let token = if open {
+        let link = app.db.call(|c| load(c)).await?;
+        link.filter(|l| l.on).map(|l| l.token)
+    } else {
+        None
+    };
+    // Приложение отдаётся и при выключенных ссылках: оно попросит подтвердить его кодом.
+    if token.is_none() && system.key != ANDROID {
+        return Err(Refusal::Off);
+    }
     let place = app.links.downloads.clone().try_acquire_owned();
     let place = place.map_err(|_| Refusal::Busy)?;
-    let (m, file) = open_build(app, system.target.into()).await?;
-    let response = setup_file(app, &m, file, Some(link.token))?;
+    let program = Program::open(app, system.target).await?;
+    let response = program.with_setup(app, token)?;
     Ok(hold(response, place))
 }
 
@@ -387,7 +410,7 @@ mod tests {
         for bad in ["example.com/pc", "javascript:x", "https://", "https://a b"] {
             assert!(Links::new("http://x", own("linux", bad)).is_err(), "{bad}");
         }
-        assert!(!l.urls.contains_key("android"));
+        assert_eq!(l.urls["android"], "https://panel.example.com/get/android");
         let l = Links::new("http://x", own("android", "https://example.com/android")).unwrap();
         assert_eq!(l.urls["android"], "https://example.com/android");
         assert!(Links::new("http://x", own("android", "javascript:x")).is_err());

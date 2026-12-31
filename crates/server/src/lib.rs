@@ -99,9 +99,11 @@ pub struct Config {
     pub public_node_url: Option<String>,
     /// С ним сравнивается `Origin`. По умолчанию адрес порта панели.
     pub public_panel_url: Option<String>,
-    /// Адреса ссылок на установщик для показа владельцу: система (`windows`, `linux`) и URL.
-    /// По умолчанию адрес панели и `/get`.
+    /// Адреса ссылок на установщик для показа владельцу: система (`windows`, `linux`, `android`)
+    /// и URL. По умолчанию адрес панели и `/get`.
     pub public_links: HashMap<String, String>,
+    /// Приложение для Android, которое раздаёт сервер.
+    pub android_apk: Option<PathBuf>,
     pub timing: Timing,
     pub limits: Limits,
     /// Открытый ключ подписи модулей. По умолчанию вшитый при сборке.
@@ -118,6 +120,7 @@ impl Config {
             public_node_url: None,
             public_panel_url: None,
             public_links: HashMap::new(),
+            android_apk: None,
             timing: Timing::default(),
             limits: Limits::default(),
             sign_key: homectl_manifest::embedded_key(),
@@ -137,6 +140,7 @@ pub(crate) struct App {
     node_url: Option<String>,
     origin: net::Origin,
     links: installer::link::Links,
+    android_apk: Option<PathBuf>,
     events: events::Events,
     storage: storage::Storage,
     limits: Limits,
@@ -194,6 +198,7 @@ pub async fn start(config: Config) -> Res<Running> {
         timing: config.timing,
         node_url: node_url.clone(),
         links: installer::link::Links::new(&origin.text, config.public_links)?,
+        android_apk: config.android_apk,
         origin,
         events: events::Events::default(),
         storage: storage::Storage::open(&config.data)?,

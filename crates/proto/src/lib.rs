@@ -1,5 +1,6 @@
 //! Общие типы протокола. Описание: docs/protocol.md.
 
+pub mod apk;
 pub mod frame;
 pub mod msg;
 pub mod setup;

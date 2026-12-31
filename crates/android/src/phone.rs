@@ -3,12 +3,14 @@
 use crate::report::{summary, Event, Report, Summary, What};
 use homectl_agent::{
     embed::{Builtin, Embedded, Host},
-    endpoint, log,
+    endpoint::{self, Endpoint},
+    installer::{enroll_as, Ui},
+    log,
     runner::{Agent, Nudge, Stopper},
     state::{write_file, Data, Status, KEY},
     sysinfo::boottime,
 };
-use homectl_proto::TaskError;
+use homectl_proto::{apk, TaskError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -30,6 +32,8 @@ const STOP: Duration = Duration::from_secs(2);
 /// Новой строке нужен закончившийся агент: прежний мог бы стереть её токен. Дольше всего
 /// он занят попыткой соединения.
 const HALT: Duration = Duration::from_secs(15);
+/// Пауза между попытками подключиться в первый раз, дальше она растёт.
+const RETRY: Duration = Duration::from_secs(1);
 /// Событий для экрана приложения.
 const LAST_EVENTS: usize = 50;
 /// Весь `result` задачи не больше 32 КиБ.
@@ -71,6 +75,41 @@ pub struct Facts {
     pub network: Option<String>,
 }
 
+/// Первое подключение по настройкам, которые сервер вписал в APK.
+#[derive(Debug, Clone, Default, Serialize)]
+struct Join {
+    busy: bool,
+    /// Код, который владелец сверяет в панели.
+    code: String,
+    /// Что мешает прямо сейчас или чем закончилось.
+    detail: String,
+}
+
+/// Человек видит состояние на экране приложения, вопросов ему не задают.
+struct Screen(Arc<Mutex<Join>>);
+
+impl Ui for Screen {
+    fn is_window(&self) -> bool {
+        true
+    }
+    fn say(&mut self, _: &str) {}
+    fn confirm(&mut self, _: &str) -> bool {
+        false
+    }
+    fn again(&mut self, error: &str) -> bool {
+        lock(&self.0).detail = error.into();
+        false
+    }
+    fn status(&mut self, _: &str, detail: &str, _: bool) {
+        lock(&self.0).detail = detail.into();
+    }
+    fn code(&mut self, code: &str, _: &str, _: u64) {
+        let mut j = lock(&self.0);
+        j.code = code.into();
+        j.detail.clear();
+    }
+}
+
 #[derive(Default)]
 struct Told {
     facts: Facts,
@@ -100,6 +139,13 @@ pub struct App {
     dir: PathBuf,
     shared: Arc<Shared>,
     worker: Mutex<Option<Worker>>,
+    /// Начатое подключение. Другое или `None` значит, что прежнее больше не нужно.
+    join: Mutex<Option<Joining>>,
+}
+
+struct Joining {
+    seen: Arc<Mutex<Join>>,
+    stop: Stopper,
 }
 
 /// Сколько процессу не давали работать, если это заметно: ждал он минуту.
@@ -124,7 +170,94 @@ impl App {
             dir,
             shared: Arc::new(shared),
             worker: Mutex::default(),
+            join: Mutex::default(),
         })
+    }
+
+    /// Подключается по настройкам из APK: сам или показав код. Ответ только о том, началось ли
+    /// это, остальное в `state`. `false`: настроек в файле нет.
+    pub fn join(self: &Arc<Self>, info: Info, file: &Path) -> io::Result<bool> {
+        let Some(setup) = apk::read(&std::fs::read(file)?).map_err(io::Error::other)? else {
+            return Ok(false);
+        };
+        let endpoints: Vec<Endpoint> = setup.e.iter().map(Into::into).collect();
+        endpoint::check(&endpoints)?;
+        let mut current = lock(&self.join);
+        if current.as_ref().is_some_and(|j| lock(&j.seen).busy) {
+            return Ok(true);
+        }
+        let join = Arc::new(Mutex::new(Join {
+            busy: true,
+            ..Join::default()
+        }));
+        let stop = Stopper::new()?;
+        let (app, mine, stopping) = (self.clone(), join.clone(), stop.clone());
+        Builder::new().name("join".into()).spawn(move || {
+            let mut ui = Screen(mine.clone());
+            let token = setup.t.as_deref();
+            let host = host(&info);
+            let machine = enroll_as(Some(&host), stopping, endpoints, token, RETRY, &mut ui);
+            // Под этим замком строка подключения не вклинится: чья регистрация раньше, та и есть.
+            let current = lock(&app.join);
+            if !current
+                .as_ref()
+                .is_some_and(|j| Arc::ptr_eq(&j.seen, &mine))
+            {
+                return;
+            }
+            let result = machine.and_then(|m| {
+                lock(&mine).detail.clear();
+                app.adopt(info, &m.key, &m.endpoints)
+            });
+            let mut j = lock(&mine);
+            j.busy = false;
+            j.code.clear();
+            match result {
+                Ok(()) => j.detail.clear(),
+                Err(e) => {
+                    log!("телефон не подключён: {e}");
+                    let text = e.to_string();
+                    // Причина в первой строке; одна строка значит, что её уже показал `again`.
+                    let reason = text.split_once('\n').map(|(first, _)| first);
+                    match reason {
+                        Some(reason) => j.detail = reason.into(),
+                        None if j.detail.is_empty() => j.detail = text,
+                        None => {}
+                    }
+                }
+            }
+        })?;
+        *current = Some(Joining { seen: join, stop });
+        Ok(true)
+    }
+
+    /// Начатое подключение больше не нужно: иначе сервер принял бы лишний ключ.
+    fn cancel_join(&self) {
+        if let Some(j) = lock(&self.join).take() {
+            j.stop.stop();
+        }
+    }
+
+    /// Сервер принял новый ключ: дальше работает он.
+    fn adopt(&self, info: Info, key: &[u8; 32], endpoints: &[Endpoint]) -> io::Result<()> {
+        self.replace(info, || Data::open(self.dir.clone())?.adopt(key, endpoints))
+    }
+
+    /// Останавливает агента, меняет подключение и запускает снова. При неудаче дальше работает
+    /// прежнее.
+    fn replace(&self, info: Info, change: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let was_running = self.is_running();
+        let result = if self.halt(HALT) {
+            self.or_old_key(change)
+        } else {
+            let text = "прежнее соединение ещё закрывается, попробуйте через минуту";
+            Err(io::Error::other(text))
+        };
+        if result.is_ok() || was_running {
+            let started = self.start(info);
+            return result.and(started);
+        }
+        result
     }
 
     pub fn dir(&self) -> &Path {
@@ -194,26 +327,16 @@ impl App {
     pub fn connect(&self, info: Info, text: &str) -> io::Result<()> {
         // До остановки: из-за опечатки работающий агент прерываться не должен.
         endpoint::parse_connect(text)?;
-        let was_running = self.is_running();
-        let result = if self.halt(HALT) {
-            self.register(text)
-        } else {
-            let text = "прежнее соединение ещё закрывается, попробуйте через минуту";
-            Err(io::Error::other(text))
-        };
-        // Новая строка не подошла: прежнее подключение должно работать дальше.
-        if result.is_ok() || was_running {
-            let started = self.start(info);
-            return result.and(started);
-        }
-        result
+        self.cancel_join();
+        self.replace(info, || {
+            Data::open(self.dir.clone())?.register(text).map(drop)
+        })
     }
 
     /// При неудаче остаются прежние ключ и адреса.
-    fn register(&self, text: &str) -> io::Result<()> {
-        let data = Data::open(self.dir.clone())?;
+    fn or_old_key(&self, change: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let key = std::fs::read(self.dir.join(KEY)).ok();
-        data.register(text).map(drop).inspect_err(|_| {
+        change().inspect_err(|_| {
             // Ключ записывается раньше адресов и мог уже смениться.
             if let Some(Err(e)) = key.map(|k| write_file(&self.dir, KEY, &k, true)) {
                 log!("прежний ключ не возвращён: {e}");
@@ -228,6 +351,7 @@ impl App {
     }
 
     pub fn stop(&self) {
+        self.cancel_join();
         self.halt(STOP);
     }
 
@@ -276,12 +400,14 @@ impl App {
 
     pub fn state(&self) -> Value {
         let is_running = self.is_running();
+        let join = lock(&self.join).as_ref().map(|j| lock(&j.seen).clone());
         let link = lock(&self.shared.link).clone();
         let report = lock(&self.shared.report);
         let events = report.events();
         json!({
             "paired": self.is_paired(),
             "running": is_running,
+            "join": join,
             "link": {"state": link.state, "detail": link.detail, "since": link.since},
             "summary": summarize(&report, is_running),
             "events": events[events.len().saturating_sub(LAST_EVENTS)..],

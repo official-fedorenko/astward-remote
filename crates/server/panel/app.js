@@ -2695,6 +2695,70 @@ function saveAs(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
+/**
+ * QR-код (байты, коррекция L, версии 1-5: у них один блок). null: текст длиннее 106 байт.
+ * Возвращает строки из true и false.
+ */
+function qrCode(text) {
+  const bytes = [...new TextEncoder().encode(text)];
+  const DATA = [19, 34, 55, 80, 108];
+  const CHECK = [7, 10, 15, 20, 26];
+  const version = DATA.findIndex((n) => bytes.length + 2 <= n) + 1;
+  if (!version) return null;
+  const [total, checks, size] = [DATA[version - 1], CHECK[version - 1], 17 + 4 * version];
+  // Вид 4, длина и байты сдвинуты на полбайта; хвост заполняют 0xEC и 0x11.
+  const nibbles = [4, bytes.length >> 4, bytes.length & 15, ...bytes.flatMap((b) => [b >> 4, b & 15]), 0];
+  const words = [];
+  for (let i = 0; i < nibbles.length; i += 2) words.push((nibbles[i] << 4) | nibbles[i + 1]);
+  for (let i = 0; words.length < total; i++) words.push(i % 2 ? 0x11 : 0xec);
+  // Код Рида-Соломона над GF(256), многочлен 0x11d.
+  const exp = [1];
+  for (let i = 1; i < 255; i++) { const x = exp[i - 1] << 1; exp.push(x > 255 ? x ^ 0x11d : x); }
+  const mul = (a, b) => (a && b ? exp[(exp.indexOf(a) + exp.indexOf(b)) % 255] : 0);
+  let gen = [1];
+  for (let i = 0; i < checks; i++) gen = [...gen, 0].map((x, j) => x ^ (j ? mul(gen[j - 1], exp[i]) : 0));
+  const rest = [...words, ...Array(checks).fill(0)];
+  for (let i = 0; i < total; i++) { const lead = rest[i]; gen.forEach((g, j) => { rest[i + j] ^= mul(g, lead); }); }
+  const bits = [...words, ...rest.slice(total)].flatMap((w) => [7, 6, 5, 4, 3, 2, 1, 0].map((i) => ((w >> i) & 1) === 1));
+
+  const m = Array.from({ length: size }, () => Array(size));
+  const put = (r, c, on) => { if (r >= 0 && c >= 0 && r < size && c < size) m[r][c] = on; };
+  for (const [r0, c0] of [[3, 3], [3, size - 4], [size - 4, 3]]) {
+    for (let r = -4; r <= 4; r++) for (let c = -4; c <= 4; c++) { const d = Math.max(Math.abs(r), Math.abs(c)); put(r0 + r, c0 + c, d !== 2 && d !== 4); }
+  }
+  if (version > 1) for (let r = -2; r <= 2; r++) for (let c = -2; c <= 2; c++) put(size - 7 + r, size - 7 + c, Math.max(Math.abs(r), Math.abs(c)) !== 1);
+  for (let i = 8; i < size - 8; i++) { m[6][i] = i % 2 === 0; m[i][6] = i % 2 === 0; }
+  // Сведения о формате: коррекция L, маска 0. Число посчитано заранее.
+  const format = 0b111011111000100;
+  for (let i = 0; i < 15; i++) {
+    const on = ((format >> i) & 1) === 1;
+    if (i < 8) { m[i < 6 ? i : i + 1][8] = on; m[8][size - 1 - i] = on; } else { m[8][i === 8 ? 7 : 14 - i] = on; m[size - 15 + i][8] = on; }
+  }
+  m[size - 8][8] = true;
+  // Данные змейкой по два столбца справа налево, шестой столбец занят.
+  let at = 0;
+  for (let right = size - 1, up = true; right > 0; right -= 2, up = !up) {
+    if (right === 6) right--;
+    for (let i = 0; i < size; i++) for (const c of [right, right - 1]) {
+      const r = up ? size - 1 - i : i;
+      if (m[r][c] === undefined) m[r][c] = (bits[at++] ?? false) !== ((r + c) % 2 === 0);
+    }
+  }
+  return m;
+}
+
+/** Всегда тёмный на белом, с полем в четыре клетки: иначе камеры его не видят. */
+function qrImage(text, label) {
+  const m = qrCode(text);
+  if (!m) return null;
+  const el = (name, attrs) => { const e = document.createElementNS('http://www.w3.org/2000/svg', name); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
+  const n = m.length + 8;
+  const svg = el('svg', { viewBox: `0 0 ${n} ${n}`, class: 'qr', role: 'img', 'aria-label': label, 'shape-rendering': 'crispEdges' });
+  const d = m.flatMap((row, r) => row.map((on, c) => (on ? `M${c + 4} ${r + 4}h1v1h-1z` : ''))).join('');
+  svg.append(el('rect', { width: n, height: n, fill: '#fff' }), el('path', { d, fill: '#000' }));
+  return svg;
+}
+
 const invites = () => arr(S.installers?.invites).filter(isObj);
 const isLink = (x) => S.installers?.link?.enabled === true && x.id === S.installers.link.invite;
 const invited = (x) => arr(S.machines).filter((m) => m.invite === x.id);
@@ -2724,12 +2788,13 @@ function pairingCards(signal) {
   };
   const card = (first) => {
     let p = first;
+    const phone = p.os === 'android';
     const left = h('span', { class: 'muted' });
     const link = h('p', { class: 'muted' });
     const tick = () => { left.textContent = p.expires_at > nowS() ? `ещё ${span(p.expires_at - nowS())}` : 'срок вышел'; };
     const update = (next) => {
       p = next;
-      link.textContent = p.online === false ? 'Компьютер сейчас не на связи. Не закрывайте на нём окно установки и проверьте интернет.' : 'Окно установки на том компьютере открыто и ждёт вашего ответа.';
+      link.textContent = p.os === 'android' ? 'Когда подключите, вернитесь в приложение на телефоне.' : p.online === false ? 'Компьютер сейчас не на связи. Не закрывайте на нём окно установки и проверьте интернет.' : 'Окно установки на том компьютере открыто и ждёт вашего ответа.';
       tick();
     };
     const t = setInterval(tick, 1000);
@@ -2757,14 +2822,14 @@ function pairingCards(signal) {
     };
     const deny = async () => { await answer({ decision: 'deny' }); li.remove(); finish(); draw(); toast('Отклонено'); };
     const li = h('li', { class: 'card pairing' },
-      h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Компьютер ', bdi(p.hostname), ' просит подключиться'), left),
+      h('div', { class: 'row' }, h('h2', { class: 'grow' }, phone ? 'Телефон ' : 'Компьютер ', bdi(p.hostname), ' просит подключиться'), left),
       h('p', null, 'Код ', h('strong', { class: 'pin', 'aria-label': clean(p.code).split('').join(' ') }, clean(p.code))),
-      h('p', null, 'Сверьте код с экраном того компьютера. Код другой или вы ничего не запускали: отклоните.'),
+      h('p', null, phone ? 'Сверьте код с экраном телефона. Код другой или вы ничего не запускали: отклоните.' : 'Сверьте код с экраном того компьютера. Код другой или вы ничего не запускали: отклоните.'),
       h('dl', { class: 'facts' }, [['Система', `${osName(p)}, ${clean(p.arch)}`], ['Адрес', clean(p.ip)], ['Пользователь', p.user && bdi(p.user)],
-        ['Права', p.privileged ? 'администратор' : 'без прав администратора: будет работать только после входа этого пользователя']].map(([k, v]) => v && [h('dt', null, k), h('dd', null, v)])),
+        ['Права', !phone && (p.privileged ? 'администратор' : 'без прав администратора: будет работать только после входа этого пользователя')]].map(([k, v]) => v && [h('dt', null, k), h('dd', null, v)])),
       h('p', { class: 'muted' }, 'Имя, систему и пользователя компьютер сообщил сам, проверить их нельзя. Верить можно только совпавшему коду.'),
       link,
-      field('Как назвать компьютер', name),
+      field(phone ? 'Как назвать телефон' : 'Как назвать компьютер', name),
       h('div', { class: 'row' }, button('Подключить', accept, 'primary'), button('Отклонить', deny)));
     update(p);
     return { el: li, update };
@@ -2792,10 +2857,10 @@ function installView({ signal }) {
   const get = async (target, spec) => {
     const r = await request('POST', '/installers/download', { target, ...spec }, { signal, timeout: 300000 });
     const blob = await r.blob().catch(() => { throw new ApiError(0, 'offline', 'Связь оборвалась, файл не скачан.'); });
-    saveAs(blob, osOf(target) === 'windows' ? 'astward-remote-setup.exe' : 'astward-remote-setup');
+    saveAs(blob, { windows: 'astward-remote-setup.exe', android: 'astward-remote.apk' }[osOf(target)] ?? 'astward-remote-setup');
     toast('Файл скачан. Его можно перенести на флешке.');
   };
-  const open = (target) => {
+  const openFile = (target) => {
     const label = h('input', { maxlength: 64, autocomplete: 'off', value: 'Флешка' });
     return dialog({ title: `Файл без кода: ${platform(target)}`, body: field('Название', label, 'Чтобы узнать файл в списке действующих.'), ok: 'Скачать', async submit() {
       if (!label.value.trim()) { label.focus(); throw new Error('Введите название файла.'); }
@@ -2808,20 +2873,33 @@ function installView({ signal }) {
       } finally { refresh('installers'); }
     } });
   };
-  const androidUrl = (link) => (typeof link.urls?.android === 'string' && link.urls.android.startsWith('https://') ? link.urls.android : '');
+  const ANDROID = 'aarch64-linux-android';
+  const webUrl = (u) => (typeof u === 'string' && /^https?:\/\//.test(u) ? u : '');
+  /** Прямая ссылка: телефон открывает скачанное из неё сам. */
+  const apk = (href, kind) => h('a', { class: 'btn primary', href, 'aria-label': `Скачать приложение для Android, ${kind}` }, 'Скачать');
+  const qrButton = (url, title, text) => {
+    const b = button('QR-код', () => dialog({ title, ok: null, cancel: 'Закрыть', body: [h('p', null, 'Наведите камеру телефона и откройте ссылку. ', text), qrImage(url, 'QR-код со ссылкой на приложение') ?? h('p', { class: 'muted' }, 'Адрес слишком длинный для QR-кода.'), h('code', { class: 'url' }, clean(url))] }));
+    b.setAttribute('aria-label', `${title}: показать QR-код`);
+    return b;
+  };
   const SYSTEMS = [['windows', 'Windows'], ['linux', 'Linux'], ['android', 'Android']];
   const HEADS = [['С кодом', 'Покажет код, а вы подтвердите его здесь.'], ['Без кода', 'Подключает сразу, удобно для флешки.']];
   const packages = () => h('a', { href: '#/packages' }, 'Модули');
   // Роли заданы явно: на телефоне таблица показана карточками, и без них она перестала бы быть таблицей.
   const cell = (i, ...kids) => h('td', { role: 'cell', 'data-label': HEADS[i][0] }, h('div', { class: 'row' }, kids));
-  const systemRow = ([os, title], all, min, android) => {
+  const systemRow = ([os, title], all, min, link) => {
     const own = all.filter((t) => osOf(t.target) === os);
     const ready = own.filter((t) => t.ready === true);
     const row = (hint, cells, cls) => h('tr', { role: 'row', class: cls }, h('th', { scope: 'row', role: 'rowheader' }, title, hint && h('span', { class: 'hint' }, hint)), cells);
     const wide = (...kids) => h('td', { role: 'cell', colspan: 2 }, kids);
     if (os === 'android') {
-      return android ? row('пробная', wide(h('div', { class: 'row' }, h('a', { class: 'btn primary', href: android }, 'Скачать приложение'),
-        h('span', { class: 'hint' }, 'Подключается строкой: «Машины», «Добавить машину».')))) : row(null, wide('Скоро'), 'soon');
+      const [open, code] = [webUrl(link.urls?.android), webUrl(link.android_code)];
+      if (S.installers.android !== true || !open || !code) return row(null, wide('Приложения на сервере пока нет.'), 'soon');
+      return row('пробная', [
+        cell(0, apk(code, 'с кодом'), qrButton(code, 'Android с кодом', 'Приложение покажет код, подтвердите его в этом разделе.')),
+        cell(1, link.enabled === true ? [apk(open, 'без кода'), qrButton(open, 'Android без кода', 'Поставьте приложение, откройте его, и телефон подключится сам.')]
+          : [button('Скачать', () => openFile(ANDROID), 'primary'), h('span', { class: 'hint' }, 'QR-код появится, если включить ссылки ниже.')]),
+      ]);
     }
     if (!own.length) return row(null, wide('Программы для этой системы на сервере ещё нет. Загрузите сборку агента в разделе «', packages(), '».'));
     if (!ready.length) return row(clean(own[0].version), wide(`Программа на сервере слишком старая, нужна ${min} или новее. Загрузите новую в разделе «`, packages(), '».'));
@@ -2830,9 +2908,13 @@ function installView({ signal }) {
       b.setAttribute('aria-label', `${b.textContent}: ${platform(t.target)}, ${kind}`);
       return b;
     });
-    return row(clean(ready[0].version), [cell(0, load('с кодом', (t) => get(t, { kind: 'code' }))), cell(1, load('без кода', open))]);
+    return row(clean(ready[0].version), [cell(0, load('с кодом', (t) => get(t, { kind: 'code' }))), cell(1, load('без кода', openFile))]);
   };
   const HOWTO = {
+    android: () => [h('ol', null, h('li', null, 'Откройте скачанный файл. Если телефон спросит, разрешите браузеру устанавливать приложения.'),
+      h('li', null, 'Откройте Astward Remote: телефон подключится сам или покажет код.'),
+      h('li', null, 'Нажмите в приложении «Батарея без ограничений», а на Xiaomi ещё «Автозапуск»: иначе ночью система его закроет.')),
+    h('p', { class: 'muted' }, 'Старую версию удалять не нужно, новая ставится поверх.')],
     windows: () => [h('p', null, 'Откройте файл двойным щелчком. Windows может спросить дважды:'),
       h('ol', null, h('li', null, 'Синее окно «Windows защитила ваш компьютер»: «Подробнее», затем «Выполнить в любом случае».'), h('li', null, 'Жёлтое окно «Неизвестный издатель»: «Да».'))],
     linux: () => [h('p', null, 'Откройте терминал в папке с файлом и выполните:'), h('pre', { class: 'out' }, 'chmod +x astward-remote-setup\nsudo ./astward-remote-setup')],
@@ -2860,20 +2942,15 @@ function installView({ signal }) {
     b.setAttribute('aria-label', `Скопировать ссылку для ${title}`);
     return h('div', { class: 'row' }, h('code', { class: 'url' }, clean(url)), b);
   };
-  const LINKS = { windows: 'для компьютеров с Windows', linux: 'для компьютеров и серверов с Linux' };
+  const LINKS = { windows: 'для компьютеров с Windows', linux: 'для компьютеров и серверов с Linux', android: 'приложение для телефона. При выключенных ссылках тоже скачивается, но просит подтвердить код' };
   const drawLinks = (link, all) => fill(linkList, SYSTEMS.map(([os, title]) => {
-    if (os === 'android') {
-      const url = androidUrl(link);
-      return url ? h('li', null, h('p', null, h('strong', null, title), ', приложение для телефона. Работает всегда, выключатель на неё не действует: без строки подключения приложение ни к чему не подключится'), copyRow(url, title))
-        : h('li', { class: 'muted' }, h('strong', null, title), ': ссылка появится вместе с приложением.');
-    }
     const url = typeof link.urls?.[os] === 'string' ? link.urls[os] : '';
-    const ready = all.some((t) => t.ready === true && osOf(t.target) === os);
+    const ready = os === 'android' ? S.installers.android === true : all.some((t) => t.ready === true && osOf(t.target) === os);
     return url && h('li', null, h('p', null, h('strong', null, title), `, ${LINKS[os]}`, !ready && h('span', { class: 'muted' }, '. Не сработает, пока на сервере нет файла для этой системы')),
       copyRow(url, title));
   }));
   const linkRow = h('section', { class: 'card direct', hidden: true }, h('h2', null, 'Ссылки для прямого скачивания'),
-    h('p', null, 'Чтобы быстро настроить компьютер, свой или знакомого. Откройте адрес на нём или отправьте в сообщении: сразу скачается файл без кода, вход и пароль не нужны. После запуска компьютер сам появится в «Машинах».'),
+    h('p', null, 'Чтобы быстро настроить компьютер или телефон, свой или знакомого. Откройте адрес на нём или отправьте в сообщении: сразу скачается файл без кода, вход и пароль не нужны. После запуска он сам появится в «Машинах».'),
     h('div', { class: 'switch' }, linkText, linkButton), linkList,
     h('p', { class: 'muted' }, 'Предупредите человека: вы получите полный доступ к его компьютеру. Закончили помогать, откройте страницу компьютера, «Сведения», и нажмите «Удалить агента».'));
   let mark = '';
@@ -2883,18 +2960,18 @@ function installView({ signal }) {
     if (wait) { mark = filesMark = ''; codes.hidden = linkRow.hidden = true; fill(files); return void fill(body, wait); }
     const all = arr(S.installers.targets).filter((t) => isObj(t) && typeof t.target === 'string');
     const link = isObj(S.installers.link) ? S.installers.link : {};
-    const next = JSON.stringify([all, S.installers.min_agent, S.installers.warning, link]);
+    const next = JSON.stringify([all, S.installers.min_agent, S.installers.warning, S.installers.android, link]);
     // Без перемен не трогаем: иначе кнопка теряла бы фокус, а подсказка закрывалась сама.
     if (next !== mark) {
       mark = next;
       drawLinks(link, all);
       const opened = new Set([...body.querySelectorAll('details[open]')].map((d) => d.dataset.os));
-      const usable = SYSTEMS.filter(([os]) => HOWTO[os] && all.some((t) => t.ready === true && osOf(t.target) === os));
+      const usable = SYSTEMS.filter(([os]) => (os === 'android' ? S.installers.android === true : all.some((t) => t.ready === true && osOf(t.target) === os)));
       fill(body, S.installers.warning && h('div', { class: 'note warn' }, h('strong', null, 'Внимание: '), clean(S.installers.warning)),
         h('table', { class: 'setup', role: 'table', 'aria-label': 'Файлы для подключения компьютеров' },
           h('thead', { role: 'rowgroup' }, h('tr', { role: 'row' }, h('th', { scope: 'col', role: 'columnheader' }, 'Система'),
             HEADS.map(([t, hint]) => h('th', { scope: 'col', role: 'columnheader' }, t, ' ', h('span', { class: 'hint' }, hint))))),
-          h('tbody', { role: 'rowgroup' }, SYSTEMS.map((s) => systemRow(s, all, clean(S.installers.min_agent), androidUrl(link))))),
+          h('tbody', { role: 'rowgroup' }, SYSTEMS.map((s) => systemRow(s, all, clean(S.installers.min_agent), link)))),
         h('div', { class: 'note warn' }, 'Файл без кода подключает к вам любой компьютер, пока вы его не отзовёте. Файл с кодом потерять не страшно.'),
         usable.map(([os, title]) => h('details', { 'data-os': os, open: opened.has(os) }, h('summary', null, `Как запустить на ${title}`), h('div', { class: 'stack' }, HOWTO[os]()))));
     }

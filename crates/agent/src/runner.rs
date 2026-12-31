@@ -88,6 +88,10 @@ impl Stopper {
         self.0.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn notifier(&self) -> Arc<Notifier> {
+        self.1.clone()
+    }
+
     pub fn stop(&self) {
         self.0.store(true, Ordering::Relaxed);
         self.1.wake();

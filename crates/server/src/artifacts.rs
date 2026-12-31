@@ -213,13 +213,16 @@ pub fn attachment(file: File, tail: Vec<u8>, size: u64, name: &str) -> Result<Re
         buf.truncate(n);
         Ok(Some((Bytes::from(buf), (file, tail))))
     });
-    let mut response = Response::new(Body::from_stream(chunks));
+    let kind = "application/octet-stream";
+    headed(Body::from_stream(chunks), size, name, kind)
+}
+
+/// Ответ-вложение с готовым телом в `size` байт.
+pub fn headed(body: Body, size: u64, name: &str, kind: &'static str) -> Result<Response, ApiError> {
+    let mut response = Response::new(body);
     // nosniff и CSP добавляет общий слой API.
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
-    );
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     headers.insert(
         header::CONTENT_DISPOSITION,

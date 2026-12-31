@@ -1,6 +1,6 @@
 //! Зашифрованный канал с сервером: Noise, кадры и `hello`.
 
-use crate::invalid;
+use crate::{invalid, runner::Stopper};
 use homectl_noise::{Initiator, Session};
 use homectl_proto::{
     msg::{ErrorMsg, Hello, Pair, Reject, Seq, Welcome},
@@ -58,11 +58,14 @@ impl Link {
     }
 
     /// Ждёт, пока владелец решит, принять ли машину. Срок заявки считает сервер.
-    pub fn decision(&mut self) -> io::Result<Greeting> {
+    pub fn decision(&mut self, stop: &Stopper) -> io::Result<Greeting> {
         let mut last_rx = Instant::now();
         let mut ping_at = last_rx;
         let mut seq = 0;
         loop {
+            if stop.is_set() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let now = Instant::now();
             let dead_at = last_rx + Duration::from_secs(DEAD_AFTER_S);
             if now >= dead_at {

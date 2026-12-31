@@ -225,6 +225,31 @@ impl Server {
         assert_eq!(r.status, 200, "{}", r.body);
     }
 
+    /// Перезапуск с другими параметрами.
+    pub async fn restart_with(self, tune: impl FnOnce(&mut Config)) -> Self {
+        let Self {
+            run,
+            dir,
+            secret,
+            cookie,
+        } = self;
+        run.stop().await;
+        let mut config = Config {
+            panel: "127.0.0.1:0".parse().unwrap(),
+            agents: "127.0.0.1:0".parse().unwrap(),
+            timing: quick(),
+            sign_key: Some(homectl_manifest::public_key(&SECRET)),
+            ..Config::new(&dir.0)
+        };
+        tune(&mut config);
+        Self {
+            run: start(config).await.unwrap(),
+            dir,
+            secret,
+            cookie,
+        }
+    }
+
     pub async fn restart(self, limits: Limits) -> Self {
         let Self {
             run,
@@ -688,4 +713,23 @@ pub async fn put(s: &Server, id: i64, from: usize, part: &[u8], total: usize) ->
     let headers = [("Content-Range", range.as_str())];
     s.send("PUT", &format!("/tasks/{id}/input"), &headers, part)
         .await
+}
+
+/// Самый маленький APK: «файлы», блок подписи с одной записью, оглавление и конец.
+pub fn fake_apk() -> Vec<u8> {
+    let mut pair = 10u64.to_le_bytes().to_vec();
+    pair.extend(0x7109_871au32.to_le_bytes());
+    pair.extend(b"signed");
+    let size = (pair.len() + 24) as u64;
+    let mut out = b"PK\x03\x04 files".to_vec();
+    out.extend(size.to_le_bytes());
+    out.extend(pair);
+    out.extend(size.to_le_bytes());
+    out.extend(b"APK Sig Block 42");
+    let directory = out.len() as u32;
+    out.extend(b"directoryPK\x05\x06");
+    out.extend([0; 12]);
+    out.extend(directory.to_le_bytes());
+    out.extend([0; 2]);
+    out
 }

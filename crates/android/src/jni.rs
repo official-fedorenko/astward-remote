@@ -125,6 +125,25 @@ unsafe extern "system" fn Java_tech_fedorenko_remote_Native_connect(
     write(env, &answer(connect()))
 }
 
+/// `1`: началось, `0`: настроек в APK нет, иначе причина отказа.
+#[no_mangle]
+unsafe extern "system" fn Java_tech_fedorenko_remote_Native_join(
+    env: Env,
+    _: Object,
+    dir: Object,
+    info: Object,
+    apk: Object,
+) -> Object {
+    let (dir, info, apk) = (read(env, dir), read(env, info), read(env, apk));
+    let apk = String::from_utf8(apk.unwrap_or_default()).unwrap_or_default();
+    let join = || app(dir)?.join(parse::<Info>(info)?, Path::new(&apk));
+    let text = match join() {
+        Ok(started) => u8::from(started).to_string(),
+        Err(e) => answer(Err(e)),
+    };
+    write(env, &text)
+}
+
 #[no_mangle]
 unsafe extern "system" fn Java_tech_fedorenko_remote_Native_stop(_: Env, _: Object) {
     if let Some(a) = current() {
@@ -223,6 +242,10 @@ mod tests {
                 secret,
             ));
             assert_eq!(r, "неверная строка подключения");
+            let join = Java_tech_fedorenko_remote_Native_join;
+            let missing = java(b"/no/such.apk");
+            let r = text(join(env, null, java(path.as_bytes()), java(b"{}"), missing));
+            assert!(!["", "0", "1"].contains(&r.as_str()), "{r}");
             Java_tech_fedorenko_remote_Native_facts(env, null, java(b"[1"));
             Java_tech_fedorenko_remote_Native_facts(env, null, java(br#"{"battery":300}"#));
             let state = Java_tech_fedorenko_remote_Native_state;

@@ -4,6 +4,7 @@
 //! и ключ. Поэтому отказ не оставляет следов, а приглашение на диск не попадает.
 
 use crate::{
+    embed::Host,
     endpoint::{self, Endpoint},
     invalid,
     link::{Greeting, Link},
@@ -12,14 +13,14 @@ use crate::{
     net::{self, Notifier},
     own::Own,
     place::Place,
-    runner::{self, HANDSHAKE},
+    runner::{self, Stopper, HANDSHAKE},
     service,
     session::random_up_to,
     setup::{self, Options},
     state::Known,
     sysinfo, PRODUCT, VERSION,
 };
-use homectl_proto::setup::Setup;
+use homectl_proto::{msg::Hello, setup::Setup};
 use std::{
     io,
     path::Path,
@@ -366,15 +367,17 @@ fn revive(
             "Раньше этот компьютер был подключён к другому серверу.",
         ));
     }
-    let notifier = Arc::new(Notifier::new()?);
+    let stop = Stopper::new()?;
     for (list, is_known) in [(known.as_slice(), true), (fresh, false)] {
         let mut e = Enroll {
+            host: None,
             endpoints: list,
             token: old.config.enroll_token.as_deref(),
             pair: false,
             key: old.key,
             pause: PAUSE_MIN,
-            notifier: notifier.clone(),
+            notifier: stop.notifier(),
+            stop: stop.clone(),
             code: None,
             trouble: false,
             ui: &mut *ui,
@@ -516,21 +519,35 @@ pub fn enroll(
     pause: Duration,
     ui: &mut dyn Ui,
 ) -> io::Result<Machine> {
+    enroll_as(None, Stopper::new()?, endpoints, token, pause, ui)
+}
+
+/// `host`: сведения о машине от приложения, в которое встроен агент. `stop` прерывает попытки.
+pub fn enroll_as(
+    host: Option<&Host>,
+    stop: Stopper,
+    endpoints: Vec<Endpoint>,
+    token: Option<&str>,
+    pause: Duration,
+    ui: &mut dyn Ui,
+) -> io::Result<Machine> {
     let key = homectl_noise::generate_keypair()
         .map_err(io::Error::other)?
         .private;
     let mut e = Enroll {
+        host,
         endpoints: &endpoints,
         token,
         pair: token.is_none(),
         key,
         pause,
-        notifier: Arc::new(Notifier::new()?),
+        notifier: stop.notifier(),
+        stop,
         code: None,
         trouble: false,
         ui,
     };
-    while let Some(code) = e.until_answer() {
+    while let Some(code) = e.until_answer()? {
         let (text, again) = refusal(&code, token.is_some());
         let nothing = "компьютер не подключён, ничего не установлено";
         if !again {
@@ -547,16 +564,16 @@ pub fn enroll(
 /// Что сказать человеку и есть ли смысл повторять.
 fn refusal(code: &str, invited: bool) -> (String, bool) {
     let text = match code {
-        "pair_denied" => "Владелец отклонил подключение этого компьютера.",
+        "pair_denied" => "Владелец отклонил подключение.",
         "pair_expired" => "Время вышло: подключение никто не подтвердил.",
-        "pair_busy" => "Подтверждения ждёт слишком много компьютеров. Подождите несколько минут.",
+        "pair_busy" => "Подтверждения ждёт слишком много устройств. Подождите несколько минут.",
         "pair_off" => {
             "Подключение по коду выключено в панели, включите его в разделе «Установщик»."
         }
         "bad_token" | "unknown_device" if invited => {
             return (
                 "Приглашение в этом файле больше не действует: владелец его отозвал. \
-                 Скачайте новый файл в панели."
+                 Скачайте файл заново."
                     .into(),
                 false,
             )
@@ -567,23 +584,23 @@ fn refusal(code: &str, invited: bool) -> (String, bool) {
                 false,
             )
         }
-        "proto_unsupported" => {
-            return (
-                "Файл установщика устарел. Скачайте новый в панели.".into(),
-                false,
-            )
+        "link_busy" => {
+            "За последний час подключилось слишком много новых устройств. Попробуйте через час."
         }
+        "proto_unsupported" => return ("Этот файл устарел. Скачайте его заново.".into(), false),
         other => return (format!("Сервер отказал: {}.", log::clean(other, 64)), true),
     };
     (text.into(), true)
 }
 
 struct Enroll<'a> {
+    host: Option<&'a Host>,
     endpoints: &'a [Endpoint],
     token: Option<&'a str>,
     pair: bool,
     key: [u8; 32],
     pause: Duration,
+    stop: Stopper,
     notifier: Arc<Notifier>,
     /// Код, который уже на экране.
     code: Option<String>,
@@ -593,8 +610,8 @@ struct Enroll<'a> {
 }
 
 impl Enroll<'_> {
-    /// `None`: сервер принял машину, иначе код отказа. Обрывы пережидает.
-    fn until_answer(&mut self) -> Option<String> {
+    /// `None`: сервер принял машину, иначе код отказа. Обрывы пережидает, ошибка только при отмене.
+    fn until_answer(&mut self) -> io::Result<Option<String>> {
         self.ui.say("Подключаюсь к серверу...");
         self.ui.status("Подключаюсь к серверу…", "", true);
         let mut pause = self.pause;
@@ -602,8 +619,11 @@ impl Enroll<'_> {
             let since = Instant::now();
             let mut why = None;
             for ep in self.endpoints {
+                if self.stop.is_set() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
                 match self.attempt(ep) {
-                    Ok(answer) => return answer,
+                    Ok(answer) => return Ok(answer),
                     Err(e) => why = Some(e),
                 }
             }
@@ -628,8 +648,13 @@ impl Enroll<'_> {
         let server = ep.server_key()?;
         let ws = net::connect(ep, self.notifier.clone(), HANDSHAKE)?;
         let mut link = Link::handshake(Box::new(ws), &self.key, &server, HANDSHAKE)?;
-        let mut hello = runner::hello();
-        hello.user_session = has_user(service::default_user().as_deref());
+        let mut hello = match self.host {
+            Some(host) => host.hello(String::new()),
+            None => Hello {
+                user_session: has_user(service::default_user().as_deref()),
+                ..runner::hello()
+            },
+        };
         hello.enroll_token = self.token.map(Into::into);
         hello.pair = self.pair;
         hello.temporary = true;
@@ -646,7 +671,7 @@ impl Enroll<'_> {
                 }
                 Greeting::Pair(p) => {
                     self.show(&p.code, p.expires_in_s);
-                    greeting = link.decision()?;
+                    greeting = link.decision(&self.stop)?;
                 }
             }
         }

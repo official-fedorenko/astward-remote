@@ -13,8 +13,9 @@ homectl-server enroll --data DIR --name ИМЯ [--ttl-h 1..24] [--token-file Ф�
 homectl-server --data DIR [--panel 127.0.0.1:7080] [--agents 127.0.0.1:7081]
     [--public-node-url wss://node.example.com/agent] [--public-panel-url https://panel.example.com]
     [--public-link-windows https://example.com/pc] [--public-link-linux https://example.com/linux]
-        короткие адреса, с которых прокси переадресует на /get и /get/linux панели
-    [--public-link-android https://example.com/android]    приложение, его раздаёт сам прокси
+    [--public-link-android https://example.com/android]
+        короткие адреса, с которых прокси переадресует на /get, /get/linux и /get/android панели
+    [--android-apk ФАЙЛ]    приложение для Android, его можно заменить без перезапуска
     [--max-file-gb 2] [--quota-gb 8]    предел одного файла и всех входных файлов (столько же на артефакты)";
 
 fn main() -> ExitCode {
@@ -80,6 +81,7 @@ fn run() -> Res<()> {
                 "--public-link-windows",
                 "--public-link-linux",
                 "--public-link-android",
+                "--android-apk",
                 "--max-file-gb",
                 "--quota-gb",
             ],
@@ -143,6 +145,7 @@ fn serve(flags: &Flags) -> Res<()> {
         }
     }
     config.public_node_url = flags.0.get("--public-node-url").cloned();
+    config.android_apk = flags.0.get("--android-apk").map(Into::into);
     config.public_panel_url = flags.0.get("--public-panel-url").cloned();
     for system in ["windows", "linux", "android"] {
         if let Some(url) = flags.0.get(&format!("--public-link-{system}")) {

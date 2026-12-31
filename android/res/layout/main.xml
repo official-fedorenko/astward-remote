@@ -43,6 +43,41 @@
         </LinearLayout>
 
         <LinearLayout
+            android:id="@+id/join"
+            style="@style/Card"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/join_title"
+                style="@style/Heading"
+                android:text="@string/state_connecting" />
+
+            <TextView
+                android:id="@+id/join_pin"
+                style="@style/Heading"
+                android:accessibilityLiveRegion="polite"
+                android:letterSpacing="0.15"
+                android:textIsSelectable="true"
+                android:textSize="40sp"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/join_detail"
+                style="@style/Body"
+                android:accessibilityLiveRegion="polite" />
+
+            <Button
+                android:id="@+id/join_again"
+                style="@style/Main"
+                android:text="@string/join_again" />
+
+            <Button
+                android:id="@+id/join_line"
+                style="@style/Second"
+                android:text="@string/join_line" />
+        </LinearLayout>
+
+        <LinearLayout
             android:id="@+id/form"
             style="@style/Card"
             android:visibility="gone">

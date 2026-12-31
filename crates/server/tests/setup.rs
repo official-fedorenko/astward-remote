@@ -1060,7 +1060,9 @@ async fn open_link() {
     assert_eq!(
         link,
         json!({"enabled": false, "invite": null,
-               "urls": {"windows": own("/get"), "linux": own("/get/linux")}})
+               "android_code": own("/get/android/code"),
+               "urls": {"windows": own("/get"), "linux": own("/get/linux"),
+                        "android": own("/get/android")}})
     );
     for path in ["/get", "/get/linux"] {
         let r = get(&s, path).await;
@@ -1190,6 +1192,51 @@ async fn open_link() {
     for token in [token, second, third] {
         assert!(!seen.contains(&token));
     }
+}
+
+#[tokio::test]
+async fn android_app_carries_the_setup() {
+    use homectl_proto::apk;
+    let s = with_agent().await;
+    // Без файла на сервере: страница, а не пустой ответ.
+    let r = get(&s, "/get/android").await;
+    assert_eq!(r.status, 404);
+    assert!(String::from_utf8_lossy(&r.raw).contains("Android"));
+    assert_eq!(installers(&s).await["android"], false);
+
+    let file = s.dir.0.join("app.apk");
+    let s = s.restart_with(|c| c.android_apk = Some(file.clone())).await;
+    std::fs::write(&file, b"MZ").unwrap();
+    assert_eq!(get(&s, "/get/android").await.status, 500);
+    std::fs::write(&file, fake_apk()).unwrap();
+    assert_eq!(installers(&s).await["android"], true);
+    let setup = |r: &Response| {
+        assert_eq!(r.status, 200, "{}", r.head);
+        let kind = "application/vnd.android.package-archive";
+        assert_eq!(r.header("content-type"), Some(kind));
+        assert_eq!(r.header("content-length").unwrap(), r.raw.len().to_string());
+        let name = r.header("content-disposition").unwrap();
+        assert!(name.ends_with("''astward-remote.apk"));
+        apk::read(&r.raw).unwrap().unwrap()
+    };
+    // Ссылки выключены: приложение то же, но попросит подтверждения.
+    assert!(setup(&get(&s, "/get/android").await).t.is_none());
+    put_link(&s, json!({"enabled": true})).await;
+    let open = setup(&get(&s, "/get/android").await);
+    let token = open.t.unwrap();
+    assert!(open.e[0].u.starts_with("ws://"));
+    assert!(matches!(join(&s, &token).await, Control::Welcome(_)));
+    assert!(setup(&get(&s, "/get/android/code").await).t.is_none());
+
+    // Из панели: своё приглашение, как у файлов для компьютеров.
+    let order = |body: Value| s.api("POST", "/installers/download", body);
+    let target = "aarch64-linux-android";
+    let r = order(json!({"kind": "code", "target": target})).await;
+    assert!(setup(&r).t.is_none());
+    let r = order(json!({"kind": "open", "target": target, "name": "мама"})).await;
+    let own = setup(&r).t.unwrap();
+    assert_ne!(own, token);
+    assert!(matches!(join(&s, &own).await, Control::Welcome(_)));
 }
 
 #[tokio::test]

@@ -177,6 +177,144 @@ async fn failed_registration_returns_the_old_connection() {
     assert_eq!(app.state()["running"], false);
 }
 
+/// Файл приложения с настройками, как его отдаёт сервер.
+fn stamped(s: &Server, dir: &TempDir, token: Option<&str>) -> std::path::PathBuf {
+    use homectl_proto::{apk, setup};
+    let e = setup::Endpoint {
+        u: format!("ws://{}/agent", s.run.agents_addr),
+        k: s.run.server_key.clone(),
+        p: 10,
+    };
+    let setup = setup::Setup {
+        e: vec![e],
+        t: token.map(Into::into),
+    };
+    let path = dir.0.join("app.apk");
+    std::fs::write(&path, apk::stamp(&fake_apk(), &setup).unwrap()).unwrap();
+    path
+}
+
+async fn join_state(app: &App, ready: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..1000 {
+        let j = app.state()["join"].clone();
+        if ready(&j) {
+            return j;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{}", app.state());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn app_connects_itself_with_an_invitation() {
+    let s = Server::new().await;
+    let on = json!({"enabled": true});
+    s.api("PUT", "/installers/link", on).await;
+    let dir = TempDir::new();
+    std::fs::create_dir(&dir.0).unwrap();
+    let app = std::sync::Arc::new(App::open(&dir.0).unwrap());
+
+    // Обычный APK, без настроек.
+    let plain = dir.0.join("plain.apk");
+    std::fs::write(&plain, fake_apk()).unwrap();
+    assert!(!app.join(info(), &plain).unwrap());
+    assert_eq!(app.state()["join"], Value::Null);
+
+    let bad = stamped(&s, &dir, Some("чужое"));
+    assert!(app.join(info(), &bad).unwrap());
+    let j = join_state(&app, |j| j["busy"] == false).await;
+    assert!(j["detail"].as_str().unwrap().contains("Приглашение"), "{j}");
+    assert_eq!(app.state()["paired"], false);
+
+    let invite: String = s
+        .db()
+        .query_row(
+            "SELECT value FROM settings WHERE name = 'installer_link'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let invite: Value = serde_json::from_str(&invite).unwrap();
+    let good = stamped(&s, &dir, invite["token"].as_str());
+    assert!(app.join(info(), &good).unwrap());
+    s.wait_online("Телефон").await;
+    let j = join_state(&app, |j| j["busy"] == false).await;
+    assert_eq!(j["detail"], "");
+    assert_eq!(app.state()["paired"], true);
+    let m = s.machines().await;
+    assert_eq!((m.len(), &m[0]["os"]), (1, &json!("android")));
+    blocking(move || app.stop()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn app_shows_the_code_and_waits() {
+    let s = Server::new().await;
+    let dir = TempDir::new();
+    std::fs::create_dir(&dir.0).unwrap();
+    let app = std::sync::Arc::new(App::open(&dir.0).unwrap());
+    let file = stamped(&s, &dir, None);
+    for decision in ["deny", "accept"] {
+        assert!(app.join(info(), &file).unwrap());
+        // Повторный вызов второй заявки не создаёт.
+        assert!(app.join(info(), &file).unwrap());
+        let j = join_state(&app, |j| j["code"] != "").await;
+        let list = s.api("GET", "/pairings", Value::Null).await.body;
+        let list = list["pairings"].as_array().unwrap().clone();
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            (&list[0]["code"], &list[0]["hostname"], &list[0]["os"]),
+            (&j["code"], &json!("Телефон"), &json!("android"))
+        );
+        let path = format!("/pairings/{}", list[0]["id"]);
+        let r = s.api("POST", &path, json!({"decision": decision})).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let j = join_state(&app, |j| j["busy"] == false).await;
+        assert_eq!(j["code"], "");
+        let refused = j["detail"].as_str().unwrap().contains("отклонил");
+        assert_eq!(refused, decision == "deny", "{j}");
+        assert_eq!(app.state()["paired"], decision == "accept");
+    }
+    s.wait_online("Телефон").await;
+    blocking(move || app.stop()).await;
+}
+
+/// Человек передумал ждать кода: заявка с телефона уходит, а строка подключает одну машину.
+#[tokio::test(flavor = "multi_thread")]
+async fn line_replaces_the_waiting_code() {
+    let s = Server::new().await;
+    let r = s.api("POST", "/enroll", json!({"name": "phone"})).await;
+    let line = r.body["connect"].as_str().unwrap().to_owned();
+    let dir = TempDir::new();
+    std::fs::create_dir(&dir.0).unwrap();
+    let app = std::sync::Arc::new(App::open(&dir.0).unwrap());
+    let file = stamped(&s, &dir, None);
+    app.join(info(), &file).unwrap();
+    join_state(&app, |j| j["code"] != "").await;
+    let a = app.clone();
+    blocking(move || a.connect(info(), &line)).await.unwrap();
+    s.wait_online("phone").await;
+    assert_eq!(app.state()["join"], Value::Null);
+    let gone = |v: &Value| v["pairings"][0]["online"] == false;
+    let mut left = 1000;
+    while !gone(&s.api("GET", "/pairings", Value::Null).await.body) {
+        left -= 1;
+        assert!(left > 0, "заявка всё ещё на связи");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(s.machines().await.len(), 1);
+
+    // Остановка во время ожидания тоже отменяет его.
+    app.join(info(), &file).unwrap();
+    join_state(&app, |j| j["code"] != "").await;
+    let a = app.clone();
+    blocking(move || a.stop()).await;
+    let state = app.state();
+    assert_eq!(
+        (&state["join"], &state["running"], &state["paired"]),
+        (&Value::Null, &json!(false), &json!(true))
+    );
+}
+
 /// Приложение зовёт `start` каждую минуту: отчёт от этого расти не должен.
 #[test]
 fn repeated_failed_start_is_one_start() {

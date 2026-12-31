@@ -36,6 +36,12 @@ public final class MainActivity extends Activity {
     /** Владелец открыл форму, хотя телефон уже подключён. */
     private boolean wantsForm;
     private boolean isStarted;
+    /** В APK вписано подключение: строка нужна только как запасной путь. */
+    private static boolean hasSetup;
+    /** Приложение уже само начинало подключение в этом процессе. */
+    private static boolean isJoinTried;
+    /** Начатое подключение ещё не закончилось: служба запустится, когда сервер примет телефон. */
+    private static boolean isJoining;
 
     private final Runnable refresh =
             new Runnable() {
@@ -62,8 +68,20 @@ public final class MainActivity extends Activity {
         click(
                 R.id.again,
                 () -> {
-                    wantsForm = !wantsForm;
-                    showForm(wantsForm);
+                    if (wantsForm) {
+                        wantsForm = false;
+                        showForm(false);
+                    } else {
+                        join();
+                    }
+                });
+        click(R.id.join_again, this::join);
+        click(
+                R.id.join_line,
+                () -> {
+                    wantsForm = true;
+                    showForm(true);
+                    show(R.id.join, false);
                 });
         click(R.id.battery, this::openBattery);
         click(R.id.autostart, this::openAutostart);
@@ -130,6 +148,32 @@ public final class MainActivity extends Activity {
                 });
     }
 
+    /** Подключение по настройкам из APK; ход виден в состоянии. */
+    private void join() {
+        isJoinTried = true;
+        isJoining = true;
+        Context app = getApplicationContext();
+        Agent.run(
+                () -> {
+                    byte[] file = Agent.bytes(app.getPackageCodePath());
+                    String r = Agent.text(Native.join(Agent.dir(app), Agent.info(app), file));
+                    main.post(
+                            () -> {
+                                hasSetup = r.equals("1");
+                                isJoining &= hasSetup;
+                                // Настроек в файле нет: остаётся строка.
+                                if (!hasSetup && !isDestroyed()) {
+                                    wantsForm = true;
+                                    showForm(true);
+                                    if (!r.equals("0")) {
+                                        showProblem(r);
+                                    }
+                                }
+                                load();
+                            });
+                });
+    }
+
     private void connected(String problem) {
         setBusy(false);
         if (!problem.isEmpty()) {
@@ -137,6 +181,7 @@ public final class MainActivity extends Activity {
             return;
         }
         wantsForm = false;
+        isJoining = false;
         showForm(false);
         if (Agent.shouldRun(this)) {
             startAgent();
@@ -178,6 +223,7 @@ public final class MainActivity extends Activity {
             startAgent();
         } else {
             ReviveJob.cancel(this);
+            isJoining = false;
             Agent.run(Native::stop);
             stopService(new Intent(this, AgentService.class));
         }
@@ -301,8 +347,23 @@ public final class MainActivity extends Activity {
         toggle.setText(isStarted ? R.string.stop : R.string.start);
         toggle.setOnClickListener(v -> toggle(!isStarted));
         show(R.id.toggle, paired);
-        show(R.id.again, paired);
-        boolean form = !paired || wantsForm;
+        show(R.id.again, paired && !isJoining);
+        if (!paired && !isJoinTried) {
+            join();
+            return;
+        }
+        JSONObject join = state.optJSONObject("join");
+        if (isJoining && join != null && !join.optBoolean("busy")) {
+            isJoining = false;
+            if (paired && join.optString("detail").isEmpty()) {
+                // Служба нужна с этой минуты, и прежняя остановка больше не действует.
+                Agent.setPaired(this);
+                startAgent();
+                askNotifications();
+            }
+        }
+        showJoin(join);
+        boolean form = wantsForm || (!paired && !hasSetup);
         if (form != (findViewById(R.id.form).getVisibility() == View.VISIBLE)) {
             showForm(form);
         }
@@ -317,6 +378,24 @@ public final class MainActivity extends Activity {
         if (paired) {
             showReport(state);
         }
+    }
+
+    private void showJoin(JSONObject join) {
+        boolean busy = join != null && join.optBoolean("busy");
+        String code = join == null ? "" : join.optString("code");
+        String detail = join == null ? "" : join.optString("detail");
+        show(R.id.join, !wantsForm && (busy || !detail.isEmpty()));
+        this.<TextView>findViewById(R.id.join_title)
+                .setText(
+                        !code.isEmpty()
+                                ? R.string.join_code
+                                : busy ? R.string.state_connecting : R.string.join_failed);
+        setText(R.id.join_pin, code);
+        show(R.id.join_pin, !code.isEmpty());
+        String text = detail.isEmpty() && !code.isEmpty() ? getString(R.string.join_help) : detail;
+        setText(R.id.join_detail, text);
+        show(R.id.join_detail, !text.isEmpty());
+        show(R.id.join_again, !busy);
     }
 
     private static int color(int title) {

@@ -10,6 +10,12 @@
     <string name="connecting">Подключаю…</string>
     <string name="connect_empty">Вставьте строку подключения</string>
 
+    <string name="join_code">Код подключения</string>
+    <string name="join_help">Откройте панель, раздел «Установщик», сверьте код и нажмите «Подключить». Потом вернитесь сюда.</string>
+    <string name="join_failed">Не подключилось</string>
+    <string name="join_again">Попробовать ещё раз</string>
+    <string name="join_line">Подключить строкой</string>
+
     <string name="start">Запустить</string>
     <string name="stop">Остановить</string>
     <string name="start_failed">Android не дал запустить службу. Откройте приложение и попробуйте ещё раз.</string>
@@ -23,7 +29,7 @@
     <string name="state_offline">Нет связи</string>
     <string name="state_rejected">Сервер отказал</string>
     <string name="state_failed">Не работает</string>
-    <string name="state_rejected_help">Получите в панели новую строку и нажмите «Подключить заново».</string>
+    <string name="state_rejected_help">Нажмите «Подключить заново». Не помогло: скачайте приложение по ссылке ещё раз.</string>
     <string name="since">с %1$s</string>
 
     <string name="night_title">Чтобы связь держалась ночью</string>

@@ -13,6 +13,9 @@ final class Native {
 
     static native byte[] connect(byte[] dir, byte[] info, byte[] line);
 
+    /** Подключение по настройкам из самого APK: "1" началось, "0" настроек нет, иначе причина. */
+    static native byte[] join(byte[] dir, byte[] info, byte[] apk);
+
     /** Остановка по воле владельца: в отчёте она не считается падением. */
     static native void stop();
 

@@ -11,6 +11,7 @@ use crate::{
     App, Shared,
 };
 
+mod android;
 pub mod link;
 
 use axum::{
@@ -65,14 +66,14 @@ async fn build(
     target: String,
     invite: Option<String>,
 ) -> Result<Response, ApiError> {
-    let (m, file) = open_build(app, target.clone()).await?;
+    let program = Program::open(app, &target).await?;
     let token = invite
         .is_some()
         .then(random_token)
         .transpose()
         .map_err(|_| ApiError::internal())?;
     let hash = token.as_ref().map(|t| sha256(t.as_bytes()));
-    let response = setup_file(app, &m, file, token)?;
+    let response = program.with_setup(app, token)?;
     // Приглашение появляется последним: при отказе выше владельцу нечего отзывать.
     if let (Some(name), Some(hash)) = (invite, hash) {
         app.db
@@ -96,6 +97,39 @@ fn add_invite(c: &Connection, hash: &[u8], name: &str, target: &str) -> rusqlite
         params![hash, name, target, now()],
     )?;
     Ok(c.last_insert_rowid())
+}
+
+/// Программа, в которую впишут настройки подключения.
+enum Program {
+    Agent(Box<Manifest>, File),
+    /// Приложение для Android целиком.
+    Apk(Vec<u8>),
+}
+
+impl Program {
+    async fn open(app: &App, target: &str) -> Result<Self, ApiError> {
+        if target == android::TARGET {
+            return android::open(app).await.map(Self::Apk);
+        }
+        let (m, file) = open_build(app, target.into()).await?;
+        Ok(Self::Agent(Box::new(m), file))
+    }
+
+    /// `token`: приглашение; без него машину подключит владелец по коду.
+    fn with_setup(self, app: &App, token: Option<String>) -> Result<Response, ApiError> {
+        let setup = Setup {
+            e: vec![Endpoint {
+                u: app.node_url.clone().ok_or_else(ApiError::internal)?,
+                k: STANDARD.encode(app.key.public),
+                p: 10,
+            }],
+            t: token,
+        };
+        match self {
+            Self::Agent(m, file) => setup_file(&m, file, &setup),
+            Self::Apk(apk) => android::stamped(&apk, &setup),
+        }
+    }
 }
 
 /// Самая новая годная сборка и её открытый файл.
@@ -132,22 +166,8 @@ async fn open_build(app: &App, target: String) -> Result<(Manifest, File), ApiEr
 }
 
 /// Ответ: программа, а за ней адрес сервера и приглашение.
-fn setup_file(
-    app: &App,
-    m: &Manifest,
-    file: File,
-    token: Option<String>,
-) -> Result<Response, ApiError> {
-    let url = app.node_url.clone().ok_or_else(ApiError::internal)?;
-    let tail = setup::encode(&Setup {
-        e: vec![Endpoint {
-            u: url,
-            k: STANDARD.encode(app.key.public),
-            p: 10,
-        }],
-        t: token,
-    })
-    .ok_or_else(ApiError::internal)?;
+fn setup_file(m: &Manifest, file: File, setup: &Setup) -> Result<Response, ApiError> {
+    let tail = setup::encode(setup).ok_or_else(ApiError::internal)?;
     let name = if m.target.contains("windows") {
         "astward-remote-setup.exe"
     } else {
@@ -223,7 +243,8 @@ pub async fn list(State(app): State<Shared>) -> Result<Json, ApiError> {
     Ok(Json(
         StatusCode::OK,
         json!({"min_agent": MIN_AGENT, "pairing": pairing, "warning": warning, "targets": targets,
-               "invites": invites, "link": link::shown(&app, link.as_ref())}),
+               "invites": invites, "link": link::shown(&app, link.as_ref()),
+               "android": android::shown(&app).await}),
     ))
 }
 

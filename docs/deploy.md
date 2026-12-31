@@ -8,7 +8,7 @@
 **Пароли, коды TOTP, строки подключения и токены вводите только сами.** Claude их не вводит и видеть не должен:
 не вставляйте их в чат. Это относится ко входу в панель, `init`, `reset-admin`, паролю ключа подписи и `homectl login`.
 
-**Чего ещё нет:** удалённого рабочего стола, агента для Android и macOS, обновления агентов без нажатия кнопки.
+**Чего ещё нет:** удалённого рабочего стола, агента для macOS, обновления агентов без нажатия кнопки.
 
 Порядок с нуля: ключ подписи → выпуск → сервер → агент и модули на сервере → машины → доступ для Claude.
 
@@ -197,6 +197,9 @@ Linux: `chmod +x astward-remote-setup && sudo ./astward-remote-setup`.
 
 Приходят заявки, которых вы не ждали: «Отклонить» и снимите галочку «Принимать подключения по коду». Файлы без кода при этом работают.
 
+Android: откройте ссылку на телефоне или наведите камеру на QR-код в разделе «Установщик». Поставьте приложение, откройте его, и телефон
+подключится сам или покажет код. Потом нажмите в нём «Батарея без ограничений», а на Xiaomi ещё «Автозапуск».
+
 Модули после подключения ставятся сами. Отзыв файла не отключает уже подключённые компьютеры.
 Файл из старого выпуска тоже годится, но поставит старого агента: обновите его кнопкой или скачайте установщик заново.
 
@@ -213,10 +216,13 @@ Linux: `chmod +x astward-remote-setup && sudo ./astward-remote-setup`.
    ```
    location = /pc { return 302 https://panel.example.com/get; }
    location = /linux { return 302 https://panel.example.com/get/linux; }
+   location = /android { return 302 https://panel.example.com/get/android; }
    ```
 2. В строку `ExecStart` в `/etc/systemd/system/homectl.service` допишите
    `--public-link-windows https://example.com/pc --public-link-linux https://example.com/linux`. Это только то, что показывает панель.
-   Приложение для Android (`tools/android.sh`) раздаёт сам nginx, файлом: `--public-link-android https://example.com/android`.
+   Для телефона: `--android-apk /opt/homectl/astward-remote.apk --public-link-android https://example.com/android`. Файл собирает
+   `tools/android.sh`; прав читать его должно хватать пользователю службы. Новый файл положите поверх, перезапуск не нужен.
+   Раньше файл раздавал сам nginx (`alias`): замените то правило на переадресацию, иначе приложение снова попросит строку.
 3. `sudo nginx -t && sudo systemctl reload nginx`, затем `sudo systemctl daemon-reload && sudo systemctl restart homectl`.
 
 Если панель открыта только через SSH, ссылка снаружи не работает.
