@@ -13,6 +13,7 @@ import android.hardware.HardwareBuffer;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import java.io.ByteArrayOutputStream;
@@ -30,7 +31,8 @@ final class Screen {
     /** Предел записи к браузеру 2 МиБ вместе с её заголовком. */
     private static final int MAX_JPEG = 2 * 1024 * 1024 - 1024;
 
-    private static final long HOLD_MS = 35 * 60_000;
+    private static final long HOLD_MS = 10 * 60_000;
+    private static final long RENEW_MS = 5 * 60_000;
 
     /** Прошлый снимок живого сеанса, точка за точкой. */
     private static int[] before = new int[0];
@@ -42,6 +44,7 @@ final class Screen {
     private static final Map<Long, Boolean> WATCHING = new HashMap<>();
 
     private static PowerManager.WakeLock awake;
+    private static long renewed;
 
     private Screen() {}
 
@@ -81,6 +84,13 @@ final class Screen {
             throws Refusal, JSONException {
         int side = args.getInt("max_side");
         long id = args.getLong("session");
+        synchronized (WATCHING) {
+            // Со сроком, чтобы экран не горел вечно, если агент пропал посреди показа.
+            if (Boolean.TRUE.equals(WATCHING.get(id))
+                    && SystemClock.elapsedRealtime() - renewed > RENEW_MS) {
+                hold(service, true);
+            }
+        }
         Bitmap full = isOn(service) ? take(service) : null;
         DisplayMetrics m = metrics(service);
         int realWidth = full == null ? m.widthPixels : full.getWidth();
@@ -244,6 +254,7 @@ final class Screen {
         }
         if (on) {
             awake.acquire(HOLD_MS);
+            renewed = SystemClock.elapsedRealtime();
         } else if (awake.isHeld()) {
             awake.release();
         }

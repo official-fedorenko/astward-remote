@@ -134,6 +134,8 @@ struct Told {
 
 struct Shared {
     gate: Arc<Gate>,
+    /// Общий для всех запусков агента: номера сеансов не повторяются.
+    screen: Screen,
     report: Mutex<Report>,
     link: Mutex<Status>,
     told: Mutex<Told>,
@@ -177,6 +179,7 @@ impl App {
         Data::open(dir.clone())?;
         let shared = Shared {
             gate: Arc::default(),
+            screen: Screen::default(),
             report: Mutex::new(Report::open(&dir)),
             link: Mutex::default(),
             told: Mutex::default(),
@@ -613,21 +616,25 @@ fn run(name: &str, info: &Info, shared: &Arc<Shared>) -> io::Result<Arc<Run>> {
             shared.phone(&info, &task).map(Done::result)
         }),
         "files" => Arc::new(move |task: Task, inputs: Inputs, out: &Out| {
-            check_paths(Path::new(&info.storage), &task.args)?;
+            let whole = matches!(task.action.as_str(), "delete" | "rename");
+            check_paths(Path::new(&info.storage), &task.args, whole)?;
+            // Без разрешения Android не отказывает, а показывает каталоги пустыми.
+            let allowed = shared.gate.call("files", &json!({}), ASK_MORE);
+            if allowed.is_ok_and(|r| r.value["allowed"] == false) {
+                return Err(Fail::new("no_privilege", NO_FILES));
+            }
             files::handle(task, inputs, out).map_err(no_access)
         }),
-        "screen" => {
-            let screen = Screen::default();
-            Arc::new(move |task: Task, inputs: Inputs, out: &Out| {
-                screen.run(&shared.gate, task, inputs, out)
-            })
-        }
+        "screen" => Arc::new(move |task: Task, inputs: Inputs, out: &Out| {
+            shared.screen.run(&shared.gate, task, inputs, out)
+        }),
         _ => return Err(io::Error::other("такого модуля в приложении нет")),
     })
 }
 
 /// Только общая память: в закрытом каталоге приложения лежит ключ телефона.
-fn check_paths(storage: &Path, args: &Value) -> Result<(), Fail> {
+/// `destroys`: всю память разом удалить или переименовать нельзя.
+fn check_paths(storage: &Path, args: &Value, destroys: bool) -> Result<(), Fail> {
     for name in ["path", "to"] {
         let Some(path) = args[name].as_str() else {
             continue;
@@ -639,6 +646,9 @@ fn check_paths(storage: &Path, args: &Value) -> Result<(), Fail> {
         let home = storage.canonicalize().unwrap_or_else(|_| storage.into());
         let is_inside = real.is_none_or(|r| r.starts_with(&home) || home.starts_with(&r));
         let named = !storage.as_os_str().is_empty() && path.starts_with(storage);
+        if destroys && path == storage {
+            return Err(Fail::bad_args("это вся память телефона, а не одна папка"));
+        }
         if climbs || !named || !is_inside {
             let text = format!(
                 "{name}: доступна только память телефона, {}",
@@ -650,13 +660,15 @@ fn check_paths(storage: &Path, args: &Value) -> Result<(), Fail> {
     Ok(())
 }
 
+const NO_FILES: &str =
+    "Телефон не разрешил доступ к файлам: откройте на нём Astward Remote и включите «Файлы»; \
+     папки других программ Android не открывает никому";
+
 fn no_access(f: Fail) -> Fail {
     if f.code != "no_privilege" {
         return f;
     }
-    let text = "Телефон не разрешил доступ к файлам: откройте на нём Astward Remote и включите \
-                «Файлы»; папки других программ Android не открывает никому";
-    Fail::new("no_privilege", text)
+    Fail::new("no_privilege", NO_FILES)
 }
 
 #[cfg(test)]
@@ -693,9 +705,13 @@ mod tests {
         let (home, key) = (dir.join("storage"), dir.join("agent.key"));
         std::fs::create_dir_all(home.join("DCIM")).unwrap();
         std::fs::write(&key, "ключ").unwrap();
-        let ok = |args: Value| check_paths(&home, &args).is_ok();
+        let ok = |args: Value| check_paths(&home, &args, false).is_ok();
         let text = |p: &Path| p.to_str().unwrap().to_owned();
         assert!(ok(json!({"path": text(&home)})));
+        for (path, fine) in [(home.clone(), false), (home.join("DCIM"), true)] {
+            let r = check_paths(&home, &json!({"path": text(&path)}), true);
+            assert_eq!(r.is_ok(), fine, "{}", path.display());
+        }
         assert!(ok(json!({"path": text(&home.join("DCIM/новый/a.jpg"))})));
         assert!(!ok(json!({"path": text(&key)})));
         assert!(!ok(json!({"path": text(&home.join("../agent.key"))})));
@@ -707,7 +723,7 @@ mod tests {
             assert!(!ok(json!({"path": text(&home.join("link/agent.key"))})));
         }
         // Java не сообщила, где память: никуда нельзя.
-        assert!(check_paths(Path::new(""), &json!({"path": text(&home)})).is_err());
+        assert!(check_paths(Path::new(""), &json!({"path": text(&home)}), false).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

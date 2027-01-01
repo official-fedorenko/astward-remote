@@ -493,8 +493,20 @@ async fn files_of_the_phone() {
     let mut info = info();
     info.storage = home.0.to_str().unwrap().into();
     let (app, id) = phone(&s, &dir, info).await;
+    let allowed = Arc::new(AtomicBool::new(false));
+    let now = allowed.clone();
+    let _java = Java::new(&app, move |_, _| {
+        (
+            json!({"ok": {"allowed": now.load(Ordering::Relaxed)}}),
+            vec![],
+        )
+    });
     let at = |p: &str| home.0.join(p).to_str().unwrap().to_owned();
 
+    // Android сам не отказывает: каталог казался бы пустым.
+    let t = task(&s, id, "files", "list", json!({"path": at("DCIM")})).await;
+    assert_eq!(t["error"]["code"], "no_privilege", "{t}");
+    allowed.store(true, Ordering::Relaxed);
     let t = task(&s, id, "files", "list", json!({"path": at("DCIM")})).await;
     assert_eq!(t["result"]["entries"][0]["name"], "a.jpg", "{t}");
     let t = task(&s, id, "files", "read", json!({"path": at("DCIM/a.jpg")})).await;

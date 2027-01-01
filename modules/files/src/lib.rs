@@ -65,7 +65,7 @@ pub fn handle(task: Task, input: Inputs, out: &Out) -> Result<Done, Fail> {
             Ok(Done::code(0))
         }
         "rename" => rename(&path, &args.path("to")?, args.flag("overwrite")?),
-        _ => delete(&path, args.flag("recursive")?),
+        _ => delete(&path, args.flag("recursive")?, &input.cancel_flag()),
     }
 }
 
@@ -354,7 +354,27 @@ fn need_name(path: &Path) -> Result<(), Fail> {
     Ok(())
 }
 
-fn delete(path: &Path, recursive: bool) -> Result<Done, Fail> {
+/// Как `remove_dir_all`, но отмену замечает перед каждым файлом. Нужно там, где модуль живёт
+/// внутри агента и убить его нельзя; от подмены каталога ссылкой на ходу, в отличие от
+/// `remove_dir_all`, не защищает.
+fn delete_tree(dir: &Path, cancel: &CancelFlag) -> Result<(), Fail> {
+    for entry in fs::read_dir(dir).map_err(at(dir))? {
+        if cancel.is_set() {
+            return Err(cancelled());
+        }
+        let entry = entry.map_err(at(dir))?;
+        let path = entry.path();
+        // Тип самой ссылки, а не того, на что она указывает.
+        if entry.file_type().map_err(at(&path))?.is_dir() {
+            delete_tree(&path, cancel)?;
+        } else {
+            fs::remove_file(&path).map_err(at(&path))?;
+        }
+    }
+    fs::remove_dir(dir).map_err(at(dir))
+}
+
+fn delete(path: &Path, recursive: bool, cancel: &CancelFlag) -> Result<Done, Fail> {
     need_name(path)?;
     let t = fs::symlink_metadata(path).map_err(at(path))?.file_type();
     #[cfg(windows)]
@@ -366,6 +386,8 @@ fn delete(path: &Path, recursive: bool) -> Result<Done, Fail> {
         fs::remove_dir(path)
     } else if !t.is_dir() {
         fs::remove_file(path)
+    } else if recursive && cfg!(target_os = "android") {
+        return delete_tree(path, cancel).map(|()| Done::code(0));
     } else if recursive {
         fs::remove_dir_all(path)
     } else {
@@ -378,6 +400,22 @@ fn delete(path: &Path, recursive: bool) -> Result<Done, Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_is_deleted_without_following_links() {
+        let root = std::env::temp_dir().join(format!("homectl-tree-{}", std::process::id()));
+        let (dir, other) = (root.join("dir"), root.join("other"));
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        for f in [dir.join("1"), dir.join("a/b/2"), other.join("keep")] {
+            fs::write(f, "x").unwrap();
+        }
+        std::os::unix::fs::symlink(&other, dir.join("a/link")).unwrap();
+        delete_tree(&dir, &CancelFlag::default()).unwrap();
+        assert!(!dir.exists() && other.join("keep").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn artifact_names_are_safe() {

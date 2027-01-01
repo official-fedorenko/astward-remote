@@ -1694,7 +1694,8 @@ function termTab(ctx) {
 
 // ---------- Файлы ----------
 
-function paths(win) {
+/** `top`: выше этого каталога не подняться. */
+function paths(win, top = '/') {
   const sep = win ? '\\' : '/';
   const norm = (p) => {
     p = p.trim();
@@ -1705,7 +1706,7 @@ function paths(win) {
   };
   const join = (dir, name) => (dir.endsWith(sep) ? dir + name : dir + sep + name);
   const up = (p) => {
-    if (win ? /^[a-z]:\\$/i.test(p) || /^\\\\[^\\]+\\[^\\]+$/.test(p) : p === '/') return null;
+    if (win ? /^[a-z]:\\$/i.test(p) || /^\\\\[^\\]+\\[^\\]+$/.test(p) : p === top || p === '/') return null;
     const i = p.lastIndexOf(sep);
     if (i < 0) return null;
     return norm(p.slice(0, i) || sep) + (win && /^[a-z]:$/i.test(p.slice(0, i)) && !norm(p.slice(0, i)).endsWith(sep) ? sep : '');
@@ -1724,11 +1725,13 @@ function badName(name, win) {
 function filesTab(ctx) {
   return needs(ctx, 'files', ({ id, m, signal }) => {
     const win = isWin(m);
-    const P = paths(win);
+    // Дальше общей памяти приложение на телефоне не пускает.
+    const top = isPhone(m) ? '/storage/emulated/0' : '/';
+    const P = paths(win, top);
     const k = keep(id);
     const user = typeof m.meta?.user === 'string' && !/[\\/:]/.test(m.meta.user) ? m.meta.user : '';
     const home = user && (win ? `C:\\Users\\${user}` : user === 'root' ? '/root' : `/home/${user}`);
-    let dir = k.dir ?? store('localStorage', `hc.dir.${id}`) ?? (win ? 'C:\\' : isPhone(m) ? '/storage/emulated/0' : '/');
+    let dir = k.dir ?? store('localStorage', `hc.dir.${id}`) ?? (win ? 'C:\\' : top);
     let entries = [];
     let more = false;
     let limit = 300;
@@ -1866,7 +1869,7 @@ function filesTab(ctx) {
       ondragleave(e) { if (!el.contains(e.relatedTarget)) el.classList.remove('over'); },
       ondrop(e) { e.preventDefault(); el.classList.remove('over'); sendFiles([...e.dataTransfer.files]); } },
     h('form', { class: 'row', onsubmit(e) { e.preventDefault(); open(P.norm(path.value)); } }, upBtn, path, h('button', { type: 'submit' }, 'Перейти')),
-    h('div', { class: 'row' }, home && button('Домашний', () => open(home)), button(win ? 'Диск C:' : 'Корень', () => open(win ? 'C:\\' : '/')), button('Обновить', reload), button('Новый каталог', mkdir),
+    h('div', { class: 'row' }, home && button('Домашний', () => open(home)), button(win ? 'Диск C:' : isPhone(m) ? 'Память телефона' : 'Корень', () => open(win ? 'C:\\' : top)), button('Обновить', reload), button('Новый каталог', mkdir),
       button('Загрузить файлы', () => picker.click(), 'primary'), filter), picker, ups, msg, list, foot);
     drawUps();
     path.value = dir;

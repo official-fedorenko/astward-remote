@@ -856,7 +856,12 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
     Object.assign(two, n);
   }
 
-  const onpointer = (e) => { if (shown) (e.pointerType === 'touch' ? touch : mouse)(e); };
+  const onpointer = (e) => {
+    const finger = e.pointerType === 'touch';
+    // Картинка могла на миг пропасть, пока палец отпускали: забытый палец сделал бы следующий вторым.
+    if (finger && e.type === 'pointerdown' && e.isPrimary) { endOne(); fingers.clear(); two = null; }
+    if (shown || (finger && fingers.has(e.pointerId))) (finger ? touch : mouse)(e);
+  };
   for (const kind of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) stage.addEventListener(kind, onpointer);
   stage.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch' && !buttons) mouse(e); });
   // Иначе средняя кнопка включила бы прокрутку, а боковые увели бы со страницы.

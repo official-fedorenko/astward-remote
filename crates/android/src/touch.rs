@@ -16,6 +16,10 @@ const MAX_TOUCH_MS: u64 = 10_000;
 const MAX_POINTS: usize = 100;
 /// Один щелчок колеса в точках экрана.
 const NOTCH: i32 = 220;
+/// Короче этого Android счёл бы прокрутку касанием и нажал бы на то, что под пальцем.
+const MIN_SWIPE: i32 = 60;
+/// После такой паузы недобранная прокрутка забывается.
+const SCROLL_MS: u64 = 400;
 /// Очередь на случай, когда телефон не успевает: лишнее теряется, а не копится.
 const MAX_QUEUE: usize = 64;
 
@@ -135,6 +139,8 @@ fn strokes(path: &[(Point, u64)]) -> Vec<Stroke> {
 pub struct Hand {
     /// Палец на экране: точки и время в миллисекундах.
     path: Vec<(Point, u64)>,
+    /// Прокрутка, которой ещё мало для смахивания, и время последней.
+    wheel: (i32, i32, u64),
     queue: VecDeque<Op>,
 }
 
@@ -203,11 +209,19 @@ impl Hand {
                 Button::Middle => self.push(Op::Key("home")),
                 _ => self.push(Op::Key("back")),
             },
-            Record::Wheel { dx, dy, x, y } => self.push(Op::Scroll {
-                at: at(x, y),
-                dx: dx.into(),
-                dy: dy.into(),
-            }),
+            Record::Wheel { dx, dy, x, y } => {
+                let (had_x, had_y, last) = self.wheel;
+                let is_fresh = ms.saturating_sub(last) < SCROLL_MS;
+                let add = |had: i32, d: i16| i32::from(d) + if is_fresh { had } else { 0 };
+                let (dx, dy) = (add(had_x, dx), add(had_y, dy));
+                if dx.abs().max(dy.abs()) * NOTCH / 120 < MIN_SWIPE {
+                    self.wheel = (dx, dy, ms);
+                } else {
+                    self.wheel = (0, 0, ms);
+                    let at = at(x, y);
+                    self.push(Op::Scroll { at, dx, dy });
+                }
+            }
             Record::Key {
                 vk: 0x08,
                 down: true,
@@ -224,8 +238,7 @@ impl Hand {
     }
 
     pub fn clear(&mut self) {
-        self.path.clear();
-        self.queue.clear();
+        *self = Self::default();
     }
 
     pub fn next(&mut self) -> Option<Op> {
@@ -318,6 +331,31 @@ mod tests {
             swipe((500, 1000), 0, 120, SCREEN).points,
             [(500, 1000), (500, 780)]
         );
+    }
+
+    #[test]
+    fn short_scroll_is_not_a_tap() {
+        let wheel = |dy| Record::Wheel {
+            dx: 0,
+            dy,
+            x: 32768,
+            y: 32768,
+        };
+        for dy in 1..=30 {
+            let mut h = Hand::default();
+            h.record(wheel(dy), 1000, SCREEN);
+            assert_eq!(h.next(), None, "{dy}");
+            // Остаток после паузы к новой прокрутке не прибавляется.
+            h.record(wheel(dy), 5000, SCREEN);
+            assert_eq!(h.next(), None, "{dy}");
+        }
+        let mut h = Hand::default();
+        for i in 0..20 {
+            h.record(wheel(4), i * 16, SCREEN);
+        }
+        let all: Vec<_> = std::iter::from_fn(|| h.next()).collect();
+        let at = (500, 1000);
+        assert_eq!(all, [Op::Scroll { at, dx: 0, dy: 72 }]);
     }
 
     #[test]

@@ -58,6 +58,8 @@ final class Tricks {
         switch (what) {
             case "more":
                 return more(c);
+            case "files":
+                return new JSONObject().put("allowed", hasFiles(c));
             case "apps":
                 return apps(c);
             case "open":
@@ -237,29 +239,37 @@ final class Tricks {
                 .setAutoCancel(true);
     }
 
-    private static void ring(Context c, int seconds) throws Refusal, IOException {
+    /** Мелодию могли не выбрать или удалить, поэтому пробуются все по очереди. */
+    private static MediaPlayer player(Context c) throws Refusal {
+        int[] kinds = {
+            RingtoneManager.TYPE_ALARM,
+            RingtoneManager.TYPE_RINGTONE,
+            RingtoneManager.TYPE_NOTIFICATION
+        };
+        for (int kind : kinds) {
+            MediaPlayer p = new MediaPlayer();
+            try {
+                p.setAudioAttributes(
+                        new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ALARM)
+                                .build());
+                p.setDataSource(c, RingtoneManager.getDefaultUri(kind));
+                p.setLooping(true);
+                p.prepare();
+                p.start();
+                return p;
+            } catch (IOException | RuntimeException e) {
+                p.release();
+            }
+        }
+        throw new Refusal("not_found", "На телефоне не играет ни одна мелодия");
+    }
+
+    private static void ring(Context c, int seconds) throws Refusal {
         quiet();
-        Uri sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
-        if (sound == null) {
-            sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-        }
-        if (sound == null) {
-            throw new Refusal("not_found", "На телефоне нет ни одной мелодии");
-        }
+        MediaPlayer p = player(c);
         AudioManager audio = c.getSystemService(AudioManager.class);
         int before = audio.getStreamVolume(AudioManager.STREAM_ALARM);
-        MediaPlayer p = new MediaPlayer();
-        try {
-            p.setAudioAttributes(
-                    new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build());
-            p.setDataSource(c, sound);
-            p.setLooping(true);
-            p.prepare();
-            p.start();
-        } catch (IOException | RuntimeException e) {
-            p.release();
-            throw e;
-        }
         ringing = p;
         ringContext = c;
         volumeBefore = before;

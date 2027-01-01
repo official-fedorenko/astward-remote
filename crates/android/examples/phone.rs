@@ -10,7 +10,7 @@ const SIZE: [u32; 2] = [540, 1200];
 fn described(template: &str) -> Described {
     let mut m: Value = serde_json::from_str(template).unwrap();
     m["version"] = "0.3.0".into();
-    m["target"] = "aarch64-linux-android".into();
+    m["target"] = homectl_manifest::host_target().into();
     m["size"] = 1.into();
     m["sha256"] = "0".repeat(64).into();
     Described {
