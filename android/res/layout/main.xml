@@ -164,6 +164,46 @@
         </LinearLayout>
 
         <LinearLayout
+            android:id="@+id/allow"
+            style="@style/Card"
+            android:visibility="gone">
+
+            <TextView
+                style="@style/Heading"
+                android:text="@string/allow_title" />
+
+            <TextView
+                style="@style/Body"
+                android:text="@string/allow_help" />
+
+            <Button
+                android:id="@+id/allow_files"
+                style="@style/Second" />
+
+            <Button
+                android:id="@+id/allow_screen"
+                style="@style/Second" />
+
+            <Button
+                android:id="@+id/allow_notices"
+                style="@style/Second" />
+
+            <Button
+                android:id="@+id/allow_place"
+                style="@style/Second" />
+
+            <TextView
+                android:id="@+id/allow_restricted"
+                style="@style/Body"
+                android:text="@string/restricted_help" />
+
+            <Button
+                android:id="@+id/allow_info"
+                style="@style/Second"
+                android:text="@string/allow_info" />
+        </LinearLayout>
+
+        <LinearLayout
             android:id="@+id/report"
             style="@style/Card"
             android:visibility="gone">

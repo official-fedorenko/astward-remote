@@ -76,7 +76,8 @@ pub fn write(
         return Err(Fail::bad_args("sha256 не совпал, файл не записан"));
     }
     check_free(path, overwrite)?;
-    #[cfg(unix)]
+    // В общей памяти Android прав у файлов нет, а маска там общая со всем приложением.
+    #[cfg(all(unix, not(target_os = "android")))]
     inherit_access(&file, path)?;
     file.sync_all().map_err(at(&part))?;
     // Блокировка держится до конца переименования: второй писатель не вклинится.
@@ -103,7 +104,7 @@ fn part_path(path: &Path) -> PathBuf {
 }
 
 /// Владелец и права как у заменяемого файла, у нового обычные. До этого файл закрыт для других.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn inherit_access(file: &File, path: &Path) -> Result<(), Fail> {
     use std::os::unix::fs::{fchown, MetadataExt};
     let mode = match fs::metadata(path) {

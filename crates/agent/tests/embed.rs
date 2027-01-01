@@ -8,6 +8,7 @@ use homectl_agent::{
     runner::{Agent, Nudge, Stopper},
     state::Data,
 };
+use homectl_module_sdk::{Done, Inputs, Out, Task};
 use homectl_proto::{
     msg::{ModuleName, RunAsWire},
     Control,
@@ -29,7 +30,7 @@ struct Phone {
 impl Phone {
     fn start(dir: &TempDir, tune: impl FnOnce(&mut Agent)) -> Self {
         let text = manifest("phone", "0.1.0", b"lib", &["status"]);
-        let run = |_: &str, args: &Value| Ok(json!({"echo": args}));
+        let run = |t: Task, _: Inputs, _: &Out| Ok(Done::result(json!({"echo": t.args})));
         let module = Builtin::new("phone", &text, None, Arc::new(run)).unwrap();
         let host = Host {
             hostname: "Телефон".into(),

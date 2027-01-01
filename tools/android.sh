@@ -48,17 +48,22 @@ code=$((BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3]))
 
 # Только cdylib: вместе с rlib cargo не сжимает библиотеку целиком (LTO).
 cargo rustc -q --release -p homectl-android --lib --crate-type cdylib --target $TARGET
-work="$base/work"; rm -rf "$work"; mkdir -p "$work"/{lib/arm64-v8a,assets/phone,gen,classes,dex}
+work="$base/work"; rm -rf "$work"; mkdir -p "$work"/{lib/arm64-v8a,assets,gen,classes,dex}
 so="$work/lib/arm64-v8a/libhomectl_android.so"
 cp "$CARGO_TARGET_DIR/$TARGET/release/libhomectl_android.so" "$so"
 "$bin/llvm-readelf" -lW "$so" | awk -v page="$(printf '0x%x' $PAGE)" '
   $1 == "LOAD" { n++; if ($NF != page) bad = 1 } END { exit bad || !n }' ||
   fail "библиотека не годится для страниц памяти 16 КБ"
 
-# Манифест модуля phone: хеш от той самой библиотеки, что в APK. Подписи у пробной сборки нет.
-{ printf '{"version":"%s","target":"%s","size":%s,"sha256":"%s",' \
+# Манифесты встроенных модулей: хеш от той самой библиотеки, что в APK. Подписи у пробной сборки нет.
+# `files` тот же, что у компьютеров.
+for m in phone screen files; do
+  from=crates/android/manifests/$m.json; [ $m = files ] && from=modules/files/manifest.template.json
+  mkdir "$work/assets/$m"
+  { printf '{"version":"%s","target":"%s","size":%s,"sha256":"%s",' \
     "$version" "$TARGET" "$(stat -c %s "$so")" "$(sha256sum "$so" | cut -d' ' -f1)"
-  tr -d '\r' < crates/android/manifest.template.json | sed '1s/^{//'; } > "$work/assets/phone/manifest.json"
+    tr -d '\r' < "$from" | sed '1s/^{//'; } > "$work/assets/$m/manifest.json"
+done
 
 "$tools/aapt2" compile --dir android/res -o "$work/res.zip"
 "$tools/aapt2" link -o "$work/app.apk" -I "$jar" --manifest android/AndroidManifest.xml --java "$work/gen" \

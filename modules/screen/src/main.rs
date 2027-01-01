@@ -33,11 +33,12 @@ mod keys;
 mod live;
 mod steps;
 mod tiles;
-mod types;
 mod video;
-mod wire;
 
 use homectl_module_sdk::{run, Done, Fail, Inputs, Out, Task};
+// Остальные файлы берут их как `crate::types` и `crate::wire`.
+#[allow(unused_imports)]
+use screen::{types, wire};
 
 fn main() {
     #[cfg(windows)]

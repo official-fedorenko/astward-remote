@@ -378,6 +378,7 @@ const machine = (id) => S.machines?.find((m) => m.id === id);
 const machineName = (id) => clean(machine(id)?.name ?? `машина ${id}`);
 const moduleOf = (m, name) => arr(m?.modules).find((x) => isObj(x) && x.name === name);
 const isWin = (m) => m?.os === 'windows';
+const isPhone = (m) => m?.os === 'android';
 const osName = (m) => ({ windows: 'Windows', linux: 'Linux', macos: 'macOS', android: 'Android' }[m.os] ?? clean(m.os));
 
 /** Описание ровно того файла, что стоит на машине: у другой версии действия могут значить иное. */
@@ -1441,16 +1442,18 @@ function groupView({ signal, params: [group] }) {
 // ---------- Экран машины ----------
 
 const TABS = [['cmd', 'Команда'], ['term', 'Терминал'], ['files', 'Файлы'], ['ps', 'Процессы'], ['screen', 'Экран'], ['shot', 'Снимок'], ['mods', 'Модули'], ['act', 'Действия'], ['info', 'Сведения']];
-const tabViews = { cmd: cmdTab, term: termTab, files: filesTab, ps: psTab, screen: screenTab, shot: shotTab, mods: modsTab, act: actTab, info: infoTab };
+// У телефона команд, процессов и установки модулей нет.
+const PHONE_TABS = [['phone', 'Телефон'], ['files', 'Файлы'], ['screen', 'Экран'], ['act', 'Действия'], ['info', 'Сведения']];
+const tabViews = { phone: phoneTab, cmd: cmdTab, term: termTab, files: filesTab, ps: psTab, screen: screenTab, shot: shotTab, mods: modsTab, act: actTab, info: infoTab };
 
 function machineView(ctx) {
   const id = Number(ctx.params[0]);
-  const tab = tabViews[ctx.params[1]] ? ctx.params[1] : 'cmd';
+  let tab = '';
   const { signal } = ctx;
   const head = h('div', { class: 'mhead' });
   const alert = h('div');
   const body = h('div', { class: 'tab' });
-  const nav = h('nav', { class: 'tabs', 'aria-label': 'Разделы машины' }, TABS.map(([k, t]) => h('a', { href: `#/m/${id}/${k}`, 'aria-current': k === tab ? 'page' : null }, t)));
+  const nav = h('nav', { class: 'tabs', 'aria-label': 'Разделы машины' });
   let shown = false;
   let last = '';
   const title = h('h1', { tabindex: -1 });
@@ -1465,17 +1468,21 @@ function machineView(ctx) {
     if (mark !== last) {
       last = mark;
       fill(head, status(m), h('span', { class: 'muted' }, bdi(m.hostname), ', ', osName(m)));
-      fill(alert, m.needs_update ? note('Версия агента на этой машине не подходит серверу. Пока он не обновится, команды до неё не дойдут. ', button('Обновить агента', () => updateAgent(m)))
+      fill(alert, isPhone(m) ? m.needs_update ? note('Приложение на телефоне слишком старое для этого сервера. Скачайте новое по ссылке из раздела ', h('a', { href: '#/install' }, '«Установщик»'), ' и поставьте поверх прежнего.') : !m.online && note('Телефон не в сети. Проверьте на нём интернет и откройте приложение Astward Remote.')
+        : m.needs_update ? note('Версия агента на этой машине не подходит серверу. Пока он не обновится, команды до неё не дойдут. ', button('Обновить агента', () => updateAgent(m)))
         : !m.online && note('Машина не в сети. ', button('Разбудить', () => wakeUp(m, signal))));
     }
     if (!shown) {
       shown = true;
+      const tabs = isPhone(m) ? PHONE_TABS : TABS;
+      tab = tabs.some(([k]) => k === ctx.params[1]) ? ctx.params[1] : tabs[0][0];
+      fill(nav, tabs.map(([k, t]) => h('a', { href: `#/m/${id}/${k}`, 'aria-current': k === tab ? 'page' : null }, t)));
+      requestAnimationFrame(() => nav.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'center' }));
       fill(body, tabViews[tab]({ ...ctx, id, m }));
     }
   };
   on('machines', draw, signal);
   draw();
-  requestAnimationFrame(() => nav.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'center' }));
   return { title: () => machineName(id), el: [h('div', { class: 'bar tight' }, h('a', { class: 'back', href: '#/machines' }, 'Машины'), title, head), alert, nav, body] };
 }
 
@@ -1721,7 +1728,7 @@ function filesTab(ctx) {
     const k = keep(id);
     const user = typeof m.meta?.user === 'string' && !/[\\/:]/.test(m.meta.user) ? m.meta.user : '';
     const home = user && (win ? `C:\\Users\\${user}` : user === 'root' ? '/root' : `/home/${user}`);
-    let dir = k.dir ?? store('localStorage', `hc.dir.${id}`) ?? (win ? 'C:\\' : '/');
+    let dir = k.dir ?? store('localStorage', `hc.dir.${id}`) ?? (win ? 'C:\\' : isPhone(m) ? '/storage/emulated/0' : '/');
     let entries = [];
     let more = false;
     let limit = 300;
@@ -1928,10 +1935,105 @@ function psTab(ctx) {
   });
 }
 
+// ---------- Телефон ----------
+
+/** Что включают на самом телефоне, в приложении, под теми же названиями. */
+const ALLOWED = { files: 'Файлы', screen: 'Экран и нажатия', notifications: 'Уведомления', location: 'Место на карте' };
+const NETWORKS = { wifi: 'Wi-Fi', cell: 'мобильная', ethernet: 'кабель', none: 'нет' };
+
+function phoneTab(ctx) {
+  return needs(ctx, 'phone', ({ id, signal }) => {
+    const act = async (action, args = {}, done = '') => {
+      const t = await run(id, 'phone', action, args, { signal });
+      if (done) toast(done);
+      return t.result ?? {};
+    };
+    const has = (action) => arr(manifestOf(moduleOf(machine(id), 'phone') ?? {}, id)?.actions).some((a) => a.name === action);
+    const facts = h('dl', { class: 'facts' });
+    const missing = h('div');
+    const msg = h('div', { role: 'status' });
+    const load = async () => {
+      let r;
+      try { r = await act('status'); fill(msg); } catch (e) {
+        if (e.name !== 'AbortError') fill(msg, h('p', { class: 'error' }, explain(e)));
+        return;
+      }
+      const row = (k, v) => v && [h('dt', null, k), h('dd', null, v)];
+      fill(facts, row('Заряд', Number.isFinite(r.battery) && `${r.battery} %${r.charging ? ', заряжается' : ''}${Number.isFinite(r.temperature) ? `, ${r.temperature} °C` : ''}`),
+        row('Сеть', r.network && (Object.hasOwn(NETWORKS, r.network) ? NETWORKS[r.network] : clean(r.network))),
+        row('Экран', typeof r.screen_on === 'boolean' && `${r.screen_on ? 'включён' : 'погашен'}${r.locked ? ', заблокирован' : ''}`),
+        row('Память', r.storage_total > 0 && `свободно ${bytes(r.storage_free)} из ${bytes(r.storage_total)}`),
+        row('Модель', r.model && clean(r.model)), row('Android', r.android && clean(r.android)));
+      const off = isObj(r.allowed) ? Object.keys(ALLOWED).filter((k) => r.allowed[k] === false).map((k) => `«${ALLOWED[k]}»`) : [];
+      fill(missing, off.length > 0 && note(`На телефоне не включено: ${off.join(', ')}. Откройте на нём Astward Remote, там карточка «Что можно из панели».`));
+    };
+    load();
+    const top = [h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Состояние'), button('Обновить', load)), msg, facts, missing];
+    if (!has('ring')) return [top, note('Управлять этим телефоном пока нельзя: на нём старое приложение. Скачайте новое по ссылке из раздела ', h('a', { href: '#/install' }, '«Установщик»'), ' и поставьте поверх, подключать заново не нужно.')];
+
+    const place = h('div', { role: 'status' });
+    const locate = async () => {
+      fill(place, h('p', { class: 'muted' }, 'Ищем, это до полуминуты…'));
+      try {
+        const r = await act('locate');
+        const [lat, lon] = [Number(r.latitude), Number(r.longitude)];
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new Error('Телефон не сообщил место.');
+        const near = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+        fill(place, h('p', null, h('a', { href: `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=17/${lat}/${lon}`, target: '_blank', rel: 'noopener noreferrer' }, `Открыть на карте: ${near}`),
+          h('span', { class: 'muted' }, `, точность ${Number(r.accuracy_m)} м${r.age_s > 120 ? `, было ${span(r.age_s)} назад` : ''}`)));
+      } catch (e) { fill(place); throw e; }
+    };
+
+    const text = h('textarea', { rows: 2, maxlength: 4000, autocomplete: 'off' });
+    const written = () => { if (!text.value.trim()) { text.focus(); throw new Error('Напишите текст.'); } return text.value; };
+    const link = () => { const url = written().trim(); return act('link', { url: /^https?:/i.test(url) ? url : `https://${url}` }, 'Открыто на телефоне'); };
+
+    const stream = select([['media', 'Музыка и видео'], ['ring', 'Звонок'], ['notification', 'Уведомления'], ['alarm', 'Будильник']], 'media');
+    const level = select([0, 10, 25, 50, 75, 100].map((n) => [n, `${n} %`]), 50);
+
+    const apps = h('div', { class: 'stack' });
+    const showApps = async () => {
+      const r = await act('apps');
+      const all = arr(r.apps).filter((a) => isObj(a) && typeof a.package === 'string');
+      const list = h('ul', { class: 'list' });
+      const find = h('input', { type: 'search', placeholder: 'Найти программу', 'aria-label': 'Найти программу', oninput: () => draw() });
+      const draw = () => {
+        const q = find.value.trim().toLowerCase();
+        const found = all.filter((a) => `${a.name}\n${a.package}`.toLowerCase().includes(q));
+        fill(list, found.length ? found.map((a) => h('li', null, h('div', { class: 'row' }, h('span', { class: 'grow' }, bdi(a.name)), button('Открыть', () => act('open', { package: a.package }, 'Открыто на телефоне')))))
+          : h('li', null, h('p', { class: 'muted' }, 'Ничего не найдено.')));
+      };
+      draw();
+      fill(apps, find, r.cut && h('p', { class: 'muted' }, 'Показаны не все: программ слишком много.'), list);
+    };
+
+    const notices = h('ul', { class: 'list' });
+    const showNotices = async () => {
+      const r = await act('notifications');
+      const all = arr(r.notifications).filter(isObj);
+      fill(notices, all.length ? all.map((n) => {
+        const li = h('li', null, h('div', { class: 'row' }, h('strong', { class: 'grow' }, bdi(n.app)), h('span', { class: 'muted' }, timeEl(n.at)),
+          n.clearable && button('Убрать', async () => { await act('dismiss', { key: n.key }); li.remove(); }, 'quiet')),
+        n.title && h('p', { class: 'wrap' }, bdi(n.title)), n.text && h('p', { class: 'muted wrap' }, bdi(n.text)));
+        return li;
+      }) : h('li', null, h('p', { class: 'muted' }, 'Уведомлений нет.')), r.cut && h('li', null, h('p', { class: 'muted' }, 'Показаны не все.')));
+    };
+
+    return [top,
+      h('h2', null, 'Найти'), h('div', { class: 'row' }, button('Позвонить громко', () => act('ring', {}, 'Телефон звонит 30 секунд'), 'primary'), button('Замолчать', () => act('quiet', {}, 'Звонок прекращён')), button('Где телефон', locate)), place,
+      h('h2', null, 'Быстрые кнопки'), h('div', { class: 'row' }, button('Фонарик вкл.', () => act('torch', { on: true })), button('Фонарик выкл.', () => act('torch', { on: false })),
+        button('Предыдущая', () => act('media', { key: 'previous' })), button('Играть или пауза', () => act('media', { key: 'toggle' })), button('Следующая', () => act('media', { key: 'next' }))),
+      h('div', { class: 'row low' }, field('Громкость', stream), field('Уровень', level), button('Поставить', () => act('volume', { stream: stream.value, percent: Number(level.value) }, 'Громкость изменена'))),
+      h('h2', null, 'Отправить на телефон'), field('Текст или ссылка', text), h('div', { class: 'row' }, button('Показать сообщением', () => act('message', { text: written() }, 'Сообщение на телефоне')), button('В буфер обмена', () => act('clipboard', { text: written() }, 'Можно вставлять на телефоне')), button('Открыть ссылку', link)),
+      h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Уведомления'), button('Прочитать', showNotices)), notices,
+      h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Программы'), button('Показать', showApps)), apps];
+  });
+}
+
 // ---------- Экран ----------
 
 function screenTab(ctx) {
-  if (!isWin(ctx.m)) return note('Смотреть экран и управлять им можно только у машин с Windows.');
+  if (!isWin(ctx.m) && !isPhone(ctx.m)) return note('Смотреть экран и управлять им можно у машин с Windows и у телефонов.');
   return needs(ctx, 'screen', ({ id, signal }) => {
     const el = h('div', { class: 'stack' }, h('p', { class: 'muted' }, 'Загрузка…'));
     const load = async () => {
@@ -1941,7 +2043,7 @@ function screenTab(ctx) {
         return void fill(el, note('Не удалось загрузить управление экраном. ', button('Обновить страницу', () => location.reload())));
       }
       if (signal.aborted) return;
-      const m = { id, name: machineName(id), online: machine(id)?.online === true };
+      const m = { id, name: machineName(id), online: machine(id)?.online === true, phone: isPhone(ctx.m) };
       fill(el, mod.screenView({ machine: m, api, create, wsUrl, h, button, toast, explain, reason: (t) => new TaskFailed(t).message, signal }).el);
     };
     load();
@@ -2413,6 +2515,20 @@ function stopButton() {
   }, 'danger solid');
 }
 
+/** Кто, куда и с какими правами: одна строка на нейросеть и машину. */
+function accessTable() {
+  const title = Object.fromEntries(MODES);
+  const rows = arr(S.tokens).filter((t) => !isObj(t.connect) || t.connect.state === 'connected').flatMap((t) => arr(t.machines).map((mid) => {
+    const now = modeOf(t, mid);
+    const grant = arr(S.grants).find((g) => g.token === t.id && g.machine === mid && g.expires_at > nowS());
+    const open = now.mode === 'full' || grant;
+    return h('tr', null, h('td', null, bdi(t.name)), h('td', null, machineName(mid)),
+      h('td', null, open ? h('span', { class: 'badge bad' }, now.mode === 'full' ? 'полный, без вопросов' : 'всё разрешено') : title[now.mode] ?? clean(now.mode)),
+      h('td', null, now.mode === 'full' ? now.expires_at ? when(now.expires_at) : 'бессрочно' : grant ? when(grant.expires_at) : ''));
+  }));
+  return rows.length > 0 && [h('h2', null, 'Кто что может'), h('table', { class: 'access' }, h('thead', null, h('tr', null, ['Нейросеть', 'Машина', 'Доступ', 'До'].map((t) => h('th', null, t)))), h('tbody', null, rows)), h('h2', null, 'Настройка')];
+}
+
 const modeOf = (t, mid) => {
   const x = arr(t.modes).find((r) => isObj(r) && r.machine === mid);
   return x && !(x.expires_at && x.expires_at < nowS()) ? x : { mode: x?.after ?? 'ask' };
@@ -2420,7 +2536,18 @@ const modeOf = (t, mid) => {
 
 function llmView({ signal }) {
   const list = h('ul', { class: 'cards' });
+  const access = h('div', { class: 'stack' });
   let sig = null;
+  let seen = '';
+  const drawAccess = () => {
+    // Раз в полминуты: срок доступа выходит сам, без события.
+    const mark = JSON.stringify([S.tokens, S.grants, arr(S.machines).map((m) => [m.id, m.name]), Math.floor(nowS() / 30)]);
+    if (mark === seen) return;
+    seen = mark;
+    fill(access, accessTable());
+  };
+  const clock = setInterval(drawAccess, 30000);
+  signal.addEventListener('abort', () => clearInterval(clock));
   const draw = () => {
     const wait = stateOf('tokens', 'Доступ для ассистента появится здесь, когда сервер его поддержит.');
     if (wait) { sig = null; return void fill(list, h('li', null, wait)); }
@@ -2454,11 +2581,13 @@ function llmView({ signal }) {
     })));
   on('tokens', draw, signal);
   on('machines', draw, signal);
+  for (const k of ['tokens', 'machines', 'approvals']) on(k, drawAccess, signal);
   if (!S.modules) refresh('modules');
   refresh('tokens');
   draw();
+  drawAccess();
   return { title: 'Ассистент', el: [h('div', { class: 'bar' }, h('h1', { tabindex: -1 }, 'Ассистент'), stopButton(), button('Подключить нейросеть', connectAssistant, 'primary'), button('Новый токен', addToken)),
-    list, h('details', null, h('summary', null, 'Что значат режимы'), h('dl', { class: 'facts' }, [
+    access, list, h('details', null, h('summary', null, 'Что значат режимы'), h('dl', { class: 'facts' }, [
       ['Выключен', 'ассистент не может ничего'], ['Только безопасное', 'опасные действия отклоняются'], ['Спрашивать', 'опасные действия ждут вашего подтверждения'],
       ['Сценарии', 'сохранённые вами сценарии выполняются, остальное спрашивает'], ['Полный доступ', 'всё выполняется без вопросов']].map(([k, v]) => [h('dt', null, k), h('dd', null, v)])))] };
 }
@@ -3163,14 +3292,12 @@ function drawChrome() {
 
 let bannerMark = '';
 function drawBanner() {
-  const full = arr(S.tokens).filter((t) => t.connect?.state !== 'failed').flatMap((t) => arr(t.modes).filter((x) => isObj(x) && x.mode === 'full' && !(x.expires_at && x.expires_at < nowS())).map((x) => [t, x]));
   const grants = arr(S.grants).filter((g) => g.expires_at > nowS());
-  const mark = JSON.stringify([link.state, link.live, full.map(([t, x]) => [t.id, x]), grants, [...full.map(([, x]) => x), ...grants].map((x) => machineName(x.machine)), grants.map((g) => tokenName(g.token))]);
+  const mark = JSON.stringify([link.state, link.live, grants, grants.map((x) => machineName(x.machine)), grants.map((g) => tokenName(g.token))]);
   if (mark === bannerMark) return;
   bannerMark = mark;
   fill(banner,
     link.state === 'down' && h('div', { class: 'banner bad', role: 'alert' }, h('span', { class: 'grow' }, 'Нет связи с сервером. На экране последние полученные данные, подключаемся снова.'), button('Повторить сейчас', () => { link.retry(); refresh('machines'); })),
-    full.length > 0 && h('div', { class: 'banner bad' }, h('span', { class: 'grow' }, 'Полный доступ без вопросов: ', full.map(([t, x], i) => [i > 0 && '; ', bdi(t.name), ' на ', machineName(x.machine), x.expires_at ? ` до ${when(x.expires_at)}` : ' бессрочно'])), stopButton()),
     grants.map((g) => h('div', { class: 'banner warn' }, h('span', { class: 'grow' }, 'Разрешено всё до ', fmtTime.format(new Date(g.expires_at * 1000)), ': ', bdi(tokenName(g.token)), ' на ', bdi(machineName(g.machine))),
       button('Отозвать', async () => { await api('DELETE', `/approvals/grants/${g.token}/${g.machine}`); await refresh('approvals'); toast('Разрешение отозвано'); }))));
 }

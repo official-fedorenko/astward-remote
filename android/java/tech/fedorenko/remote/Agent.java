@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Build;
+import android.os.Environment;
 import android.provider.Settings;
 import android.util.Log;
 import java.io.ByteArrayOutputStream;
@@ -77,8 +78,15 @@ final class Agent {
             o.put("name", phoneName(c));
             o.put("android", Build.VERSION.RELEASE);
             o.put("app", version(c));
-            o.put("manifest", asset(c, "phone/manifest.json"));
-            o.put("signature", asset(c, "phone/manifest.sig"));
+            o.put("storage", Environment.getExternalStorageDirectory().getAbsolutePath());
+            JSONObject modules = new JSONObject();
+            for (String name : new String[] {"phone", "files", "screen"}) {
+                JSONObject m = new JSONObject();
+                m.put("manifest", asset(c, name + "/manifest.json"));
+                m.put("signature", asset(c, name + "/manifest.sig"));
+                modules.put(name, m);
+            }
+            o.put("modules", modules);
         } catch (JSONException e) {
             Log.w(TAG, "сведения о телефоне", e);
         }

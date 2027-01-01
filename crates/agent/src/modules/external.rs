@@ -9,10 +9,15 @@ use super::{
     tree::Tree,
     user::User,
 };
-use crate::{log, net::Notifier};
+use crate::{
+    embed::{Builtin, Run},
+    log,
+    net::Notifier,
+};
+use homectl_manifest::Manifest;
 use homectl_module_sdk::{
     line::{data_line, decode_data, read_line},
-    API, MAX_LINE, MAX_RESULT,
+    serve, Out, API, MAX_LINE, MAX_RESULT,
 };
 use homectl_proto::{
     frame::MAX_CHUNK, Module, ModuleEvent, RunAs, Task, TaskError, TaskHandle, INITIAL_WINDOW,
@@ -21,7 +26,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
-    fs::File,
     io::{self, BufRead, BufReader, Read, Write},
     sync::{
         mpsc::{channel, sync_channel, RecvTimeoutError, SyncSender},
@@ -120,6 +124,16 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(id: u64, out: SyncSender<ModuleEvent>, notifier: Arc<Notifier>) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            out,
+            notifier,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -296,32 +310,8 @@ impl Module for External {
         task: Task,
         out: SyncSender<ModuleEvent>,
     ) -> Result<Box<dyn TaskHandle>, TaskError> {
-        if self.installed.manifest.action(&task.action).is_none() {
-            let action = log::clean(&task.action, 64);
-            return Err(fail("unknown_action", action));
-        }
-        let run_as = match task.run_as {
-            RunAs::User => "user",
-            RunAs::System if crate::sysinfo::privileged() => "system",
-            RunAs::System => return Err(fail("no_privilege", "агент запущен без прав")),
-        };
-        let args: Value = serde_json::from_str(&task.args_json)
-            .map_err(|_| fail("bad_args", "args не разобраны"))?;
-        let start = serde_json::to_vec(&json!({
-            "t": "start", "api": API, "id": task.id, "action": task.action, "args": args,
-            "run_as": run_as, "timeout_ms": task.timeout.map(|t| t.as_millis() as u64),
-        }))
-        .map_err(|e| fail("internal", e.to_string()))?;
-        if start.len() > MAX_LINE {
-            return Err(fail("bad_args", "args больше 64 КиБ"));
-        }
-        let shared = Arc::new(Shared {
-            id: task.id,
-            out,
-            notifier: self.notifier.clone(),
-            state: Mutex::default(),
-            changed: Condvar::new(),
-        });
+        let start = first_line(&self.installed.manifest, &task)?;
+        let shared = Shared::new(task.id, out, self.notifier.clone());
         // Свои повышенные права под видом `user` не выдаются: такая задача могла пройти
         // без подтверждения.
         let switch = matches!(task.run_as, RunAs::User) && crate::sysinfo::privileged();
@@ -340,6 +330,68 @@ impl Module for External {
         .map_err(|e| fail("internal", e.to_string()))?;
         Ok(Box::new(Handle(shared, self.ending.clone())))
     }
+}
+
+/// Модуль внутри этой же программы: тот же протокол, но вместо процесса поток.
+pub fn start_builtin(
+    b: &Builtin,
+    task: Task,
+    out: SyncSender<ModuleEvent>,
+    notifier: Arc<Notifier>,
+    ending: Arc<Ending>,
+) -> Result<Box<dyn TaskHandle>, TaskError> {
+    let start = first_line(&b.manifest, &task)?;
+    let shared = Shared::new(task.id, out, notifier);
+    let (worker, run) = (shared.clone(), b.run.clone());
+    spawn("module", move || {
+        let result = converse(&worker, start, run);
+        worker.close();
+        let id = worker.id;
+        worker.emit(ModuleEvent::Done { id, result });
+    })
+    .map_err(|e| fail("internal", e.to_string()))?;
+    Ok(Box::new(Handle(shared, ending)))
+}
+
+fn converse(shared: &Arc<Shared>, start: Vec<u8>, run: Arc<Run>) -> Outcome {
+    let talk = || -> io::Result<Outcome> {
+        let (input, to_module) = io::pipe()?;
+        let (from_module, output) = io::pipe()?;
+        let writer = shared.clone();
+        spawn("module-in", move || write_input(&writer, to_module, start))?;
+        // Своему коду нужен обычный стек, а не 256 КиБ.
+        let work = std::thread::Builder::new().name("module-run".into());
+        work.spawn(move || {
+            serve(BufReader::new(input), &Out::new(output), |t, i, o| {
+                run(t, i, o)
+            });
+        })?;
+        let result = read_output(shared, from_module);
+        Ok(result.unwrap_or_else(|reason| Err(fail("module_crashed", reason))))
+    };
+    talk().unwrap_or_else(|e| Err(fail("internal", e.to_string())))
+}
+
+fn first_line(manifest: &Manifest, task: &Task) -> Result<Vec<u8>, TaskError> {
+    if manifest.action(&task.action).is_none() {
+        return Err(fail("unknown_action", log::clean(&task.action, 64)));
+    }
+    let run_as = match task.run_as {
+        RunAs::User => "user",
+        RunAs::System if crate::sysinfo::privileged() => "system",
+        RunAs::System => return Err(fail("no_privilege", "агент запущен без прав")),
+    };
+    let args: Value =
+        serde_json::from_str(&task.args_json).map_err(|_| fail("bad_args", "args не разобраны"))?;
+    let start = serde_json::to_vec(&json!({
+        "t": "start", "api": API, "id": task.id, "action": task.action, "args": args,
+        "run_as": run_as, "timeout_ms": task.timeout.map(|t| t.as_millis() as u64),
+    }))
+    .map_err(|e| fail("internal", e.to_string()))?;
+    if start.len() > MAX_LINE {
+        return Err(fail("bad_args", "args больше 64 КиБ"));
+    }
+    Ok(start)
 }
 
 type Outcome = Result<(i32, Option<String>), TaskError>;
@@ -438,7 +490,7 @@ enum Line {
 }
 
 /// `Err`: модуль нарушил протокол или вышел без `done`/`fail`.
-fn read_output(shared: &Shared, stdout: Output) -> Result<Outcome, String> {
+fn read_output(shared: &Shared, stdout: impl Read) -> Result<Outcome, String> {
     let mut r = BufReader::with_capacity(MAX_LINE, stdout);
     let mut buf = Vec::new();
     let id = shared.id;
@@ -488,7 +540,7 @@ fn clip(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-fn write_input(shared: &Shared, mut stdin: File, start: Vec<u8>) {
+fn write_input(shared: &Shared, mut stdin: impl Write, start: Vec<u8>) {
     let id = shared.id;
     // Мимо очереди: отмена могла прийти раньше, чем процесс запустился.
     let mut first = Some(Item::Line(start));

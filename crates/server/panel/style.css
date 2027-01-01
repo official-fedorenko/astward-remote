@@ -286,7 +286,8 @@ dialog form { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
   input, select, textarea { font-size: 16px; }
   .line { min-height: 42px; }
 }
-@media (pointer: fine) { .keys { display: none; } }
+@media (pointer: fine) { .keys:not(.phone) { display: none; } .keys.phone button { flex-grow: 0; } }
+.access td { overflow-wrap: anywhere; vertical-align: top; }
 @media (pointer: coarse) and (max-width: 899px) { .fillh > .term { height: max(200px, calc(100dvh - 372px)); } }
 
 @media (min-width: 640px) {

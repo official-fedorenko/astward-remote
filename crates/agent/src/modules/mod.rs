@@ -17,7 +17,7 @@ use crate::{
     state::{Config, Data},
     transfer::Transfers,
 };
-use homectl_proto::{msg::ModuleInfo, Module, ModuleEvent, RunAs, Task, TaskError, TaskHandle};
+use homectl_proto::{msg::ModuleInfo, Module, ModuleEvent, Task, TaskError, TaskHandle};
 use installed::Installed;
 use std::{
     collections::BTreeMap,
@@ -265,7 +265,7 @@ impl Registry {
             return self.core.start(task, out);
         }
         if let Some(b) = self.find_builtin(module) {
-            return start_builtin(b, task, out, s.notifier.clone());
+            return external::start_builtin(b, task, out, s.notifier.clone(), s.ending.clone());
         }
         let found = s.installed().get(module).cloned();
         let Some(m) = found else {
@@ -280,24 +280,4 @@ impl Registry {
     pub fn finish(&self) {
         self.shared.ending.wait();
     }
-}
-
-fn start_builtin(
-    b: &Builtin,
-    task: Task,
-    out: SyncSender<ModuleEvent>,
-    notifier: Arc<Notifier>,
-) -> Result<Box<dyn TaskHandle>, TaskError> {
-    if b.manifest.action(&task.action).is_none() {
-        return Err(fail("unknown_action", log::clean(&task.action, 64)));
-    }
-    if matches!(task.run_as, RunAs::System) && !crate::sysinfo::privileged() {
-        return Err(fail("no_privilege", "агент запущен без прав"));
-    }
-    let args =
-        serde_json::from_str(&task.args_json).map_err(|_| fail("bad_args", "args не разобраны"))?;
-    let run = b.run.clone();
-    core::in_thread("module", task.id, out, notifier, move |_| {
-        run(&task.action, &args)
-    })
 }

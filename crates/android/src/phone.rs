@@ -1,8 +1,13 @@
-//! Агент внутри приложения: запуск, остановка, модуль `phone` и состояние для экрана.
+//! Агент внутри приложения: запуск, остановка, встроенные модули и состояние для экрана.
 
-use crate::report::{summary, Event, Report, Summary, What};
+use crate::{
+    gate::Gate,
+    live::Screen,
+    lock,
+    report::{summary, Event, Report, Summary, What},
+};
 use homectl_agent::{
-    embed::{Builtin, Embedded, Host},
+    embed::{Builtin, Embedded, Host, Run},
     endpoint::{self, Endpoint},
     installer::{enroll_as, Ui},
     log,
@@ -10,18 +15,19 @@ use homectl_agent::{
     state::{write_file, Data, Status, KEY},
     sysinfo::boottime,
 };
-use homectl_proto::{apk, TaskError};
+use homectl_module_sdk::{Done, Fail, Inputs, Out, Task};
+use homectl_proto::apk;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     io,
-    path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
     thread::{Builder, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub const MODULE: &str = "phone";
 /// Агент не смог даже начать работу.
 const FAILED: &str = "failed";
 /// Раз в столько поток отмечается живым и ищет провалы.
@@ -38,10 +44,9 @@ const RETRY: Duration = Duration::from_secs(1);
 const LAST_EVENTS: usize = 50;
 /// Весь `result` задачи не больше 32 КиБ.
 const MAX_EVENTS_JSON: usize = 24 * 1024;
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+/// Сколько ждать ответа телефона.
+const ASK: Duration = Duration::from_secs(15);
+const ASK_MORE: Duration = Duration::from_secs(3);
 
 fn now() -> u64 {
     let d = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -58,7 +63,16 @@ pub struct Info {
     pub android: String,
     /// Версия приложения.
     pub app: String,
-    /// Манифест модуля `phone` из APK, байт в байт.
+    /// Манифесты встроенных модулей из APK по именам.
+    pub modules: BTreeMap<String, Described>,
+    /// Где лежат файлы пользователя: выше модуль `files` не пускает.
+    pub storage: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Described {
+    /// Байт в байт, как подписан.
     pub manifest: String,
     pub signature: String,
 }
@@ -86,9 +100,9 @@ struct Join {
 }
 
 /// Человек видит состояние на экране приложения, вопросов ему не задают.
-struct Screen(Arc<Mutex<Join>>);
+struct Window(Arc<Mutex<Join>>);
 
-impl Ui for Screen {
+impl Ui for Window {
     fn is_window(&self) -> bool {
         true
     }
@@ -119,6 +133,7 @@ struct Told {
 }
 
 struct Shared {
+    gate: Arc<Gate>,
     report: Mutex<Report>,
     link: Mutex<Status>,
     told: Mutex<Told>,
@@ -161,6 +176,7 @@ impl App {
         let dir = files.join("agent");
         Data::open(dir.clone())?;
         let shared = Shared {
+            gate: Arc::default(),
             report: Mutex::new(Report::open(&dir)),
             link: Mutex::default(),
             told: Mutex::default(),
@@ -193,7 +209,7 @@ impl App {
         let stop = Stopper::new()?;
         let (app, mine, stopping) = (self.clone(), join.clone(), stop.clone());
         Builder::new().name("join".into()).spawn(move || {
-            let mut ui = Screen(mine.clone());
+            let mut ui = Window(mine.clone());
             let token = setup.t.as_deref();
             let host = host(&info);
             let machine = enroll_as(Some(&host), stopping, endpoints, token, RETRY, &mut ui);
@@ -258,6 +274,11 @@ impl App {
             return result.and(started);
         }
         result
+    }
+
+    /// Просьбы модулей к телефону.
+    pub fn gate(&self) -> &Arc<Gate> {
+        &self.shared.gate
     }
 
     pub fn dir(&self) -> &Path {
@@ -488,6 +509,28 @@ impl Shared {
         })
     }
 
+    fn phone(&self, info: &Info, task: &Task) -> Result<Value, Fail> {
+        let ask = |limit| {
+            let reply = self.gate.call(&task.action, &task.args, limit);
+            Ok(reply?.value)
+        };
+        match task.action.as_str() {
+            "status" => {
+                let mut all = self.status(info);
+                // Заряд полезен и тогда, когда остальное узнать не вышло.
+                let more = self.gate.call("more", &json!({}), ASK_MORE);
+                if let (Some(all), Ok(more)) = (all.as_object_mut(), more) {
+                    all.extend(more.value.as_object().cloned().unwrap_or_default());
+                }
+                Ok(all)
+            }
+            "report" => Ok(self.report()),
+            // Спутники ищут место дольше всего остального.
+            "locate" => ask(Duration::from_secs(45)),
+            _ => ask(ASK),
+        }
+    }
+
     /// Сводка и последние события, сколько поместится в ответ.
     fn report(&self) -> Value {
         let report = lock(&self.report);
@@ -515,10 +558,14 @@ fn work(
         return Err(io::Error::other("агент уже запущен другим процессом"));
     };
     let mut modules = Vec::new();
-    match module(&info, shared) {
-        Ok(m) => modules.push(m),
-        // Без модуля телефон всё равно виден в панели.
-        Err(e) => log!("модуль {MODULE} пропущен: {e}"),
+    for (name, about) in &info.modules {
+        let module = run(name, &info, shared)
+            .and_then(|r| Builtin::new(name, &about.manifest, Some(&about.signature), r));
+        match module {
+            Ok(m) => modules.push(m),
+            // Без модуля телефон всё равно виден в панели.
+            Err(e) => log!("модуль {name} пропущен: {e}"),
+        }
     }
     let app = Embedded {
         host: host(&info),
@@ -558,18 +605,58 @@ fn host(info: &Info) -> Host {
     }
 }
 
-fn module(info: &Info, shared: &Arc<Shared>) -> io::Result<Builtin> {
-    let (about, shared) = (info.clone(), shared.clone());
-    let run = move |action: &str, _: &Value| match action {
-        "status" => Ok(shared.status(&about)),
-        "report" => Ok(shared.report()),
-        other => Err(TaskError {
-            code: "unknown_action".into(),
-            message: log::clean(other, 64),
+/// Что делает встроенный модуль с этим именем.
+fn run(name: &str, info: &Info, shared: &Arc<Shared>) -> io::Result<Arc<Run>> {
+    let (info, shared) = (info.clone(), shared.clone());
+    Ok(match name {
+        "phone" => Arc::new(move |task: Task, _: Inputs, _: &Out| {
+            shared.phone(&info, &task).map(Done::result)
         }),
-    };
-    let signature = Some(info.signature.as_str());
-    Builtin::new(MODULE, &info.manifest, signature, Arc::new(run))
+        "files" => Arc::new(move |task: Task, inputs: Inputs, out: &Out| {
+            check_paths(Path::new(&info.storage), &task.args)?;
+            files::handle(task, inputs, out).map_err(no_access)
+        }),
+        "screen" => {
+            let screen = Screen::default();
+            Arc::new(move |task: Task, inputs: Inputs, out: &Out| {
+                screen.run(&shared.gate, task, inputs, out)
+            })
+        }
+        _ => return Err(io::Error::other("такого модуля в приложении нет")),
+    })
+}
+
+/// Только общая память: в закрытом каталоге приложения лежит ключ телефона.
+fn check_paths(storage: &Path, args: &Value) -> Result<(), Fail> {
+    for name in ["path", "to"] {
+        let Some(path) = args[name].as_str() else {
+            continue;
+        };
+        let path = Path::new(path);
+        let climbs = path.components().any(|c| c == Component::ParentDir);
+        // Ссылок в общей памяти не бывает, но проверка ничего не стоит.
+        let real = path.ancestors().find_map(|p| p.canonicalize().ok());
+        let home = storage.canonicalize().unwrap_or_else(|_| storage.into());
+        let is_inside = real.is_none_or(|r| r.starts_with(&home) || home.starts_with(&r));
+        let named = !storage.as_os_str().is_empty() && path.starts_with(storage);
+        if climbs || !named || !is_inside {
+            let text = format!(
+                "{name}: доступна только память телефона, {}",
+                storage.display()
+            );
+            return Err(Fail::bad_args(text));
+        }
+    }
+    Ok(())
+}
+
+fn no_access(f: Fail) -> Fail {
+    if f.code != "no_privilege" {
+        return f;
+    }
+    let text = "Телефон не разрешил доступ к файлам: откройте на нём Astward Remote и включите \
+                «Файлы»; папки других программ Android не открывает никому";
+    Fail::new("no_privilege", text)
 }
 
 #[cfg(test)]
@@ -598,5 +685,29 @@ mod tests {
         });
         assert!(h.hostname.starts_with("a b") && h.hostname.chars().count() == 64);
         assert_eq!(h.meta["android"], "15");
+    }
+
+    #[test]
+    fn files_stay_in_the_storage() {
+        let dir = std::env::temp_dir().join(format!("homectl-paths-{}", std::process::id()));
+        let (home, key) = (dir.join("storage"), dir.join("agent.key"));
+        std::fs::create_dir_all(home.join("DCIM")).unwrap();
+        std::fs::write(&key, "ключ").unwrap();
+        let ok = |args: Value| check_paths(&home, &args).is_ok();
+        let text = |p: &Path| p.to_str().unwrap().to_owned();
+        assert!(ok(json!({"path": text(&home)})));
+        assert!(ok(json!({"path": text(&home.join("DCIM/новый/a.jpg"))})));
+        assert!(!ok(json!({"path": text(&key)})));
+        assert!(!ok(json!({"path": text(&home.join("../agent.key"))})));
+        assert!(!ok(json!({"path": text(&home), "to": text(&key)})));
+        assert!(!ok(json!({"path": "/"})));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&dir, home.join("link")).unwrap();
+            assert!(!ok(json!({"path": text(&home.join("link/agent.key"))})));
+        }
+        // Java не сообщила, где память: никуда нельзя.
+        assert!(check_paths(Path::new(""), &json!({"path": text(&home)})).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -12,6 +12,9 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 homectl-agent = { path = "../agent" }
 homectl-proto.workspace = true
+homectl-module-sdk.workspace = true
+files = { path = "../../modules/files" }
+screen = { path = "../../modules/screen" }
 serde.workspace = true
 serde_json.workspace = true
 

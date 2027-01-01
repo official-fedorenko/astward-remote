@@ -1,6 +1,6 @@
 package tech.fedorenko.remote;
 
-/** Мост к crates/android. Вызовы могут ждать секунды: только из потока {@link Agent#run}. */
+/** Мост к crates/android. Вызовы могут ждать секунды: из потока {@link Agent#run}. */
 final class Native {
     static {
         System.loadLibrary("homectl_android");
@@ -24,4 +24,10 @@ final class Native {
     static native void network();
 
     static native byte[] state(byte[] dir);
+
+    /** Просьба к телефону или пусто, если за это время её не было. Зовёт только {@link Hands}. */
+    static native byte[] next(int ms);
+
+    /** Ответ на просьбу; blob бывает null. */
+    static native void reply(long id, byte[] json, byte[] blob);
 }

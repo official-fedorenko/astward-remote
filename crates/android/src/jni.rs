@@ -11,6 +11,7 @@ use std::{
     io,
     path::Path,
     sync::{Arc, Mutex, Once},
+    time::Duration,
 };
 
 /// `JNIEnv *`: указатель на указатель на таблицу функций.
@@ -23,6 +24,8 @@ const GET_BYTE_ARRAY_REGION: usize = 200;
 const SET_BYTE_ARRAY_REGION: usize = 208;
 
 const MAX_INPUT: usize = 256 * 1024;
+/// Снимок экрана.
+const MAX_BLOB: usize = 2 * 1024 * 1024;
 
 static APP: Mutex<Option<Arc<App>>> = Mutex::new(None);
 
@@ -31,6 +34,12 @@ static APP: Mutex<Option<Arc<App>>> = Mutex::new(None);
 /// # Safety
 /// `env` от JVM для этого потока, `array` это `byte[]` или null.
 unsafe fn read(env: Env, array: Object) -> Option<Vec<u8>> {
+    read_up_to(env, array, MAX_INPUT)
+}
+
+/// # Safety
+/// Как у `read`.
+unsafe fn read_up_to(env: Env, array: Object, max: usize) -> Option<Vec<u8>> {
     type Length = unsafe extern "system" fn(Env, Object) -> i32;
     type Region = unsafe extern "system" fn(Env, Object, i32, i32, *mut u8);
     if array.is_null() {
@@ -39,7 +48,7 @@ unsafe fn read(env: Env, array: Object) -> Option<Vec<u8>> {
     let length: Length = std::mem::transmute(*(*env).add(GET_ARRAY_LENGTH));
     let region: Region = std::mem::transmute(*(*env).add(GET_BYTE_ARRAY_REGION));
     let n = length(env, array);
-    let mut bytes = vec![0; usize::try_from(n).ok().filter(|n| *n <= MAX_INPUT)?];
+    let mut bytes = vec![0; usize::try_from(n).ok().filter(|n| *n <= max)?];
     region(env, array, 0, n, bytes.as_mut_ptr());
     Some(bytes)
 }
@@ -173,6 +182,39 @@ unsafe extern "system" fn Java_tech_fedorenko_remote_Native_network(_: Env, _: O
     }
 }
 
+/// Просьба агента к телефону или пусто, если за `ms` её не было.
+#[no_mangle]
+unsafe extern "system" fn Java_tech_fedorenko_remote_Native_next(
+    env: Env,
+    _: Object,
+    ms: i32,
+) -> Object {
+    let limit = Duration::from_millis(ms.max(0) as u64);
+    let text = match current() {
+        Some(a) => a.gate().take(limit),
+        None => {
+            std::thread::sleep(limit.min(Duration::from_millis(500)));
+            None
+        }
+    };
+    write(env, &text.unwrap_or_default())
+}
+
+#[no_mangle]
+unsafe extern "system" fn Java_tech_fedorenko_remote_Native_reply(
+    env: Env,
+    _: Object,
+    id: i64,
+    json: Object,
+    blob: Object,
+) {
+    let json = read(env, json).unwrap_or_default();
+    let blob = read_up_to(env, blob, MAX_BLOB).unwrap_or_default();
+    if let Some(a) = current() {
+        a.gate().put(id as u64, &json, blob);
+    }
+}
+
 #[no_mangle]
 unsafe extern "system" fn Java_tech_fedorenko_remote_Native_state(
     env: Env,
@@ -226,6 +268,8 @@ mod tests {
             assert_eq!(text(write(env, "привет 🙂")), "привет 🙂");
             Java_tech_fedorenko_remote_Native_network(env, null);
             Java_tech_fedorenko_remote_Native_stop(env, null);
+            let next = Java_tech_fedorenko_remote_Native_next;
+            assert_eq!(text(next(env, null, 1)), "");
             let start = Java_tech_fedorenko_remote_Native_start;
             assert!(text(start(env, null, null, null)).contains("каталог"));
             let bad = java(b"\xff{");
@@ -248,6 +292,9 @@ mod tests {
             assert!(!["", "0", "1"].contains(&r.as_str()), "{r}");
             Java_tech_fedorenko_remote_Native_facts(env, null, java(b"[1"));
             Java_tech_fedorenko_remote_Native_facts(env, null, java(br#"{"battery":300}"#));
+            assert_eq!(text(next(env, null, -1)), "");
+            let reply = Java_tech_fedorenko_remote_Native_reply;
+            reply(env, null, -1, java(b"{"), null);
             let state = Java_tech_fedorenko_remote_Native_state;
             let v: serde_json::Value = serde_json::from_str(&text(state(env, null, null))).unwrap();
             assert_eq!(

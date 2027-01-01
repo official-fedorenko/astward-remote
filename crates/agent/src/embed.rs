@@ -5,11 +5,8 @@
 
 use crate::{modules::installed::open_manifest, runner::common_hello, sysinfo};
 use homectl_manifest::{host_target, Manifest};
-use homectl_proto::{
-    msg::{Hello, ModuleInfo},
-    TaskError,
-};
-use serde_json::Value;
+use homectl_module_sdk::{Done, Fail, Inputs, Out, Task};
+use homectl_proto::msg::{Hello, ModuleInfo};
 use std::{collections::BTreeMap, io, sync::Arc};
 
 /// Вместо сведений о машине из `sysinfo`.
@@ -39,8 +36,9 @@ impl Host {
     }
 }
 
-/// Имя действия и аргументы. Работает в своём потоке, результат не больше 32 КиБ.
-pub type Run = dyn Fn(&str, &Value) -> Result<Value, TaskError> + Send + Sync;
+/// То же, что у модуля в отдельной программе (`homectl_module_sdk::run`). Работает в своём
+/// потоке. Убить его нельзя: после отмены он должен закончить сам.
+pub type Run = dyn Fn(Task, Inputs, &Out) -> Result<Done, Fail> + Send + Sync;
 
 /// Модуль, который живёт в самой программе.
 pub struct Builtin {

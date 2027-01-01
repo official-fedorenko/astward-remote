@@ -199,6 +199,7 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
   // Сбои видео считаются на всю страницу: после второго и новые задачи просят только JPEG.
   let failures = 0;
   const known = codecs();
+  const phone = machine.phone === true;
 
   const canvas = h('canvas', { width: 1, height: 1, 'aria-hidden': 'true' });
   const paint = canvas.getContext('2d', { alpha: false });
@@ -753,6 +754,12 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
         const near = last && e.timeStamp - last.time < 400 && Math.hypot(p.x - last.p.x, p.y - last.p.y) < 30;
         const from = near ? last.p : p;
         const mine = (one = { from, now: p, moved: false, ox, oy });
+        if (phone && active() && over(p)) {
+          // Телефон сам отличит касание, долгое и смахивание: ему нужен весь путь пальца.
+          mine.raw = true;
+          point(p);
+          return press(1, true, p);
+        }
         if (active() && over(from) && !dragging) {
           one.hold = setTimeout(() => {
             if (one !== mine || mine.moved) return;
@@ -764,6 +771,8 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
           }, 550);
         }
       } else if (fingers.size === 2) {
+        // Второй палец отменяет начатое касание: это прокрутка или масштаб.
+        if (one?.raw) { waiting = null; send(to.release()); }
         endOne();
         two = { ...pair(), mode: null };
       }
@@ -777,7 +786,10 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
       return;
     }
     fingers.delete(e.pointerId);
-    if (one) {
+    if (one?.raw) {
+      if (e.type === 'pointerup') { if (!waiting) waiting = p; press(1, false, p); } else { waiting = null; send(to.release()); }
+      endOne();
+    } else if (one) {
       const { from, moved, done } = one;
       const tap = e.type === 'pointerup' && !moved && !done && active() && over(from);
       endOne();
@@ -793,6 +805,7 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
 
   function slide(p) {
     if (one.done) return;
+    if (one.raw) { point(p); return later(p); }
     if (!one.moved) {
       if (Math.hypot(p.x - one.from.x, p.y - one.from.y) < 10) return;
       one.moved = true;
@@ -963,7 +976,9 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
   }, { 'aria-pressed': 'false', class: 'wide' });
   const dragBtn = plain('Тащить', () => setDrag(!dragging), { 'aria-pressed': 'false', class: 'wide' });
   function setDrag(on) { dragging = on; dragBtn.setAttribute('aria-pressed', String(on)); draw(); }
-  const keys = h('div', { class: 'keys', hidden: true, role: 'group', 'aria-label': 'Клавиши' }, keyboard, dragBtn,
+  // У телефона свои кнопки; коды разбирает crates/android/src/touch.rs.
+  const keys = phone ? h('div', { class: 'keys phone', hidden: true, role: 'group', 'aria-label': 'Кнопки телефона' }, coarse.matches && keyboard,
+    [[0xa6, 'Назад'], [0xac, 'Домой'], [0x7c, 'Недавние'], [0x7d, 'Шторка'], [0x7e, 'Разбудить'], [0x7f, 'Погасить']].map(([vk, t]) => plain(t, () => tap(vk)))) : h('div', { class: 'keys', hidden: true, role: 'group', 'aria-label': 'Клавиши' }, keyboard, dragBtn,
     toggle(CTRL, 'Ctrl'), toggle(ALT, 'Alt'), toggle(WIN, 'Win'), plain('Esc', () => { tap(0x1b); draw(); }), plain('Tab', () => { tap(0x09); draw(); }));
 
   const modeBtn = button('Управлять', () => start(!control), 'primary');
@@ -1009,6 +1024,8 @@ export function screenView({ machine, api, create, wsUrl, h, button, toast, expl
     const mods = [...sticky.values()].filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => b.textContent);
     hint.textContent = !active() ? ''
       : mods.length ? `${mods.join('+')} ждёт следующую клавишу. Нажмите ещё раз, чтобы нажать только ${mods.at(-1)}.`
+      : phone ? coarse.matches ? 'Касайтесь картинки как самого телефона. Два пальца — прокрутка, развести их — крупнее.'
+        : 'Щелчок — касание, правая кнопка — долгое касание, колесо — прокрутка, с нажатой кнопкой можно тянуть и смахивать. Печатать можно с клавиатуры, когда на телефоне открыто поле. Esc — «Назад».'
       : dragging ? 'Проведите пальцем: предмет под ним потянется следом.'
       : coarse.matches ? 'Касание — щелчок, долгое касание — правая кнопка. Два пальца — прокрутка, развести их — крупнее.'
       : 'Щёлкните по картинке, и клавиатура будет работать на том компьютере. Вернуться к кнопкам: Ctrl+Alt+Home.';

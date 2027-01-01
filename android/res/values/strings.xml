@@ -43,6 +43,29 @@
     <string name="autostart_hint">Включите «Автозапуск» для Astward Remote</string>
     <string name="no_settings">На этом телефоне такого экрана настроек нет</string>
 
+    <string name="allow_title">Что можно из панели</string>
+    <string name="allow_help">Включите то, чем хотите управлять. Каждое можно выключить в любой момент в настройках телефона.</string>
+    <string name="allow_on">✓ %1$s</string>
+    <string name="allow_off">Включить: %1$s</string>
+    <string name="allow_files">Файлы</string>
+    <string name="allow_screen">Экран и нажатия</string>
+    <string name="allow_notices">Уведомления</string>
+    <string name="allow_place">Место на карте</string>
+    <string name="allow_info">Сведения о приложении</string>
+    <string name="restricted_help">Если телефон пишет «Настройка с ограниченным доступом»: нажмите «Сведения о приложении», там три точки справа сверху, «Разрешить ограниченные настройки». Потом включите снова.</string>
+    <string name="restricted_hint">Три точки справа сверху, «Разрешить ограниченные настройки»</string>
+    <string name="touch_hint">Найдите Astward Remote (бывает внутри «Скачанные приложения») и включите</string>
+    <string name="notices_hint">Включите доступ для Astward Remote</string>
+    <string name="place_hint">Откройте «Разрешения», «Местоположение» и выберите «Разрешить всегда»</string>
+    <string name="touch_short">Управление телефоном из вашей панели</string>
+    <string name="touch_about">Позволяет вашей панели показывать экран этого телефона, нажимать и печатать на нём. Работает, только когда вы сами открыли экран в панели; об этом пишет уведомление. Ничего не записывает.</string>
+    <string name="watched">Сейчас экран смотрят из панели</string>
+    <string name="controlled">Сейчас экраном управляют из панели</string>
+    <string name="channel_panel">Сообщения из панели</string>
+    <string name="ring_title">Телефон ищут</string>
+    <string name="ring_text">Нажмите, чтобы замолчал</string>
+    <string name="message_title">Сообщение из панели</string>
+
     <string name="report_title">Отчёт за сутки</string>
     <string name="report_empty">Здесь появится, сколько времени телефон был на связи.</string>
     <string name="report_from">Начиная с %1$s</string>

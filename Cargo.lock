@@ -844,15 +844,18 @@ name = "homectl-android"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "files",
  "futures-util",
  "getrandom 0.3.4",
  "hmac 0.12.1",
  "homectl-agent",
  "homectl-manifest",
+ "homectl-module-sdk",
  "homectl-noise",
  "homectl-proto",
  "homectl-server",
  "rusqlite",
+ "screen",
  "serde",
  "serde_json",
  "sha1",

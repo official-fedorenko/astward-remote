@@ -1,7 +1,0 @@
-{
- "component": "module", "name": "phone", "api": 1, "title": "Телефон",
- "actions": [
-  {"name": "status", "title": "Заряд и состояние", "dangerous": false, "args": []},
-  {"name": "report", "title": "Отчёт о связи за сутки", "dangerous": false, "args": []}
- ]
-}

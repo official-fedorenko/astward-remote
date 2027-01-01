@@ -42,6 +42,7 @@ public final class MainActivity extends Activity {
     private static boolean isJoinTried;
     /** Начатое подключение ещё не закончилось: служба запустится, когда сервер примет телефон. */
     private static boolean isJoining;
+    private boolean isPlaceAsked;
 
     private final Runnable refresh =
             new Runnable() {
@@ -86,6 +87,11 @@ public final class MainActivity extends Activity {
         click(R.id.battery, this::openBattery);
         click(R.id.autostart, this::openAutostart);
         click(R.id.notifications, this::openNotifications);
+        click(R.id.allow_files, this::openFiles);
+        click(R.id.allow_screen, this::openTouch);
+        click(R.id.allow_notices, this::openNotices);
+        click(R.id.allow_place, this::askPlace);
+        click(R.id.allow_info, () -> openAppSettings(R.string.restricted_hint));
         if (Agent.shouldRun(this)) {
             startAgent();
         }
@@ -317,6 +323,84 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void openFiles() {
+        if (Build.VERSION.SDK_INT < 30) {
+            requestPermissions(
+                    new String[] {
+                        Manifest.permission.READ_EXTERNAL_STORAGE,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    },
+                    2);
+        } else if (!open(forApp(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION))
+                && !open(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))) {
+            openAppSettings(R.string.allow_files);
+        }
+    }
+
+    private void openTouch() {
+        boolean opened = open(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        toast(opened ? R.string.touch_hint : R.string.no_settings);
+    }
+
+    private void openNotices() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            String name = new ComponentName(this, Notices.class).flattenToString();
+            Intent own =
+                    new Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+                            .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, name);
+            if (open(own)) {
+                return;
+            }
+        }
+        boolean opened = open(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+        toast(opened ? R.string.notices_hint : R.string.no_settings);
+    }
+
+    /** Сначала обычное разрешение, вторым нажатием «всегда»: сразу оба Android не даёт. */
+    private void askPlace() {
+        boolean fine = Place.has(this, Manifest.permission.ACCESS_FINE_LOCATION);
+        if (!fine && !Place.has(this, Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            if (isPlaceAsked) {
+                // После двух отказов система молчит: остаются настройки.
+                openAppSettings(R.string.place_hint);
+                return;
+            }
+            isPlaceAsked = true;
+            requestPermissions(
+                    new String[] {
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    },
+                    3);
+        } else {
+            openAppSettings(R.string.place_hint);
+        }
+    }
+
+    /** Разрешённое остаётся видно, но нажимать его больше незачем. */
+    private void allowed(int id, int name, boolean on) {
+        Button b = findViewById(id);
+        String text = getString(on ? R.string.allow_on : R.string.allow_off, getString(name));
+        if (!b.getText().toString().equals(text)) {
+            b.setText(text);
+        }
+        b.setEnabled(!on);
+        b.setAlpha(on ? 0.6f : 1);
+    }
+
+    private void showAllowed() {
+        boolean touch = TouchService.isOn();
+        boolean notices = Notices.isOn();
+        allowed(R.id.allow_files, R.string.allow_files, Tricks.hasFiles(this));
+        allowed(R.id.allow_screen, R.string.allow_screen, touch);
+        allowed(R.id.allow_notices, R.string.allow_notices, notices);
+        allowed(R.id.allow_place, R.string.allow_place, Place.isAllowed(this));
+        // «Ограниченные настройки» есть с Android 13 и касаются только этих двух.
+        boolean restricted = Build.VERSION.SDK_INT >= 33 && (!touch || !notices);
+        show(R.id.allow_restricted, restricted);
+        show(R.id.allow_info, restricted);
+    }
+
     private void load() {
         if (isBusy) {
             return;
@@ -374,6 +458,8 @@ public final class MainActivity extends Activity {
         show(R.id.night_xiaomi, isXiaomi());
         show(R.id.notifications, !areNotificationsOn());
         show(R.id.night, paired && (isXiaomi() || !isUnlimited() || !areNotificationsOn()));
+        show(R.id.allow, paired);
+        showAllowed();
         show(R.id.report, paired);
         if (paired) {
             showReport(state);

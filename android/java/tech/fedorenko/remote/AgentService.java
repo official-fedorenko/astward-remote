@@ -39,6 +39,10 @@ public final class AgentService extends Service {
     /** Меняется только в главном потоке. */
     private String network = "none";
     private int shown = R.string.state_connecting;
+    /** Работающая служба. Только в главном потоке. */
+    private static AgentService current;
+    /** Строка о том, что на экран смотрят, или 0. */
+    private static int watched;
 
     private final Runnable tick =
             new Runnable() {
@@ -97,6 +101,19 @@ public final class AgentService extends Service {
         return isForeground;
     }
 
+    /** Из любого потока. */
+    static void setWatched(int text) {
+        new Handler(Looper.getMainLooper())
+                .post(
+                        () -> {
+                            boolean isNew = watched != text;
+                            watched = text;
+                            if (isNew && current != null && isForeground) {
+                                current.publish();
+                            }
+                        });
+    }
+
     @Override
     public IBinder onBind(Intent intent) {
         return null;
@@ -105,6 +122,7 @@ public final class AgentService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        current = this;
         NotificationChannel channel =
                 new NotificationChannel(
                         CHANNEL, getString(R.string.channel), NotificationManager.IMPORTANCE_LOW);
@@ -132,6 +150,7 @@ public final class AgentService extends Service {
     public void onDestroy() {
         main.removeCallbacksAndMessages(null);
         isForeground = false;
+        current = null;
         if (isListening) {
             isListening = false;
             unregisterReceiver(power);
@@ -169,6 +188,7 @@ public final class AgentService extends Service {
                     if (!problem.isEmpty()) {
                         Log.w(Agent.TAG, problem);
                     }
+                    Hands.start(this);
                 });
     }
 
@@ -282,8 +302,12 @@ public final class AgentService extends Service {
     private void show(int title) {
         if (title != shown && isForeground) {
             shown = title;
-            getSystemService(NotificationManager.class).notify(NOTIFICATION, notification(title));
+            publish();
         }
+    }
+
+    private void publish() {
+        getSystemService(NotificationManager.class).notify(NOTIFICATION, notification(shown));
     }
 
     private Notification notification(int title) {
@@ -301,6 +325,9 @@ public final class AgentService extends Service {
                         .setContentIntent(open)
                         .setOngoing(true)
                         .setShowWhen(false);
+        if (watched != 0) {
+            b.setContentText(getString(watched));
+        }
         if (Build.VERSION.SDK_INT >= 31) {
             b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
